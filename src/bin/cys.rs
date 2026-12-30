@@ -3511,7 +3511,7 @@ enum FeedAction {
         #[arg(long)]
         operator: bool,
         /// ★1.1.16(S4-4) 데몬 감지 승인 항목의 창 지문(`cys feed list --json` 의 screen_fingerprint) — 주면 데몬이 키 직전 같은 창인지
-        /// 대조한다(다르면 키 0 · approval_fingerprint_mismatch). 선택 — 없으면 종전 동작.
+        /// 대조한다(다르면 키 0 · approval_fingerprint_mismatch). 선택 — 없으면 종전 동작. 단 선택지에 번호가 없는 권한 창의 allow 에는 있어야 한다.
         #[arg(long = "screen-fingerprint")]
         screen_fingerprint: Option<String>,
     },
@@ -16612,8 +16612,7 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
         }
     }
     // ★(M3) 집계는 **전부 typed outcome 에서 파생**한다(손 계상 0 — 위 선언부 주석 참조).
-    let mut summary = boot_summary_buckets(&outcomes);
-    summary.insert("closed_by_user".into(), json!(closed_by_user)); // 버킷이 아니다 — 닫은 자리는 `roles` 에 줄이 없다
+    let summary = boot_summary_buckets(&outcomes);
     let b = |k: &str| summary.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
     let (fatal_failed, fatal_gate_pending) = (b("fatal_failed"), b("fatal_gate_pending"));
     // ★(M3) 사람이 읽는 **첫 줄**에 관문 보류를 싣는다. 종전 첫 줄은 "의무 실패 0" 이었고,
@@ -16634,6 +16633,8 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
         fatal_failed,
     );
     if as_json {
+        let mut summary = summary;
+        summary.insert("closed_by_user".into(), json!(closed_by_user)); // 버킷이 아니다 — 닫은 자리는 `roles` 에 줄이 없다
         println!(
             "{}",
             json!({"roles": outcomes, "summary": summary})

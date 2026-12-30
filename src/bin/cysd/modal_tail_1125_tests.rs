@@ -498,7 +498,7 @@ const BARE_NO: &str = include_str!("testdata/claude_2_1_357_auto_check_then_perm
 const BARE_YES: &str = include_str!("testdata/claude_2_1_357_auto_check_then_permission_yes_120x40.txt");
 const DOWN: &[u8] = b"\x1b[B";
 
-/// 카드의 결정을 넣고 좌석이 받은 바이트를 돌려준다. `on_down` = 좌석이 Down 을 받은 뒤 할 일(창이 다시 그려지는 것을 흉내 낸다).
+/// 카드의 결정을 넣고 좌석이 받은 바이트를 돌려준다. `on_down` = 좌석이 Down 을 받은 뒤 할 일(창이 다시 그려지는 것을 흉내 낸다). 화면의 카드처럼 그 창의 지문을 함께 싣는다.
 fn actuate(fx: &Fx, name: &str, screen: (u16, u16, &str), allow: bool, on_down: impl FnOnce(&Arc<Surface>) + Send) -> (Result<&'static str, &'static str>, Vec<u8>) {
     let out = fx.dir.join(format!("rx-bare-{name}.bin"));
     let t = super::b16_fix2::recorder_seat(fx, &out);
@@ -513,7 +513,8 @@ fn actuate(fx: &Fx, name: &str, screen: (u16, u16, &str), allow: bool, on_down: 
                 std::thread::sleep(Duration::from_millis(10));
             }
         });
-        let got = crate::governance::actuate_screen_approval(&fx.daemon, t.id, allow);
+        let fp = crate::governance::approval_fingerprint_now(&t);
+        let got = crate::governance::actuate_screen_approval_checked(&fx.daemon, t.id, allow, fp.as_deref());
         done.store(true, Ordering::SeqCst);
         got
     });
@@ -535,6 +536,26 @@ fn modaltail_bare_permission_allow_picks_yes() {
     assert_eq!(got, (Ok("return"), b"\r".to_vec()), "사람이 이미 Yes 로 옮겨 둔 창");
     let got = actuate(&fx, "deny", (40, 120, BARE_NO), false, |_| ());
     assert_eq!(got, (Ok("escape"), b"\x1b".to_vec()), "거부");
+}
+
+/// TICKET=cysr1129-rust-1230 — 지문을 안 실은 「허용」 은 번호 없는 창을 누르지 않는다(어느 창을 허락하는지 모른다 — 카드가 선 뒤 15초 안에 다른 창으로 바뀌었을 수 있다).
+/// 거부(Esc)와 번호 있는 창은 전과 같다.
+#[test]
+fn modaltail_bare_permission_allow_needs_the_fingerprint() {
+    let fx = fx("modaltail-bare-nofp");
+    let t = agent_pane_settled(&fx, "worker-1", P + 3506);
+    let answer = |screen: &str, allow: bool| {
+        show_sized(&t, 40, 120, screen);
+        let w0 = t.inject_track.wrote();
+        let got = crate::governance::actuate_screen_approval(&fx.daemon, t.id, allow);
+        std::thread::sleep(Duration::from_millis(250));
+        (got, t.inject_track.wrote() - w0)
+    };
+    for (name, screen) in [("no", BARE_NO), ("yes", BARE_YES)] {
+        assert_eq!(answer(screen, true), (Err("fingerprint_required"), 0), "{name}: 어느 창인지 모르고 눌렀다");
+    }
+    assert_eq!(answer(BARE_NO, false).0, Ok("escape"), "거부가 막혔다");
+    assert_eq!(answer(include_str!("testdata/claude_2_1_357_bash_120x40.txt"), true).0, Ok("return"), "번호 있는 창의 옛 호출이 막혔다");
 }
 
 /// 「허용」 이 다른 선택지를 누르는 일이 없다 — `Yes` 를 확인하지 못하면 Return 은 0 이고 답은 거절이다.

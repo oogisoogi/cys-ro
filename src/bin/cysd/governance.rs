@@ -11468,7 +11468,8 @@ fn surface_rows_and_cursor(s: &Arc<crate::state::Surface>) -> (Vec<String>, usiz
 }
 
 /// [`actuate_screen_approval`] + 지문 대조(★1.1.16 S4-4 ②) — `want_fp` 가 있으면 키를 넣기 **직전** 같은 화면 판독에서 다시 계산한 지문과
-/// 비교하고, 다르면 `Err("fingerprint_mismatch")`(키 0). `None` = 종전 동작(지문 없는 옛 호출 · master#75867925 결정 A).
+/// 비교하고, 다르면 `Err("fingerprint_mismatch")`(키 0). `None` = 종전 동작(지문 없는 옛 호출 · master#75867925 결정 A). 단 번호 없는 권한 창의 허용은 지문이 있어야
+/// 한다(`Err("fingerprint_required")` · 키 0 · TICKET=cysr1129-rust-1230).
 pub(crate) fn actuate_screen_approval_checked(
     daemon: &Arc<Daemon>,
     sid: u64,
@@ -11502,8 +11503,9 @@ pub(crate) fn actuate_screen_approval_checked(
     }
     let bytes = approval_actuation_bytes(&rows, &marker, allow)?;
     if allow && bare_permission_window(&rows, &marker).is_some() {
-        let fp = approval_screen_fingerprint(&rows, cursor_row, &marker).ok_or("window_cut")?;
-        return press_bare_yes(&s, &marker, &fp, bytes != FOCUS_DOWN);
+        // TICKET=cysr1129-rust-1230 — 지문 없는 답(명령줄)은 카드가 선 창과 지금 창이 같은지 알 수 없다(승인 감지는 15초마다 돈다). 이 창은 받침에서 키가 안 나가던 창이라 옛 호출과의 약속도 없다.
+        let fp = want_fp.ok_or("fingerprint_required")?;
+        return press_bare_yes(&s, &marker, fp, bytes != FOCUS_DOWN);
     }
     let req = match want_fp {
         // ★1.1.16(TICKET=cysr-1116-debt-d-1119 · S4-4 · codex 1R blocking ②): 지문을 실은 허락은 writer 가 키를 쓰기 **직전**에 지금 창 지문을 한 번 더

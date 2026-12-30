@@ -12348,6 +12348,21 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                                 "허락하려던 창과 지금 좌석의 창이 다르다(지문 불일치) — 키를 넣지 않았고 항목은 대기 중이다 · 목록을 다시 받아 확인하라",
                             ));
                         }
+                        // TICKET=cysr1129-rust-1230 — 알려 주는 지문은 **이 카드가 섰을 때**의 것이다. 그사이 창이 바뀌었으면 다시 쳐도 위 대조에서 막힌다.
+                        Err("fingerprint_required") => {
+                            let fp = daemon.approval_fps.lock().unwrap().get(&request_id).cloned();
+                            return Reply::Single(err_response(
+                                &id,
+                                "approval_actuation_refused",
+                                &format!(
+                                    "이 권한 창은 어느 창을 허락하는지 함께 적어야 한다(그사이 다른 창으로 바뀌었을 수 있다) — 허용을 누르지 않았고 항목은 대기 중이다 · {}",
+                                    match fp {
+                                        Some(fp) => format!("같은 명령 끝에 `--screen-fingerprint {fp}` 를 붙여 다시 답하라"),
+                                        None => "좌석 화면을 보고 그 창에서 직접 답하라(cys read-screen)".into(),
+                                    }
+                                ),
+                            ));
+                        }
                         Err(why) => {
                             return Reply::Single(err_response(
                                 &id,
@@ -23716,6 +23731,44 @@ mod tests {
         assert_eq!(legacy["result"]["actuated"], json!("return"), "{legacy}");
         assert_eq!(d24_sink_bytes(&sink2, true), b"\r".to_vec());
         d12_cleanup(&daemon, &dir);
+    }
+
+    /// 번호 없는 권한 창(2.1.357 실물 · 40×120)을 그린다. 커서 = 선택 줄.
+    fn bare_show(seat: &crate::state::Surface, text: &str) {
+        let row = text.lines().position(|l| l.trim_start().starts_with("❯ No")).expect("선택 줄") + 1;
+        let mut p = seat.parser.lock().unwrap();
+        p.set_size(40, 120);
+        p.process(format!("\x1b[2J\x1b[H{}\x1b[{row};1H", text.trim_end_matches('\n').replace('\n', "\r\n")).as_bytes());
+    }
+
+    const BARE_NO_357: &str = include_str!("testdata/claude_2_1_357_auto_check_then_permission_120x40.txt");
+
+    /// TICKET=cysr1129-rust-1230 — 카드는 창 A 에서 섰는데 그 창이 닫히고 번호 없는 창 B 가 떴다. 지문 없는 명령줄 답(`cys feed reply <번호> allow`)은 B 에 키를 넣지 않고,
+    /// 돌아오는 말이 다시 칠 것(그 카드의 지문)을 준다. 그 지문을 실어 다시 답해도 B 는 다른 창이라 막힌다. 카드는 대기로 남는다.
+    #[test]
+    fn a_reply_without_a_fingerprint_never_allows_a_bare_window_that_changed() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, dir) = daemon_with_acl("bare-nofp", r#"{"default":"allow","rules":[]}"#);
+        let pid = 999_870;
+        let _master = v7_pane(&daemon, "master", pid);
+        let (seat, sink) = d24_seat(&daemon, &dir, "bare-a", pid + 1, false);
+        bare_show(&seat, BARE_NO_357);
+        let rid = d24_item(&daemon, seat.id);
+        let fp = daemon.approval_fps.lock().unwrap().get(&rid).cloned().expect("감지 때 지문");
+        let b = BARE_NO_357.replace("\n curl -s http://127.0.0.1:9/x -o out.bin\n", "\n rm -rf build\n");
+        assert_ne!(b, BARE_NO_357);
+        bare_show(&seat, &b);
+        let plain = d12_rpc(&daemon, pid, "feed.reply", json!({"request_id": rid, "decision": "allow"}));
+        let again = d12_rpc(&daemon, pid, "feed.reply", json!({"request_id": rid, "decision": "allow", "screen_fingerprint": fp}));
+        let got = d24_sink_bytes(&sink, false);
+        let st = daemon.feed_items.lock().unwrap().iter().find(|i| i.request_id == rid).map(|i| i.status.clone());
+        d12_cleanup(&daemon, &dir);
+        assert_eq!(plain["error"]["code"], json!("approval_actuation_refused"), "{plain}");
+        let msg = plain["error"]["message"].as_str().unwrap_or("");
+        assert!(msg.contains(&format!("--screen-fingerprint {fp}")), "다시 칠 것이 없다: {msg}");
+        assert_eq!(again["error"]["code"], json!("approval_fingerprint_mismatch"), "{again}");
+        assert!(got.is_empty(), "바뀐 창에 키가 들어갔다: {got:02x?}");
+        assert_eq!(st.as_deref(), Some("pending"));
     }
 
     /// 감지 주기는 팩의 agents.json 이 있어야 돈다 — 임베드 판을 그대로 둔다.

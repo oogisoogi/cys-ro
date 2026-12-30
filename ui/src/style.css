@@ -1477,6 +1477,26 @@ body.cc-office #cc-view-office { flex: 1; min-height: 0; }
   margin-top: 14px; padding: 7px 14px; border-radius: 6px; border: 1px solid var(--border);
   background: transparent; color: inherit; cursor: pointer; font-size: 13px;
 }
+#restore-brief details { margin-top: 8px; }
+#restore-brief summary.rb-head { margin-top: 0; cursor: pointer; }
+/* (1.1.29 · 박사님 12-17 사진) 대화 화면에서는 떠 있지 않고 상단바와 대화 사이에 한 칸을 차지한다 — 예시 단추·대화·왼쪽 칸을 덮지 않는다.
+   넓은 한 줄 꼴이라 낮다(188px 까지 = 다음 제목이 걸쳐 보여 더 있음을 안다 · 넘치면 칸 안 스크롤) · 색과 글자 크기는 대화 화면을 따른다 · 「닫기」 는 오른쪽 위에 붙박이. 작업 화면은 종전 자리 그대로. */
+body.view-chat:has(> #restore-brief) { display: flex; flex-direction: column; }
+body.view-chat:has(> #restore-brief) > #topbar { flex: none; }
+body.view-chat > #restore-brief { order: 1; flex: none; display: flex; flex-direction: column; position: relative; top: auto; right: auto; max-width: none; max-height: 188px; padding: 8px 16px; border: 0; border-bottom: 1px solid var(--cv-line); border-radius: 0; box-shadow: none; background: var(--cv-soft); color: var(--cv-ink); font-size: 16px; line-height: 1.4; }
+body.view-chat > #restore-brief > * { flex: none; }
+body.view-chat > #restore-brief .rb-title { margin: 0 80px 0 0; font-size: 16px; }
+body.view-chat > #restore-brief .rb-foot { font-size: 16px; }
+body.view-chat > #restore-brief .rb-head { margin-top: 4px; }
+body.view-chat > #restore-brief ul { margin-top: 0; }
+body.view-chat > #restore-brief .rb-row { order: -1; align-self: flex-end; top: 0; bottom: auto; height: 0; margin: 0; padding: 0; align-items: flex-start; overflow: visible; }
+body.view-chat > #restore-brief .rb-close { margin: 0; min-width: 64px; min-height: 44px; font-size: 16px; border-color: var(--cv-line); background: var(--cv-bg); }
+body.view-chat:has(> #restore-brief) > #view-host { order: 2; flex: 1; min-height: 0; height: auto; }
+/* 카드가 있는 동안 빈 화면을 촘촘하게 — 1280×720 에서 예시 단추 셋이 스크롤 없이 보인다 */
+body.view-chat:has(> #restore-brief) .cv-log { padding: 4px 0; }
+body.view-chat:has(> #restore-brief) .cv-empty-title { margin-bottom: 2px; }
+body.view-chat:has(> #restore-brief) .cv-ex { margin-top: 8px; }
+body.view-chat:has(> #restore-brief) .cv-ex-btn { min-height: 44px; }
 /* ★0.14.44 B6 오피스 탭 안내의 복구 단추 — 안내 문구 옆(.cc-acct-hide 와 같은 결). 누를 때만 보인다(hidden). */
 #cc-office-repair { margin-left: 8px; font-size: 11px; padding: 1px 10px; border-radius: 8px; border: 1px solid rgba(148,163,184,.4); background: none; color: #cbd5e1; cursor: pointer; }
 #cc-office-repair:hover { color: #f1f5f9; border-color: rgba(226,232,240,.6); }

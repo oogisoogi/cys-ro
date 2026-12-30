@@ -11143,17 +11143,18 @@ async function showRestoreBrief(): Promise<void> {
     h.textContent = card.title;
     box.appendChild(h);
     for (const sec of card.lines) {
-      const sh = document.createElement("div");
+      const sh = document.createElement(sec.fold ? "summary" : "div"); // (1.1.29) 끝난 일은 접어 둔다
       sh.className = "rb-head";
-      sh.textContent = sec.head;
-      box.appendChild(sh);
+      sh.textContent = sec.fold ? `${sec.head} ${sec.items.length}가지 보기` : sec.head;
+      const into = sec.fold ? box.appendChild(document.createElement("details")) : box;
+      into.appendChild(sh);
       const ul = document.createElement("ul");
       for (const it of sec.items) {
         const li = document.createElement("li");
         li.textContent = it; // textContent — 파일 내용이 마크업으로 해석되지 않게
         ul.appendChild(li);
       }
-      box.appendChild(ul);
+      into.appendChild(ul);
     }
     // ★v115r5-T4: 꼬리말이 빈 카드(작업 기록 없음)는 빈 줄을 그리지 않는다.
     if (card.foot) {

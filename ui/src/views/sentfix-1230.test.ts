@@ -152,6 +152,20 @@ describe("G1 대화 기록을 못 읽는 마스터 좌석", () => {
       expect(savedTexts(w.mem)).toEqual(["말"]);
     }
   });
+  it("앞서 물은 말도, 다시 켰을 때 기록을 못 찾으면 곧바로 글이 바뀐다", async () => {
+    for (const outcome of ["written", "uncertain"]) {
+      const w = world();
+      const c = await w.start();
+      w.st.outcome = outcome;
+      await c.send("말");
+      if (outcome === "uncertain") w.rec("user", "말"); // 「확인 못 함」
+      await w.polls(c, OVER);
+      w.st.noRecord = true;
+      const again = await w.start();
+      expect(again.recordMissing).toBe(true);
+      expect(shown(again).map((b) => [b.notes.includes(NO_RECORD), b.notes.includes("답이 없을 때만")])).toEqual([[true, false]]);
+    }
+  });
   it("기록을 읽는 좌석은 그대로 — 120초 뒤 「전해지지 않았을 수 있어요」", async () => {
     const w = world();
     const c = await w.start();
@@ -245,8 +259,11 @@ describe("S7 저장소에 들어가지 않는 글", () => {
     c.discardHeld(c.state.msgs[0].id); // 옛 열쇠에 남으므로 거뒀다고 하지 않는다
     expect([c.state.msgs.length, c.state.notice?.includes("거두지 못했어요")]).toEqual([1, true]);
     for (let i = 0; i < 2; i++) expect((await w.start()).state.msgs.map((m) => m.text)).toEqual(["옛 말"]); // 켤 때마다 늘어나지 않는다
+    const again = await w.start();
+    await again.confirmHeld(again.state.msgs[0].id);
+    expect(w.writes).toEqual([]); // 다시 켠 뒤에도 옛 열쇠에 남아 있는 말이다
     w.st.noRemove = false;
-    await w.polls(c, 2, HELD_REFUSED_BACKOFF_MS);
+    await w.polls(again, 2, HELD_REFUSED_BACKOFF_MS);
     expect([w.writes, savedTexts(w.mem, "put"), w.mem.has("cys-chat-hold")]).toEqual([["옛 말"], ["옛 말"], false]);
   });
   it("이미 누른 말이 저장소를 기다리는 사이 뒤 말이 나가면, 저장소가 살아나도 저절로 뒤따르지 않는다(codex 1R)", async () => {

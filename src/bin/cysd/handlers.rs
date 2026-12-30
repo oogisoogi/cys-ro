@@ -10990,10 +10990,16 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
 
         // ★W2/A-S3: 명시적 묘비 set — 데몬이 topology 묘비의 유일 작성자(단일 작성자 원칙). phoenix tombstone CLI 가
         // desired 직접 쓰기 대신 이 RPC 로 topology 묘비를 심는다(옵션A). remove=true 면 폐역 해제. persist 로 rev 증가.
+        // `roles` = 여러 역할을 한 번에(TICKET=cysr1130-rust-1230 · 처음부터 여는 부트). 하나라도 거부되면 아무것도 안 바꾸고, 파일에는 한 번에 적는다 —
+        // 역할마다 나눠 걷으면 그 사이에 끊겼을 때 남은 묘비가 「그 자리만 닫음」 으로 읽힌다.
         "tombstone.set" => {
-            let Some(role) = param_str(&params, "role") else {
-                return Reply::Single(err_response(&id, "invalid_params", "missing role"));
+            let roles: Vec<String> = match params.get("roles").and_then(|v| v.as_array()) {
+                Some(a) => a.iter().map(|r| r.as_str().map(String::from)).collect::<Option<_>>().unwrap_or_default(),
+                None => param_str(&params, "role").into_iter().collect(),
             };
+            if roles.is_empty() {
+                return Reply::Single(err_response(&id, "invalid_params", "missing role"));
+            }
             let remove = params.get("remove").and_then(|v| v.as_bool()).unwrap_or(false);
             // ★1.1.24(TICKET=cysr-1124-caller-session-impl-1216 · B) 종전 = 호출자 검사 0(워커 좌석이 master 묘비를 심고 걷음 —
             //   AUTHORITY-THREE §1-10 재현). 좌석이면 특권(master·cso*) 또는 자기 역할만 · 좌석에서 떨어져 나간 프로세스도 그 좌석 ·
@@ -11010,7 +11016,10 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     }
                     _ => None,
                 };
-                if let Err(why) = crate::caller_session::tombstone_decision(class, seat_role.as_deref(), &role, privileged_role) {
+                let denied = roles.iter().find_map(|role| {
+                    crate::caller_session::tombstone_decision(class, seat_role.as_deref(), role, privileged_role).err().map(|why| (role, why))
+                });
+                if let Some((role, why)) = denied {
                     daemon.bus.publish(
                         "tombstone.denied",
                         "surface",
@@ -11024,13 +11033,15 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     ));
                 }
             }
-            if remove {
-                daemon.remove_tombstone(&role);
-            } else {
-                let mut tombs = daemon.tombstones.lock().unwrap();
-                tombs.insert(role.clone());
-                // 폐역이면 role-map 에서도 제외(살아있는 surface 는 close_surface 가 별도 처리 — 여기선 선언만).
-                daemon.roles.lock().unwrap().remove(&role);
+            for role in &roles {
+                if remove {
+                    daemon.remove_tombstone(role);
+                } else {
+                    let mut tombs = daemon.tombstones.lock().unwrap();
+                    tombs.insert(role.clone());
+                    // 폐역이면 role-map 에서도 제외(살아있는 surface 는 close_surface 가 별도 처리 — 여기선 선언만).
+                    daemon.roles.lock().unwrap().remove(role);
+                }
             }
             governance::persist_topology(daemon); // 엔트리+묘비+rev 단일 영속(단조 카운터 증가)
             let rev = daemon
@@ -11040,7 +11051,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             tv.sort();
             Reply::Single(ok_response(
                 &id,
-                json!({"role": role, "removed": remove, "tombstones_rev": rev, "tombstones": tv}),
+                json!({"role": params.get("role"), "roles": roles, "removed": remove, "tombstones_rev": rev, "tombstones": tv}),
             ))
         }
 
@@ -37373,6 +37384,39 @@ mod tests {
         };
         let unread = daemon.tombstones_unread.lock().unwrap();
         assert!(unread.as_ref().is_some_and(|r| r.contains("freed")), "해제 의도가 남지 않았다");
+    }
+
+    /// TICKET=cysr1130-rust-1230 — 여러 묘비를 한 번에 걷는다: 파일에는 한 번만 적히고(중간 모습이 없다), 하나라도 자격이 없으면 하나도 안 걷는다.
+    #[test]
+    fn tombstones_of_several_roles_are_cleared_together_or_not_at_all() {
+        let daemon = isolated_daemon();
+        let set = |params: Value, caller: Option<u32>| {
+            let Reply::Single(r) = dispatch(&daemon, Request { id: json!(1), method: "tombstone.set".into(), params }, caller) else { panic!("단일 응답") };
+            r
+        };
+        let on_disk = || {
+            let raw = std::fs::read_to_string(crate::state::state_dir(&daemon.socket_path).join("topology.json")).unwrap();
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            (v["tombstones"].clone(), v["tombstones_rev"].as_u64().unwrap())
+        };
+        let r = set(json!({"roles": ["cso", "worker", "master"]}), None);
+        assert_eq!(r["result"]["tombstones"], json!(["cso", "master", "worker"]), "{r}");
+        // 일꾼 좌석은 제 묘비만 걷을 수 있다 — 섞어 부르면 제 것도 그대로 남는다.
+        let sid = make_surface(&daemon, Some("worker"));
+        bind_caller(&daemon, 993_401, sid);
+        daemon.tombstones.lock().unwrap().insert("worker".into()); // 좌석이 서며 제 묘비를 걷었다
+        crate::governance::persist_topology(&daemon);
+        let (_, rev) = on_disk();
+        let r = set(json!({"roles": ["worker", "cso"], "remove": true}), Some(993_401));
+        assert_eq!((&r["error"]["code"], daemon.tombstones.lock().unwrap().len()), (&json!("tombstone_denied"), 3), "{r}");
+        // 글자가 아닌 것이 섞이면 아무것도 안 한다.
+        for bad in [json!({"roles": ["cso", 1], "remove": true}), json!({"roles": [], "remove": true}), json!({"remove": true})] {
+            let r = set(bad.clone(), None);
+            assert_eq!((&r["error"]["code"], daemon.tombstones.lock().unwrap().len()), (&json!("invalid_params"), 3), "{bad}: {r}");
+        }
+        let r = set(json!({"roles": ["cso", "worker"], "remove": true}), None);
+        assert_eq!(r["result"]["tombstones"], json!(["master"]), "{r}");
+        assert_eq!(on_disk(), (json!(["master"]), rev + 1), "나눠 적었다 — 사이에 끊기면 한 자리만 닫힌 모습이 남는다");
     }
 
     /// ★조각 1: claim_role 의 묘비 해제도 단일 입구를 지난다(직접 지우면 해제 의도가 사라진다).

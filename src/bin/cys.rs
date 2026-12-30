@@ -16152,14 +16152,10 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
     //   남지 않고, 여는 사이 사용자가 다시 닫은 창의 묘비를 부트가 걷는 일도 없다. 걷은 뒤에는 묘비가 옛 대화를 가려 주지 않으므로 `start_new` 가 대신 가린다.
     //   저장 목록을 못 읽었으면(기동이 보류될 자리) 걷지 않는다 — 그때는 묘비가 가린다.
     let start_new = fresh_start && plan.iter().all(|(role, _, _)| recover_saved_pins(&at_start, role, cfg!(windows)).is_ok());
-    // 모두 걷힌 것을 본 뒤에야 다시 보이는 묘비가 「여는 사이 사용자가 닫음」 이다. 일부만 걷혔거나 다시 못 읽었으면 옛 묘비일 수 있어 건너뛰지 않는다(codex 2R).
-    let cleared = start_new && {
-        for (role, _, _) in plan {
-            let _ = request("tombstone.set", json!({"role": role, "remove": true}));
-        }
-        let now = topology();
-        now["tombstones"].is_array() && !plan.iter().any(|(role, _, _)| role_closed_by_person(&now, role))
-    };
+    //   한 번의 부름으로 걷는다(TICKET=cysr1130-rust-1230): 모두 걷히거나 하나도 안 걷히므로 사이에 끊겨도 한 자리만 닫힌 모습이 없고, 답이 곧 확인이라 다시 읽지 않는다.
+    //   걷힌 뒤에 보이는 묘비는 「여는 사이 사용자가 닫음」 이다. 못 걷었으면(거절 · 이 부름을 모르는 앞 판 데몬) 옛 묘비이므로 건너뛰지 않는다 — 다시 연 자리는 데몬이 지운다.
+    let roles: Vec<&str> = plan.iter().map(|(role, _, _)| *role).collect();
+    let cleared = start_new && request("tombstone.set", json!({"roles": roles, "remove": true})).is_ok();
     // 새로 시작하는 부트는 거둔 좌석의 옛 대화도 되살리지 않는다(묘비가 있을 때와 같다).
     let seat_row = |rows: &[Value], role: &str| if start_new { find_seat_row(rows, role).cloned() } else { boot_seat_row(rows, role) };
     let mut closed_by_user: Vec<&str> = Vec::new();
@@ -64286,6 +64282,12 @@ mod b360_tests {
         p1_launching_marked(w, what, topology, released, false)
     }
 
+    /// `tombstone.set` 이 이름을 댄 역할들(`roles` 여럿 · `role` 하나).
+    #[cfg(unix)]
+    fn tombstone_roles(p: &Value) -> Vec<Value> {
+        p["roles"].as_array().cloned().unwrap_or_else(|| vec![p["role"].clone()])
+    }
+
     /// `gate_marked` = 거둔 좌석에 예전 기동의 관문 표식이 남아 있다.
     #[cfg(unix)]
     fn p1_launching_marked(w: &P1World, what: &str, topology: Value, released: Option<(&'static str, bool)>, gate_marked: bool) -> (i32, String, String, Vec<(String, Value)>) {
@@ -64297,9 +64299,12 @@ mod b360_tests {
         let daemon = R2cDaemon::start(move |method, p| match method {
             "system.topology" => topology.clone(),
             "tombstone.set" => {
-                let refused = topology["result"]["test_refuses"] == p["role"]; // 시험만의 칸 — 이 묘비는 안 걷힌다
-                if let (false, Some(tombs)) = (refused, topology["result"]["tombstones"].as_array_mut()) {
-                    tombs.retain(|t| *t != p["role"]); // 걷은 묘비는 다음 물음의 답에서도 없다(진짜 데몬처럼)
+                let named = tombstone_roles(p);
+                if named.contains(&topology["result"]["test_refuses"]) {
+                    return r2c_reply("tombstone_denied: the fake daemon refuses"); // 시험만의 칸 — 이 묘비가 든 부름은 거절된다
+                }
+                if let Some(tombs) = topology["result"]["tombstones"].as_array_mut() {
+                    tombs.retain(|t| !named.contains(t)); // 걷은 묘비는 다음 물음의 답에서도 없다(진짜 데몬처럼)
                 }
                 r2c_ok(json!({}))
             }
@@ -64581,9 +64586,9 @@ mod b360_tests {
         let (_, report, text, calls) = p1_boot(&w, unread, None);
         assert_eq!(r2c_role(&report, "worker")["outcome"], "resume_held", "{text}");
         assert_eq!(r2c_count(&calls, "tombstone.set"), 0, "{text}");
-        // 묘비가 일부만 걷혀도(CSO 의 것이 남음) 일꾼을 열되 닫은 옛 대화는 잇지 않는다.
-        let partly = r2c_ok(json!({"saved": [w.pin()], "live": [], "tombstones": ["cso", "worker"], "test_refuses": "cso"}));
-        let (_, report, text, calls) = p1_boot(&w, partly, None);
+        // 묘비를 못 걷어도(거절 · 여럿을 한 번에 걷을 줄 모르는 앞 판 데몬) 일꾼을 열되 닫은 옛 대화는 잇지 않는다.
+        let refused = r2c_ok(json!({"saved": [w.pin()], "live": [], "tombstones": ["cso", "worker"], "test_refuses": "cso"}));
+        let (_, report, text, calls) = p1_boot(&w, refused, None);
         assert_eq!(r2c_role(&report, "worker")["outcome"], "launched", "{text}");
         assert!(!p1_launch_line(&calls).contains("--resume"), "{text}");
         // 대조군: 기본 함대를 모두 닫은 뒤의 부트는 처음부터 여는 것 · 다른 이름을 닫은 것은 일꾼을 닫은 것이 아니다 → 전처럼 연다.
@@ -64631,9 +64636,13 @@ mod b360_tests {
     fn a_fresh_boot_that_could_not_open_a_seat_does_not_leave_it_closed() {
         for (tombs, want) in [(json!(["cso", "worker"]), vec!["cso", "worker"]), (json!(["worker"]), vec![])] {
             let pack = R2cPack::new();
-            let told = tombs.clone();
-            let daemon = R2cDaemon::start(move |method, _| match method {
+            let mut told = tombs.as_array().unwrap().clone();
+            let daemon = R2cDaemon::start(move |method, p| match method {
                 "system.topology" => r2c_ok(json!({"saved": [], "live": [], "tombstones": told.clone()})),
+                "tombstone.set" => {
+                    told.retain(|t| !tombstone_roles(p).contains(t));
+                    r2c_ok(json!({}))
+                }
                 "surface.list" => r2c_ok(json!({"surfaces": [
                     {"surface_id": 3, "surface_ref": "surface:3", "role": "cso", "agent": "claude", "exited": false,
                      "awakened_at": 1.0, "agent_alive": true, "seat": "occupied"}]})),
@@ -64646,45 +64655,55 @@ mod b360_tests {
             path.push(std::env::var_os("PATH").unwrap_or_default());
             envs.push(("PATH", path));
             let (_, out, err) = r2c_child("boot", &daemon, &envs);
-            let cleared: Vec<String> = daemon.calls().iter().filter(|(m, p)| m == "tombstone.set" && p["remove"] == true)
-                .map(|(_, p)| p["role"].as_str().unwrap_or("").to_string()).collect();
+            let cleared: Vec<Value> = daemon.calls().iter().filter(|(m, p)| m == "tombstone.set" && p["remove"] == true)
+                .flat_map(|(_, p)| tombstone_roles(p)).collect();
             assert_eq!(cleared, want, "{tombs}: {out}\n{err}");
         }
     }
 
     /// TICKET=cysr1129-join-1230 — 처음부터 여는 부트는 첫 좌석을 열기 앞에 묘비를 모두 걷고, 그 뒤로는 안 건드린다: 거기서 끊겨도 일꾼이 닫힌 자리로 남지 않고,
     /// 여는 사이 사용자가 다시 닫은 창의 묘비(여기서는 좌석을 만든 순간 다시 섬)도 남아 다음 부트가 그 창을 열지 않는다.
+    /// TICKET=cysr1130-rust-1230 — 걷기는 한 번의 부름이다(둘로 나누면 그 사이에 끊겨 한 자리만 닫힌 모습이 남는다). 걷은 바로 뒤의 조회가 한 번 실패해도
+    /// 새로 닫힌 자리를 알아본다(전에는 확인 조회가 실패하면 부트가 끝날 때까지 새 묘비를 안 봤다).
     #[cfg(unix)]
     #[test]
     fn a_fresh_boot_clears_the_closings_only_before_the_first_seat() {
-        let pack = R2cPack::new();
-        let tombs = std::sync::Arc::new(std::sync::Mutex::new(vec![json!("cso"), json!("worker")]));
-        let at_create = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
-        let (told, seen) = (std::sync::Arc::clone(&tombs), std::sync::Arc::clone(&at_create));
-        let daemon = R2cDaemon::start(move |method, p| match method {
-            "system.topology" => r2c_ok(json!({"saved": [], "live": [], "tombstones": *told.lock().unwrap()})),
-            "tombstone.set" => {
-                told.lock().unwrap().retain(|t| *t != p["role"]);
-                r2c_ok(json!({}))
-            }
-            "surface.list" => r2c_ok(json!({"surfaces": []})),
-            "surface.create" => {
-                let mut now = told.lock().unwrap();
-                seen.lock().unwrap().push(json!(*now));
-                *now = vec![json!("worker")];
-                r2c_reply("b360_no_spawn: this fake daemon makes no new surface")
-            }
-            _ => r2c_ok(json!({})),
-        });
-        let mut envs = pack.envs();
-        let mut path = std::ffi::OsString::from(pack.dir.join("bin"));
-        path.push(":");
-        path.push(std::env::var_os("PATH").unwrap_or_default());
-        envs.push(("PATH", path));
-        let (_, out, err) = r2c_child("boot", &daemon, &envs);
-        assert_eq!(at_create.lock().unwrap().len(), 1, "CSO 를 여는 사이 사용자가 닫은 일꾼을 열었다\n{out}\n{err}");
-        assert_eq!(at_create.lock().unwrap().first(), Some(&json!([])), "여기서 끊기면 못 연 자리가 닫힌 자리로 남는다\n{out}\n{err}");
-        assert_eq!(*tombs.lock().unwrap(), vec![json!("worker")], "여는 사이 사용자가 다시 닫은 창의 묘비를 걷었다\n{out}\n{err}");
+        for next_read_fails in [false, true] {
+            let pack = R2cPack::new();
+            let tombs = std::sync::Arc::new(std::sync::Mutex::new(vec![json!("cso"), json!("worker")]));
+            let at_create = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let (told, seen) = (std::sync::Arc::clone(&tombs), std::sync::Arc::clone(&at_create));
+            let mut fail_once = false;
+            let daemon = R2cDaemon::start(move |method, p| match method {
+                "system.topology" if std::mem::take(&mut fail_once) => r2c_reply("internal: the fake daemon misses one read"),
+                "system.topology" => r2c_ok(json!({"saved": [], "live": [], "tombstones": *told.lock().unwrap()})),
+                "tombstone.set" => {
+                    let mut now = told.lock().unwrap();
+                    now.retain(|t| !tombstone_roles(p).contains(t));
+                    fail_once = next_read_fails && now.is_empty();
+                    r2c_ok(json!({}))
+                }
+                "surface.list" => r2c_ok(json!({"surfaces": []})),
+                "surface.create" => {
+                    let mut now = told.lock().unwrap();
+                    seen.lock().unwrap().push(json!(*now));
+                    *now = vec![json!("worker")];
+                    r2c_reply("b360_no_spawn: this fake daemon makes no new surface")
+                }
+                _ => r2c_ok(json!({})),
+            });
+            let mut envs = pack.envs();
+            let mut path = std::ffi::OsString::from(pack.dir.join("bin"));
+            path.push(":");
+            path.push(std::env::var_os("PATH").unwrap_or_default());
+            envs.push(("PATH", path));
+            let (_, out, err) = r2c_child("boot", &daemon, &envs);
+            let text = format!("바로 뒤의 조회 실패 = {next_read_fails}\n{out}\n{err}");
+            assert_eq!(r2c_count(&daemon.calls(), "tombstone.set"), 1, "묘비를 나눠 걷었다 · {text}");
+            assert_eq!(at_create.lock().unwrap().len(), 1, "CSO 를 여는 사이 사용자가 닫은 일꾼을 열었다 · {text}");
+            assert_eq!(at_create.lock().unwrap().first(), Some(&json!([])), "여기서 끊기면 못 연 자리가 닫힌 자리로 남는다 · {text}");
+            assert_eq!(*tombs.lock().unwrap(), vec![json!("worker")], "여는 사이 사용자가 다시 닫은 창의 묘비를 걷었다 · {text}");
+        }
     }
 
     /// 좌석 목록을 못 읽은 것은 「좌석이 없다」 가 아니다 — 닫힌 자리로 적지 않는다(옆의 죽은 좌석을 못 본 채 되살리기를 건너뛰지 않게).

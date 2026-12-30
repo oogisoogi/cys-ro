@@ -211,9 +211,15 @@ def decrypt_file(enc_path, plain_path, passphrase, header):
 # ------------------------------------------------------------------ backup / restore / verify
 
 def get_passphrase(key_file=None):
-    """사용자 제공 키 — --key-file 우선, 없으면 env CYS_BACKUP_KEY, 둘 다 없으면 None(평문). ★코드 하드코딩 0."""
-    if key_file and os.path.isfile(key_file):
-        return open(key_file, encoding="utf-8").read().strip()
+    """사용자 제공 키 — --key-file 우선, 없으면 env CYS_BACKUP_KEY, 둘 다 없으면 None(평문). ★코드 하드코딩 0.
+    열쇠 파일을 줬는데 못 읽거나 비었으면 멈춘다 — 암호 없이 저장하고 OK 라 하지 않는다."""
+    if key_file:
+        try:
+            with open(key_file, encoding="utf-8") as f:
+                key = f.read().strip()
+        except (OSError, ValueError) as e:
+            die("열쇠 파일을 읽지 못했다(%s): %s" % (type(e).__name__, key_file))
+        return key or die("열쇠 파일이 비어 있다: %s" % key_file)
     env = os.environ.get("CYS_BACKUP_KEY")
     return env if env else None
 

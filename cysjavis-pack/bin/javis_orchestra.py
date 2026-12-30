@@ -183,6 +183,7 @@ BOOT_FLEET_DEFAULT = "full"
 _BOOT_FLEET_WARNED = []
 _BOOT_FLEET_CACHE = []          # [(monotonic, 데몬 값 | None)] — 한 프로세스 안 반복 질의(effective_required_roles 등) 비용 상한
 _BOOT_FLEET_CACHE_SECS = 60.0
+_CLOSED_ROLES_QUERY = None      # 시험 주입점(소켓 → 닫은 역할들) — None 이면 데몬 기록을 읽는다
 _BOOT_FLEET_QUERY = None        # 시험 주입점(프로세스 안 · 환경값 아님) — None 이면 `_boot_fleet_query_daemon`
 
 
@@ -230,35 +231,44 @@ def _boot_fleet_socket_path():
     return os.path.join(d, "cys.sock")
 
 
+def _ask_daemon(method, socket=None, limit=65536):
+    """데몬 RPC 1왕복(unix 소켓 직접 · 하위 프로세스 0 · 상한 2초) → result dict | None(데몬 없음 · 옛 데몬 · 꼴 틀림 · 자동 기동 없음)."""
+    import socket as _socket
+    sock = None
+    try:
+        sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        deadline = time.monotonic() + 2.0
+        sock.settimeout(2.0)
+        sock.connect(socket or _boot_fleet_socket_path())
+        ask = {"id": "orchestra-" + method.split(".")[-1].replace("_", "-"), "method": method, "params": {}}
+        sock.sendall(json.dumps(ask, separators=(",", ":")).encode("utf-8") + b"\n")
+        data = bytearray()
+        while b"\n" not in data and len(data) < limit:
+            sock.settimeout(max(0.01, deadline - time.monotonic()))
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        v = json.loads(bytes(data).split(b"\n", 1)[0].decode("utf-8", "replace"))
+    except (OSError, ValueError):
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    res = v.get("result") if isinstance(v, dict) and v.get("ok") is True else None
+    return res if isinstance(res, dict) else None
+
+
 def _boot_fleet_query_daemon():
     """데몬 RPC `system.boot_fleet` 1왕복 → 데몬 값 문자열 | None(데몬 없음 · 옛 데몬 · 꼴 틀림 · 자동 기동 없음).
     unix = 소켓 직접(하위 프로세스 0 — session-start 훅의 `--note-team-roster` 가 이 길을 탄다 · 「훅 발화 지연 0」 유지) ·
     Windows(named pipe) = `cys daemon boot-fleet`."""
     if os.name != "nt":
-        import socket as _socket
-        sock = None
-        try:
-            sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
-            sock.settimeout(2.0)
-            sock.connect(_boot_fleet_socket_path())
-            sock.sendall(b'{"id":"orchestra-boot-fleet","method":"system.boot_fleet","params":{}}\n')
-            data = b""
-            while b"\n" not in data and len(data) < 65536:
-                chunk = sock.recv(4096)
-                if not chunk:
-                    break
-                data += chunk
-            v = json.loads(data.split(b"\n", 1)[0].decode("utf-8", "replace"))
-        except (OSError, ValueError):
-            return None
-        finally:
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-        res = v.get("result") if isinstance(v, dict) and v.get("ok") is True else None
-        return res.get("fleet") if isinstance(res, dict) and isinstance(res.get("fleet"), str) else None
+        res = _ask_daemon("system.boot_fleet")
+        return res["fleet"] if res and isinstance(res.get("fleet"), str) else None
     cys = shutil.which("cys")
     if not cys:
         return None
@@ -468,6 +478,47 @@ ONDEMAND_REVIEWER_HOWTO = (
     "javis_boot_node.py --role reviewer-gemini --agent gemini")
 
 
+def user_closed_roles(socket=None, windows=None):
+    """사용자가 창을 닫은 기본 함대 자리(cso · worker) 집합 — 데몬이 들고 있는 역할 묘비(TICKET=cysr1129-pack-1230 · 579).
+
+    닫은 자리는 모자란 좌석이 아니다 — 이것을 안 보면 새 마스터의 부트와 편성 심박이 사용자가 방금 닫은 창을 다시 연다.
+    죽은 좌석에는 묘비가 없고(닫기만 묘비를 남김), 다시 연 자리는 데몬이 묘비를 지우므로 되살리기는 전과 같다.
+    산 데몬에게 먼저 묻는다: 다시 연 뒤 `topology.json` 저장이 실패하면 파일에는 옛 묘비가 남아, 그 좌석이 죽었을 때 되살리기가
+    막힌다(codex 1R). 데몬이 답하지 않거나 윈도우(파이프)면 그 파일을 읽는다.
+    이름은 글자 그대로만 본다(worker-2 를 닫은 것은 worker 를 닫은 것이 아니다). 못 읽거나 꼴이 다르면 빈 집합 = 전처럼 채운다."""
+    if _CLOSED_ROLES_QUERY is not None:
+        return set(_CLOSED_ROLES_QUERY(socket))
+    windows = (os.name == "nt") if windows is None else windows
+    if not windows:
+        tombs = (_ask_daemon("system.topology", socket, limit=16 << 20) or {}).get("tombstones")
+        if isinstance(tombs, list):
+            return set(REQUIRED_ROLES).intersection(t for t in tombs if isinstance(t, str))
+    try:
+        if windows:
+            import javis_state_snapshot as _snap
+            sock = socket or next((os.environ[k] for k in ("CYS_SOCKET", "JAVIS_SOCKET", "AITERM_SOCKET") if os.environ.get(k)), "")
+            folder = _snap._win_state_dir_for_socket(sock)
+        else:
+            folder = os.path.dirname(socket or _boot_fleet_socket_path())
+        with open(os.path.join(folder, "topology.json"), encoding="utf-8") as f:
+            tombs = json.load(f).get("tombstones", [])
+        if not isinstance(tombs, list):
+            raise ValueError("tombstones")
+        return set(REQUIRED_ROLES).intersection(t for t in tombs if isinstance(t, str))
+    except FileNotFoundError:
+        return set()
+    except Exception as e:
+        sys.stderr.write("[orchestra] 닫은 자리 기록을 못 읽음(%s) — 전처럼 빈자리를 채운다\n" % type(e).__name__)
+        return set()
+
+
+def closed_seats_respected():
+    """부트와 점검이 비워 두는 자리(순서 고정). 기본 함대를 **모두** 닫은 뒤의 선언은 처음부터 여는 것으로 본다 → 빈 목록
+    (그러지 않으면 창을 다 닫고 새로 시작한 사람이 혼자 남은 마스터를 받는다)."""
+    closed = user_closed_roles()
+    return [] if closed >= set(REQUIRED_ROLES) else [r for r in REQUIRED_ROLES if r in closed]
+
+
 def effective_required_roles(detect=None, agents=None):
     """check 가 검증할 유효 의무 역할 = **기본 함대**(cso·worker).
 
@@ -482,7 +533,8 @@ def effective_required_roles(detect=None, agents=None):
       (재선언 churn)이 된다. 「부트가 세우는 집합 = 요구하는 집합」 이 한 손잡이에서 나온다."""
     if boot_fleet()[0] == "light":
         return []
-    return list(REQUIRED_ROLES)
+    closed = closed_seats_respected()      # 사용자가 닫은 자리는 요구하지 않는다(579)
+    return [r for r in REQUIRED_ROLES if r not in closed]
 
 
 # ─────────────────── B18: 팀 구성 안내 문구의 단일 파생 소스 (H-DOC-2) ───────────────────
@@ -1350,6 +1402,10 @@ def cmd_check(args):
     print("LLM orchestrating 노드 점검 (기본 함대 %d종 + master · %s):"
           % (len(required), ONDEMAND_REVIEWER_NOTE))
     print("  · 리뷰어 미기동 = 정상 · 열려면: %s" % ONDEMAND_REVIEWER_HOWTO)
+    for r in closed_seats_respected():
+        if r not in required:
+            print("  · %s — 사용자가 닫은 자리(부족한 자리 아님 · 스스로 다시 열지 않는다) · 사용자가 원하면: "
+                  "cys launch-agent --role %s --agent claude" % (r, r))
     # ★missing·gated 는 위 `verdict_axes` 가 이미 산출했다(값·순서 동일) — 여기서는 표현만 한다.
     for r in required:
         v = verdicts[r]
@@ -6404,8 +6460,9 @@ def main():
     # preflight 호환: `--self-test`는 subcommand 없이도 동작해야 한다(가로채기).
     if "--self-test" in sys.argv:
         # ★(1.1.16 · 차용 ③) self-test 는 출하 기본 동작(full)을 잰다 — 운영 기계의 데몬 값으로 결과가 갈리지 않게 밀폐(프로세스 안 주입).
-        global _BOOT_FLEET_QUERY
+        global _BOOT_FLEET_QUERY, _CLOSED_ROLES_QUERY
         _BOOT_FLEET_QUERY = lambda: "full"
+        _CLOSED_ROLES_QUERY = lambda socket: ()
         os.environ.pop("CYS_BOOT_FLEET", None)
         return cmd_self_test(None)
     # ★B18(H-DOC-2): 훅 note·문서가 인용할 팀 구성 1줄. subcommand 공간을 늘리지 않고

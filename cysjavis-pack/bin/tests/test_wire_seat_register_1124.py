@@ -221,6 +221,28 @@ class V_WinLauncher(Home):
                 self.assertIsNone(self.pf.Preflight(fix=True, skips=[], mode="fix")._register_statusline(self.files[0]))
             self.assertNotIn("CYS_PREV_STATUSLINE", self.get(self.files[0])["statusLine"]["command"])
 
+    def test_the_self_check_knows_both_spellings(self):
+        """장부 205 ② — 데몬이 `C:/…/bash.exe "…"` 로 넣은 줄을 좌석 셸의 C32 가 「미등록」 이라 했다(거꾸로도)."""
+        spec = importlib.util.spec_from_file_location("hwv", os.path.join(BIN, "tests", "test_hook_win_variant.py"))
+        hwv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hwv)
+        f = self.files[0]
+        reg = lambda: self.pf.Preflight(fix=False, skips=[], mode="fix")._statusline_registered(f)
+        for seat in (False, True):
+            for prev in ("", "my-line -x"):
+                self.put(f, {"statusLine": {"type": "command", "command": prev}} if prev else {})
+                with hwv.windows_like(self.pf, seat):
+                    self.assertIsNone(self.pf.Preflight(fix=True, skips=[], mode="fix")._register_statusline(f))
+                    self.assertTrue(reg())
+                with hwv.windows_like(self.pf, not seat):
+                    self.assertTrue(reg(), self.get(f)["statusLine"]["command"])
+        # 아닌 것은 아니다: 옛 역슬래시 꼴(바꿔 끼울 줄) · 없는 bash · 주석 위장
+        with hwv.windows_like(self.pf, True):
+            live = self.pf._cys_hook_cmd("cys-statusline.sh").split(" ", 1)[1]
+            for bad in (self.pf._hook_old_win_bs_cmd("cys-statusline.sh"), "C:/gone/bash.exe " + live, "x; exit 0 # bash " + live):
+                self.put(f, {"statusLine": {"type": "command", "command": bad}})
+                self.assertFalse(reg(), bad)
+
 
 class L_ManySeats(Home):
     CHILD = ("import sys,importlib.util as u;s=u.spec_from_file_location('pf',sys.argv[1]);m=u.module_from_spec(s);"

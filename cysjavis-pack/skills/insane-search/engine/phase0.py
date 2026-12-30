@@ -250,15 +250,15 @@ def _ytdlp_subs(url: str, timeout: int, langs: tuple[str, ...], auto: bool) -> d
             encoding="utf-8", errors="strict",  # OPP-16: high-integrity child text — fail-loud
             env=utf8_env(), timeout=max(timeout, 60), **NOWIN,
         )
-        if p.returncode == 0:
-            priority = {f"subs.{lang}.vtt": i for i, lang in enumerate(langs)}
-            files = Path(tmp).glob("subs.*.vtt")
-            for path in sorted(files, key=lambda f: (priority.get(f.name, len(langs)), f.name)):
-                text = path.read_text(encoding="utf-8")
-                segments = _parse_vtt(text)
-                if segments:
-                    return {"ok": True, "segments": segments, "stdout": text, "note": "subtitles",
-                            "language": path.name[len("subs."):-len(".vtt")]}
+        # Judge by the files, not the exit code: yt-dlp exits 1 when a later language fails (429) after ko was saved.
+        priority = {f"subs.{lang}.vtt": i for i, lang in enumerate(langs)}
+        files = Path(tmp).glob("subs.*.vtt")
+        for path in sorted(files, key=lambda f: (priority.get(f.name, len(langs)), f.name)):
+            text = path.read_text(encoding="utf-8")
+            segments = _parse_vtt(text)
+            if segments:
+                return {"ok": True, "segments": segments, "stdout": text, "note": "subtitles",
+                        "language": path.name[len("subs."):-len(".vtt")]}
     note = "no-segments" if p.returncode == 0 else (p.stderr or "").strip()[:80]
     return {"ok": False, "segments": [], "stdout": "", "note": note}
 

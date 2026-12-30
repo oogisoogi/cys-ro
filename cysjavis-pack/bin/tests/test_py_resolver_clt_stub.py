@@ -6,7 +6,7 @@
 첫 후보를 그대로 채택해, 에이전트 PATH 에서 /usr/bin 이 앞이면 스텁을 골랐고 CYS_PY 를 쓰는 훅이
 전부 조용히 실패했다. guard.sh·actprobe-kill-gate.sh 는 각자 같은 후보 루프를 갖고 있었다.
 
-하네스: 가짜 루트(CYS_TEST_SYSROOT)에 `usr/bin/python3` 스텁(**실행되면 표식 파일을 남긴다**) ·
+하네스: 가짜 루트(프리루드 사본의 _CYS_SYSROOT · sysroot_pack.py)에 `usr/bin/python3` 스텁(**실행되면 표식 파일을 남긴다**) ·
 `usr/bin/xcode-select`(CLT 유무 흉내) · 앱 번들 파이썬을 두고, PATH 앞에 가짜 `uname` 을 둬
 Darwin/Linux 를 흉내 낸다. 실제 /usr/bin 은 PATH 에 넣지 않는다(호스트 실파이썬 오채택 차단).
 축:
@@ -33,6 +33,8 @@ import tempfile
 SELF = os.path.dirname(os.path.abspath(__file__))
 HOOKS = os.environ.get("PYRES_HOOKS_DIR") or os.path.normpath(os.path.join(SELF, "..", "..", "hooks"))
 LIB = os.path.join(HOOKS, "_lib.sh")
+sys.path.insert(0, SELF)
+import sysroot_pack  # noqa: E402
 fails = []
 
 # 수정 전(base de3b2c8) 해소기 원문 — 비맥 무회귀 대조의 기준. 복사본이지만 대조 대상은 실행 결과다.
@@ -75,6 +77,8 @@ class Box:
         self.home = os.path.join(self.t, "home")
         os.makedirs(self.marks)
         os.makedirs(self.home)
+        self.hooks = sysroot_pack.hooks_at(self.root, os.path.join(self.t, "pack"), HOOKS)
+        self.lib = os.path.join(self.hooks, "_lib.sh")
         # 가짜 uname
         _w(os.path.join(self.stubbin, "uname"), "#!/bin/sh\necho %s\n" % os_name)
         # 해소기가 쓰는 외부 도구(readlink)만 링크 — /usr/bin 자체는 PATH 에 넣지 않는다
@@ -119,7 +123,7 @@ class Box:
 
     def env(self, path_dirs, extra=None):
         e = {"PATH": ":".join([self.stubbin] + path_dirs), "HOME": self.home,
-             "CYS_TEST_SYSROOT": self.root, "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"}
+             "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"}
         if extra:
             e.update(extra)
         return e
@@ -135,7 +139,7 @@ def resolve(box, path_dirs, extra=None, old=False):
     """프리루드 source 후 (CYS_PY, rc, CYS_PYBIN) — 실행 표식은 이 호출 직전에 비운다."""
     for m in os.listdir(box.marks):
         os.remove(os.path.join(box.marks, m))
-    script = (". '%s'\n" % LIB) + OLD_RESOLVER + (
+    script = (". '%s'\n" % box.lib) + OLD_RESOLVER + (
         "unset CYS_PY\n[ -n \"${PRE_CYS_PY:-}\" ] && CYS_PY=\"$PRE_CYS_PY\"\n"
         "%s; rc=$?\nprintf 'PY=%%s\\n' \"$CYS_PY\"; printf 'RC=%%s\\n' \"$rc\"\n"
         "cys_resolve_pybin; printf 'BIN=%%s\\n' \"$CYS_PYBIN\"\n"
@@ -298,7 +302,6 @@ def main():
             b.close()
 
     # ── 케이스 9: guard.sh 의미 보존 ──
-    guard = os.path.join(HOOKS, "guard.sh")
     inp = json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls"}})
 
     def run_guard(box, dirs, active):
@@ -312,7 +315,7 @@ def main():
             os.remove(af)
         e = box.env(dirs + [box.toolbin()], {"GUARD_TEST_MODE": "1", "AUTOPILOT_ACTIVE_FILE": af,
                                       "AUTOPILOT_PAUSED_FILE": pf, "CYS_NO_AUTOSTART": "1"})
-        return subprocess.run(["/bin/bash", guard], input=inp, capture_output=True, text=True,
+        return subprocess.run(["/bin/bash", os.path.join(box.hooks, "guard.sh")], input=inp, capture_output=True, text=True,
                               env=e, timeout=60)
 
     b = Box()
@@ -339,11 +342,10 @@ def main():
         b.close()
 
     # ── 케이스 10: actprobe-kill-gate.sh — 스텁만 → fail-open WARN ──
-    gate = os.path.join(HOOKS, "actprobe-kill-gate.sh")
     b = Box()
     try:
         e = b.env([os.path.join(b.root, "usr", "bin"), b.toolbin()])
-        r = subprocess.run(["/bin/bash", gate], input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "kill 1"}}),
+        r = subprocess.run(["/bin/bash", os.path.join(b.hooks, "actprobe-kill-gate.sh")], input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "kill 1"}}),
                            capture_output=True, text=True, env=e, timeout=60)
         check("c10 선행: kill-gate 프리루드 적재(소실 강등 아님)", "_lib.sh 소실" not in r.stderr, repr(r.stderr[-300:]))
         check("c10 kill-gate 스텁만 → 파이썬 부재 fail-open(exit 0)", r.returncode == 0 and "부재" in r.stderr,
@@ -356,7 +358,7 @@ def main():
     def have_git(box, dirs, extra=None):
         for m in os.listdir(box.marks):
             os.remove(os.path.join(box.marks, m))
-        script = (". '%s'\ncys_have_git; printf 'RC=%%s\\n' \"$?\"; printf 'GIT=%%s\\n' \"$CYS_GIT\"\n" % LIB)
+        script = (". '%s'\ncys_have_git; printf 'RC=%%s\\n' \"$?\"; printf 'GIT=%%s\\n' \"$CYS_GIT\"\n" % box.lib)
         r = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True,
                            env=box.env(dirs, extra), timeout=30)
         out = dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l)
@@ -391,7 +393,6 @@ def main():
         b.close()
 
     # ── 케이스 12: 부트 경로 훅 — vibe-doc-sync.sh 가 스텁 git 을 실행하지 않는다 ──
-    doc_sync = os.path.join(HOOKS, "vibecoding", "vibe-doc-sync.sh")
     b = Box()
     try:
         bun = b.bundle(os.path.join(b.root, "Applications", "cysr.app"), "BUNDLE")
@@ -399,7 +400,7 @@ def main():
         code_file = os.path.join(b.t, "proj", "a.py")
         _w(code_file, "x = 1\n", 0o644)
         e = b.env([os.path.join(b.root, "usr", "bin"), b.toolbin()])
-        r = subprocess.run(["/bin/bash", doc_sync],
+        r = subprocess.run(["/bin/bash", os.path.join(b.hooks, "vibecoding", "vibe-doc-sync.sh")],
                            input=json.dumps({"tool_name": "Edit", "tool_input": {"file_path": code_file}}),
                            capture_output=True, text=True, env=e, timeout=60)
         check("c12 선행: doc-sync 프리루드 적재·번들 파이썬 사용", "_lib.sh 소실" not in r.stderr and "BUNDLE" in b.executed(),
@@ -420,9 +421,10 @@ def main():
         probe = ("import sys, os\n"
                  "sys.path.insert(0, %r)\n"
                  "import javis_preflight as P\n"
+                 "P._CLT_ROOT = %r\n"
                  "sys.platform = %r\n"
                  "print('PLAT=%%s' %% sys.platform)\n"
-                 "print('GIT=%%s' %% (P.usable_git() or ''))\n" % (os.path.dirname(os.path.abspath(pf)), plat))
+                 "print('GIT=%%s' %% (P.usable_git() or ''))\n" % (os.path.dirname(os.path.abspath(pf)), box.root, plat))
         r = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True,
                            env=dict(box.env(dirs)), timeout=120)
         lines = r.stdout.splitlines()
@@ -450,7 +452,6 @@ def main():
         b.close()
 
     # ── 케이스 14: 부트 경로 훅 — 50-state-ledger.sh(git commit 감지) ──
-    ledger = os.path.join(HOOKS, "fullauto", "50-state-ledger.sh")
 
     def run_ledger(box, dirs, extra=None):
         for m in os.listdir(box.marks):
@@ -458,7 +459,7 @@ def main():
         binf = os.path.join(box.t, "javis_state_ledger.py")
         _w(binf, "import sys\n", 0o644)
         e = box.env(dirs + [box.toolbin()], dict(extra or {}, CYS_STATE_LEDGER_BIN=binf))
-        return subprocess.run(["/bin/sh", ledger],
+        return subprocess.run(["/bin/sh", os.path.join(box.hooks, "fullauto", "50-state-ledger.sh")],
                               input=json.dumps({"tool_name": "Bash", "cwd": box.t,
                                                 "tool_input": {"command": "git commit -m x"}}),
                               capture_output=True, text=True, env=e, timeout=60)
@@ -492,7 +493,7 @@ def main():
         script = (". '%s'\n"
                   "cys_is_clt_stub '%s/usr/bin//python3' && echo DOUBLE=stub || echo DOUBLE=notstub\n"
                   "cys_is_clt_stub '%s/usr/bin/sub/python3' && echo SUB=stub || echo SUB=notstub\n"
-                  % (LIB, b.root, b.root))
+                  % (b.lib, b.root, b.root))
         r2 = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True,
                             env=b.env([]), timeout=30)
         check("c15b 이중 슬래시 경로도 스텁으로 판정", "DOUBLE=stub" in r2.stdout, repr(r2.stdout))
@@ -503,7 +504,7 @@ def main():
                   "if [ \"${IFS+set}\" = set ]; then echo UNSET=broken; else echo UNSET=ok; fi\n"
                   "IFS=X; _cys_path_scan ls >/dev/null 2>&1; [ \"$IFS\" = X ] && echo VAL=ok || echo VAL=broken\n"
                   "set +f; _cys_path_scan ls >/dev/null 2>&1; case \"$-\" in *f*) echo GLOB=broken;; *) echo GLOB=ok;; esac\n"
-                  % LIB)
+                  % b.lib)
         r3 = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True,
                             env=b.env([b.toolbin()]), timeout=30)
         check("c15c 미설정 IFS 는 미설정으로 복원", "UNSET=ok" in r3.stdout, repr(r3.stdout))
@@ -521,7 +522,7 @@ def main():
         ef = os.path.join(box.t, "session-env-%d" % len(os.listdir(box.t)))
         open(ef, "w").close()
         script = (". '%s'\ncys_resolve_py >/dev/null 2>&1\n"
-                  "n=$(cys_export_bundle_py_env); printf 'N=%%s\\n' \"$n\"\n" % LIB)
+                  "n=$(cys_export_bundle_py_env); printf 'N=%%s\\n' \"$n\"\n" % box.lib)
         # toolbin 은 **맨 뒤**에만 붙인다(sed 등 외부 도구용 · 파이썬은 애초에 빠져 있어
         # 「첫 python3」 판정에 영향 0 — 앞에 붙이면 그 판정이 오염된다).
         r = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True,

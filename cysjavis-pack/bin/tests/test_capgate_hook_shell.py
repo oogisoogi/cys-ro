@@ -41,6 +41,8 @@ BIN = Path(__file__).resolve().parent.parent
 PACK = BIN.parent
 HOOK = PACK / "hooks" / "role-capability-gate.sh"
 LIB = PACK / "hooks" / "_lib.sh"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sysroot_pack  # noqa: E402
 sys.dont_write_bytecode = True
 
 # ★A2(v0.14.33 · 2026-09-11 · 우분투 레인 첫 실행이 잡은 두 번째 비대칭): **bash 를 먼저** 찾는다.
@@ -246,12 +248,12 @@ class _HookEnv(unittest.TestCase):
         return self.cysenvlog.read_text(encoding="utf-8").split()
 
     # ── 실행 ────────────────────────────────────────────────────────────────
-    def run_hook(self, tool="Bash", tool_input=None, session_id="s-1", cwd=None, **envkw):
+    def run_hook(self, tool="Bash", tool_input=None, session_id="s-1", cwd=None, hook=HOOK, **envkw):
         env = dict(self.env)
         env.update({k: str(v) for k, v in envkw.items()})
         payload = json.dumps({"session_id": session_id, "tool_name": tool,
                               "tool_input": tool_input or {}})
-        r = subprocess.run([SH, str(HOOK)], input=payload, env=env,
+        r = subprocess.run([SH, str(hook)], input=payload, env=env,
                            cwd=str(cwd) if cwd else None,
                            capture_output=True, text=True, timeout=90)
         return HookRun(r.returncode, r.stdout, r.stderr)
@@ -376,14 +378,15 @@ class HookDegradation(_HookEnv):
         """★reviewer=fail-closed(exit 2) · CSO=강등(exit 0) — 비대칭이 코드에 살아 있는가."""
         d = self._nopython_bin()
         # ★1.1.8 병합(P-CLT 우리 유지): 맥 해소기는 PATH 밖의 앱 번들 파이썬(/Applications/cysr.app …)과
-        #   고정 절대경로까지 찾는다 — 그 기계에서 "python 부재"를 만들려면 고정 경로 접두(CYS_TEST_SYSROOT ·
-        #   _lib.sh 시험 전용 노브)를 빈 트리로 옮겨야 한다. 운영 동작은 그대로(번들이 있으면 부재가 아니다).
+        #   고정 절대경로까지 찾는다 — 그 기계에서 "python 부재"를 만들려면 고정 경로의 뿌리를
+        #   빈 트리로 옮긴 훅 사본으로 재야 한다(sysroot_pack.py). 운영 동작은 그대로(번들이 있으면 부재가 아니다).
         sysroot = self.root / "nopy-sysroot"
         sysroot.mkdir(exist_ok=True)
-        env = {"PATH": str(d), "CYS_PY": "", "CYS_TEST_SYSROOT": str(sysroot)}
-        rev = self.run_hook("Edit", {"file_path": "/x/a.rs"}, CYS_ROLE="reviewer-codex", **env)
+        env = {"PATH": str(d), "CYS_PY": ""}
+        hook = os.path.join(sysroot_pack.hooks_at(str(sysroot), str(self.root / "nopy-pack")), HOOK.name)
+        rev = self.run_hook("Edit", {"file_path": "/x/a.rs"}, hook=hook, CYS_ROLE="reviewer-codex", **env)
         self.assertEqual(rev.rc, 2, "reviewer 가 fail-closed 가 아니다: rc=%d %r" % (rev.rc, rev.err))
-        cso = self.run_hook("CronCreate", {}, CYS_ROLE="cso", **env)
+        cso = self.run_hook("CronCreate", {}, hook=hook, CYS_ROLE="cso", **env)
         self.assertEqual(cso.rc, 0, "CSO 좌석이 벽돌이 됐다(봉인표 ②③): %r" % cso.err)
         self.assertIn("강등", cso.err)
 

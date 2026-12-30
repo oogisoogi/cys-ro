@@ -512,14 +512,11 @@ def _sweep_stale_tmp(rd):
         if pid <= 0:
             continue                     # 0·음수는 프로세스 그룹 신호 — 판정에 쓰지 않는다
         try:
-            os.kill(pid, 0)              # 신호 0 = 존재 확인만(무해)
-        except PermissionError:
-            continue                     # 실존(권한만 없음) — 보존
-        except OSError:
-            try:
+            import javis_lock            # 윈도우에서 신호 0 은 확인이 아니라 끄기가 될 수 있다 — 공용 도우미만 쓴다
+            if not javis_lock.pid_alive(pid):
                 os.remove(os.path.join(rd, name))
-            except Exception:
-                pass
+        except Exception:
+            pass
 
 
 def cmd_generate(argv):

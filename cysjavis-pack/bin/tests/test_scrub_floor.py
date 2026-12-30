@@ -174,6 +174,39 @@ class T4_T8_Fixed(unittest.TestCase):
         o = S.scrub_obj({"token": ["opaqueE5"], "비밀번호": {"x": "opaqueF6"}})
         self.assertNotIn("opaque", json.dumps(o, ensure_ascii=False))
 
+    def test_1129_mail_address_as_the_user(self):
+        for x, keep in (("smtp://me@example.com:Zq7pw9Xk@smtp.example.com:587", "smtp://me@example.com:"),
+                        ("보냄 smtps://no-reply@mail.example.com:Zq7pw9Xk@relay:465 끝", "@relay:465 끝"),
+                        ("mongodb+srv://me@example.com:Zq7pw9Xk@db.example.com/app", "@db.example.com/app")):
+            self.assertMasked(x, "Zq7pw9Xk", keep)
+        for x in ("ssh://ops@bastion.example.com:2222 admin@example.com", "ssh://ops@bastion.example.com:2222,admin@example.com",
+                  "ssh://ops@bastion.example.com:2222으로접속후admin@example.com에게보고", "smtp://me@example.com:587",
+                  "smtp://me@example.com:${PW}@relay", "smtp://me@example.com:<비밀번호>@relay"):
+            self.assertSame(x)
+
+    def test_1129_password_folded_over_a_line(self):
+        for nl in ("\n", "\r\n", "\n    "):
+            self.assertMasked("postgres://u:pas9Zq" + nl + "sword7Xk@host/db 끝", "sword7Xk", "@host/db 끝")
+            self.assertNotIn("pas9Zq", S.scrub("postgres://u:pas9Zq" + nl + "sword7Xk@host/db")[0])
+        self.assertMasked("smtp://me@example.com:pas9Zq\nsword7Xk@relay", "sword7Xk", "@relay")
+        for x in ("redis://cache:6379\nadmin@example.com", "redis://cache:6379\r\n  admin@example.com",
+                  "ssh://bastion:22\nssh://ops@bastion2:22", "redis://h:${PORT}\nops@example.com", "redis://h:<포트>\nops@example.com",
+                  "ssh://bastion:\nadmin@example.com", "postgres://u:name\n\nops@example.com", "postgres://u:name\nto ops@example.com"):
+            self.assertSame(x)
+
+    def test_1129_secrets_in_dict_keys(self):
+        j = jwt(random.Random(2))
+        o = S.scrub_obj({"postgres://a:Zq7pw9Xk@db": "x", j: 1, "정상": {"client_secret=Ab3Kq9Zz1234abcd": [1]}, 7: "y"})
+        flat = json.dumps(o, ensure_ascii=False)
+        for gone in ("Zq7pw9Xk", j, "Ab3Kq9Zz1234abcd"):
+            self.assertNotIn(gone, flat)
+        self.assertEqual((o[7], len(o), list(o)[0][:13]), ("y", 4, "postgres://a:"))
+        # 가려서 같은 이름이 되어도 값을 잃지 않는다
+        o = S.scrub_obj({"redis://:Zq7pw9Xk@c": 1, "redis://:Ab3Kq9Zz@c": 2, "redis://:Qq8Ww7Ee@c": 3})
+        self.assertEqual(list(o.values()), [1, 2, 3])
+        # 민감 이름은 그대로 남고 값만 가린다
+        self.assertEqual(S.scrub_obj({"api_token": "v", "n": 1}), {"api_token": MASK, "n": 1})
+
     def test_T5_additions_negative(self):
         for x in ("client_secret=${SECRET}", "GITHUB_TOKEN=<토큰>", "x_token=none", "client_secret=…",
                   "client_secret=Ab3Kq9Zz", "http://auth_token:50051/v1", "token_usage 12k", "secret_scan: pass",
@@ -265,6 +298,7 @@ class T10_Time(unittest.TestCase):
         "E2 질의 문자열": lambda n: "&".join("k%d_token=Ab3Kq9Zz1234abcd%d" % (i, i) for i in range(n)),
         "E10 JSON 배열 비밀": lambda n: json.dumps(["token=Ab3Kq9Zz%d" % i for i in range(n)]),
         "이름 머리만 이어짐": lambda n: "x" + "_token" * n,
+        "접힌 주소 이어짐": lambda n: "redis://u:ab\ncd\nef " * n,
     }
 
     def test_linear(self):

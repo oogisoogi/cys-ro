@@ -204,14 +204,25 @@ n8_guards=$(printf '%s\n' "$n8_mig" | grep -cE '^  StrCmp \$R0 "\$INSTDIR" ' || 
 #   · it is NEVER recursive — `RMDir /r` there would delete a real installation
 #     someone had put in that folder, which is the whole point of the empty-only cap
 #   · it is skipped when the pin target IS that folder (StrCmp … cys_pre_dir_pinned 0)
+#   · it sits where it can work: after `cys_pre_dir_pin:` and SetOutPath (the cwd cannot be
+#     removed), right behind its guard, before `cys_pre_dir_pinned:` — past that label the
+#     guard's jump lands ON it (1.1.29 · ledger 604: the counts alone stayed green there)
 n8_rmdir=$(printf '%s\n' "$n8_pre" | grep -cE '^  RMDir "\$LOCALAPPDATA\\\$\{PRODUCTNAME\}"$' || true)
 n8_rmdir_rec=$(printf '%s\n' "$n8_pre" | grep -cE '^[[:space:]]*RMDir[[:space:]]+/[rR]' || true)
 n8_rmdir_guard=$(printf '%s\n' "$n8_pre" | grep -cE '^  StrCmp \$INSTDIR "\$LOCALAPPDATA\\\$\{PRODUCTNAME\}" cys_pre_dir_pinned 0$' || true)
+n8_rmdir_place=$(printf '%s\n' "$n8_pre" | awk '
+  /^cys_pre_dir_pin:/ { s = 1; next }
+  s == 1 && /^  SetOutPath \$INSTDIR$/ { s = 2; next }
+  s == 2 && /^  StrCmp \$INSTDIR .* cys_pre_dir_pinned 0$/ { s = 3; next }
+  s == 3 && /^  RMDir "/ { s = 4; next }
+  /^cys_pre_dir_pinned:/ { if (s == 4) ok = 1; s = 9 }
+  END { print ok + 0 }')
 if [ -z "$n8_pin_line" ] || [ -z "$n8_sweep_line" ] || [ "$n8_pin_line" -ge "$n8_sweep_line" ] \
    || [ "$n8_rm" != "0" ] || [ "$n8_keys" != "2" ] || [ "$n8_legacy" != "1" ] \
    || [ "$n8_pinbody" != "3" ] || [ "$n8_guards" != "2" ] \
-   || [ "$n8_rmdir" != "1" ] || [ "$n8_rmdir_rec" != "0" ] || [ "$n8_rmdir_guard" != "1" ]; then
-  echo "FAIL[N8]: rename migration drifted — pin line=$n8_pin_line (must be < sweep line=$n8_sweep_line) · folder deletes in migration=$n8_rm (want 0) · DeleteRegKey=$n8_keys (want 2) · legacy define=$n8_legacy (want 1) · pin body lines=$n8_pinbody (want 3) · ownership guards=$n8_guards (want 2) · stray-folder RMDir=$n8_rmdir (want 1) · recursive RMDir=$n8_rmdir_rec (want 0) · its skip guard=$n8_rmdir_guard (want 1)" >&2
+   || [ "$n8_rmdir" != "1" ] || [ "$n8_rmdir_rec" != "0" ] || [ "$n8_rmdir_guard" != "1" ] \
+   || [ "$n8_rmdir_place" != "1" ]; then
+  echo "FAIL[N8]: rename migration drifted — pin line=$n8_pin_line (must be < sweep line=$n8_sweep_line) · folder deletes in migration=$n8_rm (want 0) · DeleteRegKey=$n8_keys (want 2) · legacy define=$n8_legacy (want 1) · pin body lines=$n8_pinbody (want 3) · ownership guards=$n8_guards (want 2) · stray-folder RMDir=$n8_rmdir (want 1) · recursive RMDir=$n8_rmdir_rec (want 0) · its skip guard=$n8_rmdir_guard (want 1) · RMDir between guard and cys_pre_dir_pinned=$n8_rmdir_place (want 1)" >&2
   exit 1
 fi
 echo "nsis-hook-compile: N8 OK (install dir pinned before sweep; stray new-name folder swept non-recursively behind its guard; legacy cleanup deletes 2 keys + shortcuts, never the state folder)"

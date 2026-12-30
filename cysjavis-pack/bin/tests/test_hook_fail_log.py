@@ -118,6 +118,7 @@ class T(unittest.TestCase):
         # D10 재현: PATH 에 아무것도 없다(cat·date·wc·mkdir 전부 command not found) — 셸 내장만으로 한 줄이 남아야 한다.
         r = _sh('. "%s/_lib.sh"; PATH=""; cys_hook_fail inject-background 127 x; exit 0' % HOOKS, self.env)
         self.assertEqual((r.returncode, r.stdout), (0, ""))
+        _wait_bg(self.env)      # 배경 자식이 제 줄을 덧붙이기 앞뒤 어느 때 읽느냐로 갈리지 않게(dash)
         ln = self.lines()
         self.assertEqual(len(ln), 1, ln)
         self.assertIn("시각불명(date 없음) inject-background", ln[0])

@@ -1372,6 +1372,8 @@ def _pid_alive(pid):
         import javis_lock
         return javis_lock.pid_alive(pid)
     except Exception:
+        if os.name != "posix":
+            return True      # 윈도우에서 신호 0 은 확인이 아니라 끄기가 될 수 있다 — 못 재면 살아 있다고 본다
         try:
             os.kill(int(pid), 0)
             return True

@@ -436,6 +436,23 @@ def _external_roles():
     return frozenset(_canonical_role(x.strip()) for x in raw.split(",") if x.strip())
 
 
+_CLOSED = frozenset()      # 이번 ensure 가 비워 둘 자리(사용자가 닫음) — ensure() 가 소켓을 알 때 한 번 읽어 채운다
+_IGNORE_CLOSED = False     # 새로 만드는 부서(--onboard-dept)는 같은 이름의 옛 부서가 남긴 묘비를 보지 않는다
+
+
+def _closed_roles(socket):
+    """그 데몬에서 사용자가 닫은 cso·worker(판정 정본 = javis_orchestra.user_closed_roles) — 못 읽으면 빈 집합 = 전처럼 세운다.
+
+    부트와 달리 둘 다 닫혔어도 그대로 둔다: 심박은 10분마다 돌아서, 다시 세우면 닫은 창이 10분 뒤에 되살아난다."""
+    if _IGNORE_CLOSED:
+        return frozenset()
+    try:
+        import javis_orchestra as _o
+        return frozenset(_o.user_closed_roles(socket))
+    except Exception:
+        return frozenset()
+
+
 def effective_required_roles(external=None):
     """제외 후 실제 편성 대상 역할(REQUIRED_ROLES 순서 보존 튜플).
 
@@ -445,6 +462,8 @@ def effective_required_roles(external=None):
     #   (cys boot·⑤check 와 같은 손잡이). 순수 호출(external=())은 손잡이를 보지 않는다(테스트 밀폐 · 종전 로스터 불변 핀).
     if external is None and _boot_fleet_light():
         ext = set(ext) | {r for r in REQUIRED_ROLES if r != "master"}
+    if external is None:
+        ext = set(ext) | _CLOSED
     return tuple(r for r in REQUIRED_ROLES if r not in ext)
 
 
@@ -463,7 +482,8 @@ def _boot_fleet_light():
 def _external_note():
     """detail·상태파일용 제외 표기(관측 가능성). 미설정이면 **빈 문자열** = detail 바이트 동일."""
     ext = sorted(_external_roles())
-    return (" · external-roles 제외: %s" % ",".join(ext)) if ext else ""
+    return ((" · external-roles 제외: %s" % ",".join(ext)) if ext else "") + (
+        (" · 사용자가 닫은 자리(다시 열지 않음): %s" % ",".join(sorted(_CLOSED))) if _CLOSED else "")
 
 
 def _roster_from_status(obj, require_live_agent=True):
@@ -1990,6 +2010,8 @@ def ensure(socket=None, cwd=None, force_surface=False):
     force_surface=True 면 kind 전이가 없어도 현재 상태를 1회 표면화한다(_surface 주석 참조 —
     앱 부트 레인 전용. 주기 잡은 기본값 False 로 스팸 억제 계약을 유지한다). 상태 판정·기록에는
     아무 영향이 없다(INV-1: complete 는 여전히 classify()==complete 일 때만)."""
+    global _CLOSED
+    _CLOSED = _closed_roles(socket)
     prev_obj = _read_state_obj(socket)   # 전이 감지 + ★T9 시도 원장 carry-forward
     prev = prev_obj.get("state")         # 배너 수명 신호는 전이 시에만 표면화
     # ① kill-switch — ★fail-closed(2026-08-01 F1): 허용은 exit 0 에서만, 판정 불능도 보류다.
@@ -2036,6 +2058,7 @@ def ensure(socket=None, cwd=None, force_surface=False):
             state, detail = "partial:restoring", why_restore + _external_note()
             _write_state(socket, state, detail, live, attempts=_attempts_carry(prev_obj, live))
             return state, detail
+        _CLOSED = _closed_roles(socket)      # 복원을 기다리는 사이 사용자가 닫았을 수 있다
         # ★v116-pack D1 #4: 역할 없이 남은 빈 에이전트 좌석 회수(역할이 다 차 있어도 매 틱 — 로스터 판정 앞).
         _reap_feed(socket, _reap_orphans(socket))
 
@@ -2550,6 +2573,8 @@ def _cmd_ensure(argv):
     #   데몬을 cys-dept launch 밖에서(계정격리 env 없이) 띄운 R-B1 L1 차단. 되살림은 _revive_dept 만(봉인 해제 env).
     os.environ[NO_AUTOSTART_ENV] = "1"
     if ob_dept and ob_b64:
+        global _IGNORE_CLOSED
+        _IGNORE_CLOSED = True
         onboard_arm(socket, ob_dept, ob_b64)   # 실패는 stderr 1줄 · 알림 0(편성은 그대로)
     try:
         state, detail = ensure(socket=socket, cwd=cwd, force_surface=force_surface)

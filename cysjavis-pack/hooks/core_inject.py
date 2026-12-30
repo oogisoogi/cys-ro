@@ -855,6 +855,32 @@ def all_sections(dtext, kind):
 
 
 # ── 원장(세션당 1회 · 총량) — mkdir 원자 락 + rename 회수(macOS 에 flock 없음 · DESIGN §4-5) ──
+def _owner_alive(pid):
+    """잠금 주인이 살아 있나(못 재면 살아 있다고 본다). 윈도우에서는 신호 0 을 부르지 않는다 — 확인이 아니라 그 프로세스를
+    끄는 부름이 될 수 있다(파이썬 문서 os.kill · 3.11 까지 실제로 이어짐). bin/javis_lock.pid_alive 와 같은 규약."""
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            pass
+        return True
+    try:
+        import ctypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        h = k.OpenProcess(0x1000, False, pid)     # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return ctypes.get_last_error() != 87  # 87 = 그런 프로세스 없음
+        try:
+            code = ctypes.c_ulong(0)
+            return not k.GetExitCodeProcess(h, ctypes.byref(code)) or code.value == 259
+        finally:
+            k.CloseHandle(h)
+    except Exception:
+        return True
+
+
 def _lock(lockdir):
     for _attempt in range(2):
         try:
@@ -874,14 +900,7 @@ def _lock(lockdir):
             with open(os.path.join(lockdir, "owner")) as f:
                 pid_s, ts_s = f.read().split()[:2]
             age = __import__("time").time() - float(ts_s)
-            alive = True
-            try:
-                os.kill(int(pid_s), 0)
-            except ProcessLookupError:
-                alive = False
-            except OSError:
-                alive = True
-            stale = age > LOCK_STALE_S or not alive
+            stale = age > LOCK_STALE_S or not _owner_alive(int(pid_s))
         except (OSError, ValueError):
             try:
                 stale = __import__("time").time() - os.stat(lockdir).st_mtime > LOCK_STALE_S

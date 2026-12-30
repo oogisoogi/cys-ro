@@ -306,7 +306,7 @@ cys 코어가 직접 만들어 보낸 기계 통지**다. 사람이 손으로 �
    기동**·지침 주입·프롬프트 대기까지(미설치·가동 중 역할은 건너뜀). **"필요할 때 띄우겠다"로
    미루지 마라** — 기본 함대가 떠야 '실행 준비 완료'다. 단 데몬이 `CYS_BOOT_FLEET=light` 로 떴으면(진실원 =
    데몬 · 좌석 env 무시) CSO·worker 미기동이 정상이다. 그때 빠지는 것: ①맥락 순환 집행자(clear 보류) ②`cycle-agent --verifier worker` 검증자 ③데몬 경보의 CSO 큐 적재(보류) ④죽은 좌석 회수·원장 고아 정리 — 필요하면 `cys launch-agent --role cso --agent claude`(worker 도 같은 꼴).
-   ★**기본 함대 = master · CSO · worker 1기**(박사님 결정 2026-09-10 · 기계·구독과 무관한
+   ★**기본 함대 = master · CSO · worker 1기**(2026-09-10 결정 · 기계·구독과 무관한
    **보편 정책**). 주소: `--to cso` / `--to worker`.
    ★**리뷰어는 기본 함대가 아니다 — 필요할 때 연다**(온디맨드). 리뷰어 부재는 **결손이 아니라
    정상 상태**이고, `cys boot` 도 ⑤check 도 리뷰어를 요구하지 않는다. **손으로 리뷰어 좌석을
@@ -515,7 +515,7 @@ cys 코어가 직접 만들어 보낸 기계 통지**다. 사람이 손으로 �
   제출이 안 된 채 멈추는 경로가 있다(「[Pasted text #1 +N lines]」). 스폰 경로(boot_node·
   phoenix fresh)가 세션 jsonl 로 재고 Return 을 최대 3회 보낸 뒤 결과를 기록한다 —
   부트 보고 전에 `python3 "${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_awaken.py" status` 를 본다.
-  `unconfirmed` 인 자리가 있으면(또는 `[awaken] … 각성 미확인` 보고가 오면) 박사님께 넘기지 말고
+  `unconfirmed` 인 자리가 있으면(또는 `[awaken] … 각성 미확인` 보고가 오면) 오너에게 넘기지 말고
   `javis_awaken.py nudge --role <역할>` 로 Return 을 보내고 재확인한다(exit 0=확인 · 1=여전히 미확인).
   nudge 도 1이면 그때 그 자리를 막힘으로 보고한다. ⚠화면을 보고 Enter 를 치지 마라 — 빈 입력줄의
   Enter 는 프롬프트 제안을 제출할 수 있다(nudge 는 기록된 같은 pid 의 새 좌석에만 Return 을 보낸다).

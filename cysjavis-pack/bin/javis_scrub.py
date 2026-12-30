@@ -106,7 +106,8 @@ _PATS = _SECRET_PATTERNS
 _JWT = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
 _CONN = re.compile(r"(?i)(?<![A-Za-z0-9+.-])(?:postgres(?:ql)?|mysql|mariadb|redis|rediss|amqps?|mongodb(?:\+srv)?|"
                    r"smtps?|ftps?|sftp|ldaps?|mssql|sqlserver|clickhouse|cockroachdb|nats|kafka|smb|cifs|ssh|imaps?|pop3s?)(?:\+[a-z0-9]+)?://"
-                   r"[^\s:/@'\"?#]*:([^\s/@'\"?#,;)|]+)@(?=[A-Za-z0-9\[])")
+                   r"[^\s:/@'\"?#]*(?:@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?=:(?!\d{2,5}[^\x00-\x7f])))?:"        # 메일이 사용자 칸(뒤가 「포트+한글」 이면 아님)
+                   r"([^\s/@'\"?#,;)|]+(?:(?<!:)(?<!:\d\d)(?<!:\d{3})(?<!:\d{4})(?<!:\d{5})\r?\n[ \t]*[^\s/@'\"?#,;)|]+)?)@(?=[A-Za-z0-9\[])")   # 한 번 접힌 비밀번호(앞 토막이 포트면 아님)
 _COMBO = re.compile(r"(?<![A-Za-z0-9_/@:])[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_(?i:secret|token|password|passwd|api_?key|secret_access_key)"
                     r"\s*[:=]\s*[\"']?(?=[!-~])(?=[^\s,;&|\"'()\[\]]{0,511}[A-Za-z0-9])[^\s,;&|\"'()\[\]]{1,512}")
 _SEP = re.compile(r"://")
@@ -133,7 +134,7 @@ def _added(n_text):
         while a > max(0, m.start() - 32) and (n_text[a - 1].isascii() and (n_text[a - 1].isalnum() or n_text[a - 1] in "+.-")):
             a -= 1
         mm = _CONN.match(n_text, a)
-        if mm and not re.fullmatch(r"<[^>]*>|\$\{[^}]*\}", mm.group(1)):
+        if mm and not re.fullmatch(r"(?:<[^>]*>|\$\{[^}]*\})(?:\r?\n.*)?", mm.group(1)):
             out.append(mm.span(1))
     for m in _KW.finditer(n_text):                       # 핵심어 자리에서만 이름 머리부터 맞춰 봄
         a = m.start()
@@ -393,14 +394,20 @@ def _floor_obj(obj):
     if isinstance(obj, str):
         return scrub(obj)[0]
     if isinstance(obj, dict):
-        out = {}
+        names = {k: scrub(k)[0] if isinstance(k, str) else k for k in obj}     # 이름에 든 비밀(주소 · JWT)도 가린다
+        out, taken = {}, {k for k, name in names.items() if name == k}
         for k, v in obj.items():
+            name, i = names[k], 2
+            if name != k:                                # 가려서 같은 이름이 되면 #2, #3 … — 값을 잃지 않는다
+                while name in taken:
+                    name, i = "%s#%d" % (names[k], i), i + 1
+                taken.add(name)
             if isinstance(v, str) and _SECRET_KEY_RE.search(str(k)):
-                out[k] = MASK.strip()
+                out[name] = MASK.strip()
             elif isinstance(v, (dict, list, tuple)) and _key_any(k):
-                out[k] = _all_masked(v)
+                out[name] = _all_masked(v)
             else:
-                out[k] = _floor_obj(v)
+                out[name] = _floor_obj(v)
         return out
     if isinstance(obj, list):
         return [_floor_obj(v) for v in obj]
@@ -424,7 +431,7 @@ def scrub(text, bare_random=False):
 
 
 def scrub_obj(obj, bare_random=False):
-    """dict/list/tuple/str 재귀 마스킹 — str 값만 교체, 키·구조·비문자열 보존."""
+    """dict/list/tuple/str 재귀 마스킹 — str 값과 이름에 든 비밀만 교체, 구조·비문자열 보존."""
     if bare_random:
         raise ValueError("javis_scrub: bare_random 층은 이 판에 없다")
     if _ENGINE_V1:

@@ -161,7 +161,8 @@ export const QUEUE_REMOVED = "queue_removed";
 export const QUEUE_REMOVED_LABEL = "대기에서 빠짐";
 export const QUEUE_REMOVED_NOTE = "마스터 쪽 대기에서 빠졌어요 — 마스터가 이 말을 읽지 않았을 수 있어요. 필요하면 다시 보내 주세요(저절로 다시 보내지 않아요).";
 export const QUEUE_LOST = "queue_lost";
-export const QUEUE_LOST_NOTE = "마스터가 이 말을 받아 둔 채로 다시 시작해서 이 말을 읽었는지 확인하지 못했어요. 저절로 다시 보내지 않아요. 필요하면 「다시 보내기」를 눌러 주세요.";
+// 까닭(마스터가 다시 시작함 등)은 말하지 않는다 — 앱만 다시 켠 때도 이 상태가 될 수 있다(그 말을 믿고 누르면 두 번 간다).
+export const QUEUE_LOST_NOTE = "마스터가 이 말을 받았는지 아직 확인하지 못했어요. 이미 받았을 수도 있으니, 답이 없을 때만 「다시 보내기」를 눌러 주세요(저절로 다시 보내지는 않아요).";
 
 export function queueEnded(m: Msg): boolean {
   return m.code === QUEUE_REMOVED || m.code === QUEUE_LOST;

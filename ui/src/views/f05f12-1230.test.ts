@@ -181,7 +181,8 @@ describe("F05", () => {
     expect(m.code).toBe("queue_lost");
     expect(stepLabel(m)).toBe("전해지지 않았을 수 있어요");
     expect(m.note).toContain("다시 보내기");
-    expect(m.note).not.toContain("사라졌어요");
+    expect(m.note).toContain("이미 받았을 수도 있으니, 답이 없을 때만");
+    expect(m.note).not.toMatch(/사라졌어요|다시 시작|꺼/); // 까닭을 단정하지 않는다(앱만 다시 켠 때도 이 글이 보인다)
     expect(JSON.parse(mem.get(key)!).items).toEqual([{ ...item, lost: true }]);
     row.agent_alive = true;
     row.exited = false;

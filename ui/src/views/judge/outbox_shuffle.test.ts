@@ -25,12 +25,12 @@ export function world(seed: number) {
   const trace: string[] = [];
   // 세계의 참
   let now = 1_000_000, seat = 5, sid = "s1", nth = 0, typed = 0;
-  const files: Record<string, { kind: "queued" | "read" | "dropped" | "noise"; text: string }[]> = { s1: [] };
+  const files: Record<string, { kind: "queued" | "read" | "dropped" | "noise"; text: string; other?: true }[]> = { s1: [] };
   let inbox: { text: string; shown: boolean }[] = []; // 마스터 쪽 대기
   let working = false, prompt = false;
   let diskOk = true;
   let disk: string | null = null;
-  const truth = new Map<string, { inserted: number; presses: number; informed: number; run: number; known: boolean; saved: boolean; gone: boolean; order: number }>();
+  const truth = new Map<string, { inserted: number; presses: number; informed: number; run: number; other: boolean; claimed: boolean; overruled: boolean; known: boolean; saved: boolean; gone: boolean; order: number }>();
   let lastAuto = 0;
   // 앱
   let box: Box = emptyBox();
@@ -110,7 +110,7 @@ export function world(seed: number) {
   const acts: Record<string, () => void> = {
     type: () => {
       const text = "말" + ++typed;
-      truth.set(text, { inserted: 0, presses: 0, informed: 0, run: runNo, known: false, saved: false, gone: false, order: typed });
+      truth.set(text, { inserted: 0, presses: 0, informed: 0, run: runNo, other: false, claimed: false, overruled: false, known: false, saved: false, gone: false, order: typed });
       app({ t: "add", id: "m" + typed, text, at: now });
     },
     // 문턱이 열려 저장까지 함(쓰기는 다른 걸음 — 그 사이 꺼질 수 있다)
@@ -128,7 +128,7 @@ export function world(seed: number) {
       const t = truth.get(r.text)!;
       if (t.run !== runNo) bad.push(`① 「${r.text}」 를 다시 켠 뒤 누르지 않았는데 씀`);
       if (t.known) bad.push(`① 「${r.text}」 가 간 것을 보고도 다시 씀`);
-      if (files[sid].some((x, i) => x.kind === "read" && x.text === r.text && r.tries.some((y) => y.result !== "refused" && y.sid === sid && y.from !== null && y.from <= i))) bad.push(`① 「${r.text}」 가 기록에 있는데 안 보고 씀`);
+      if (!t.overruled && files[sid].some((x, i) => x.kind === "read" && !x.other && x.text === r.text && r.tries.some((y) => y.result !== "refused" && y.sid === sid && y.from !== null && y.from <= i))) bad.push(`① 「${r.text}」 가 기록에 있는데 안 보고 씀`);
       flight = { text: r.text, id: r.id, n: r.tries.length, run: runNo, seat, stage: "saved" };
     },
     send: () => {
@@ -156,6 +156,8 @@ export function world(seed: number) {
       if (id === undefined) return;
       if (e.out === "written" && byText(e.text)?.tries.length === e.n + 1 && byText(e.text)!.tries[e.n].result === "open") truth.get(e.text)!.known = true;
       if (e.out === "refused" || e.out === "failed") truth.get(e.text)!.known = false;
+      // 데몬이 「썼다」 고 답했고 같은 글이 읽혔으면 이 말의 것으로 본다(그 뒤의 거부는 못 되돌린다 · 1초 안에 남이 같은 글을 친 때만).
+      if (e.out === "written" && truth.get(e.text)!.other) truth.get(e.text)!.claimed = true;
       app({ t: "answer", id, n: e.n, out: e.out });
     },
     silent: () => {
@@ -183,6 +185,12 @@ export function world(seed: number) {
       lastAuto = Math.max(0, ...[...truth.values()].filter((t) => t.inserted > 0 && t.presses === 0).map((t) => t.order));
       files[sid].push({ kind: "dropped", text: x.text });
     },
+    // 사람이 작업 화면이나 폰에서 같은 글을 친다 — 앱은 그것이 남의 것인 줄 모른다.
+    outside: () => {
+      if (!flight) return;
+      truth.get(flight.text)!.other = true;
+      files[sid].push({ kind: "read", text: flight.text, other: true });
+    },
     noise: () => void files[sid].push({ kind: "noise", text: "" }),
     work: () => void (working = !working),
     prompt: () => void (prompt = !prompt),
@@ -207,6 +215,7 @@ export function world(seed: number) {
       const t = truth.get(r.text)!;
       t.presses++;
       t.informed += Number(wide);
+      t.overruled ||= r.ask === "unsure"; // 같은 글이 읽힌 것을 보고도 보내기로 했다
       t.run = runNo;
       t.known = false;
       if (wide && !rest) bad.push(`② 마스터가 쉬지 않는데 「${r.text}」 의 누름을 받음`);
@@ -229,7 +238,7 @@ export function world(seed: number) {
   const check = () => {
     if (disk !== read) kept = load(disk)?.recs.map((r) => r.text) ?? [];
     read = disk;
-    for (const [text, t] of truth) if (t.saved && !t.gone && !kept.includes(text)) bad.push(`② 「${text}」 가 저장에 없음`);
+    for (const [text, t] of truth) if (t.saved && !t.gone && !t.claimed && !kept.includes(text)) bad.push(`② 「${text}」 가 저장에 없음`);
   };
   const step = (name: string) => {
     trace.push(name);
@@ -255,7 +264,7 @@ export function world(seed: number) {
     if (auto) bad.push(`④ 「${auto.text}」 가 아직 저절로 나갈 말로 남음`);
     for (const r of box.recs) {
       if (standOf(box, r).hand === "none") bad.push(`④ 「${r.text}」 가 ${r.place} 에 굳음`);
-      if (files[sid].some((x, i) => x.kind === "read" && x.text === r.text && r.tries.some((t) => t.sid === sid && t.from !== null && t.from <= i))) bad.push(`⑤ 「${r.text}」 는 읽혔는데 ${r.place}/${r.ask}`);
+      if (files[sid].some((x, i) => x.kind === "read" && !x.other && r.ask !== "unsure" && !truth.get(r.text)!.overruled && x.text === r.text && r.tries.some((t) => t.sid === sid && t.from !== null && t.from <= i))) bad.push(`⑤ 「${r.text}」 는 읽혔는데 ${r.place}/${r.ask}`);
     }
   };
   return { names: Object.keys(acts), rnd, step, settle, bad, trace, truth, box: () => box };

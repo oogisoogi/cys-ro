@@ -38,7 +38,7 @@ describe("옮겨 가는 길(표)", () => {
     ["답 없음", ans("a", "lost"), { writing: "unknown" }],
     ["데몬이 맡음", ans("a", "daemon"), { writing: "put", seeking: "put" }],
     ["차례에 세웠다는 기록", { t: "queued", id: "a" }, { put: "queued", seeking: "queued", unknown: "queued", again: "queued" }],
-    ["기록에서 읽힘", { t: "read", id: "a" }, { put: "읽음", queued: "읽음", seeking: "읽음", unknown: "읽음", again: "읽음" }],
+    ["기록에서 읽힘", { t: "read", id: "a" }, { put: "읽음", queued: "읽음", seeking: "unknown/unsure", unknown: "읽음", again: "읽음" }],
     ["대기에서 빠짐", { t: "dropped", id: "a" }, { put: "noted/dropped", queued: "noted/dropped", seeking: "noted/dropped", unknown: "noted/dropped" }],
     ["세션이 바뀜", { t: "session", seat: 5, sid: "s2" }, { put: "unknown/nofile", queued: "unknown/nofile", seeking: "unknown/nofile", unknown: "unknown/nofile" }],
     ["좌석이 끝남", { t: "ended", seat: 5 }, { put: "unknown/ended", queued: "unknown/ended", seeking: "unknown/ended" }],
@@ -87,9 +87,31 @@ describe("규칙 1 — 말 하나 = 기록 하나", () => {
     const seen = next(writing, { t: "read", id: "a" });
     expect(at(seen)).toBe("writing");
     expect(at(next(seen, ans("a", "written")))).toBe("읽음");
-    expect(at(next(seen, ans("a", "lost")))).toBe("읽음");
+    expect(at(next(seen, ans("a", "lost")))).toBe("unknown/unsure");
     expect(at(next(seen, ans("a", "refused")))).toBe("noted"); // 한 글자도 안 들어갔다 = 남이 친 같은 글
     expect(at(next(seen, { t: "abort", id: "a" }))).toBe("noted");
+  });
+  it("답을 모르는 말은 같은 글이 읽혔다고 지우지 않는다 — 다시 켜도 남고, 늦은 답이 정한다", () => {
+    const unsure = next(seeking, { t: "read", id: "a" });
+    expect(at(unsure)).toBe("unknown/unsure");
+    for (const b of [reopen(unsure), reopen(next(writing, { t: "read", id: "a" }))]) {
+      expect(at(b)).toBe("unknown/unsure");
+      expect(at(next(b, { t: "answer", id: "r1", n: 0, out: "refused" }))).toBe("noted/restarted");
+      expect(at(next(b, { t: "answer", id: "r1", n: 0, out: "written" }))).toBe("읽음");
+      expect(at(run(b, free(0), end(900_000), { t: "session", seat: 5, sid: "s2" }, { t: "ended", seat: 5 }))).toBe("unknown/unsure");
+    }
+    expect(at(next(unsure, ans("a", "refused")))).toBe("noted");
+    // 대기에서 빠진 옛 시도는 「썼다」 는 답이 아니다 — 답을 모르는 새 시도까지 지우지 않는다
+    const second = run(put, { t: "dropped", id: "a" }, { t: "press", id: "a", at: 9 }, write("a"), { t: "read", id: "a" });
+    expect([at(second), at(reopen(second)), risky(reopen(second).recs[0])]).toEqual(["writing", "unknown/unsure", true]);
+    // 읽힌 것을 본 뒤에 온 옛 기록(차례에 섬 · 대기에서 빠짐)이 그 사실을 지우지 않는다
+    const two = run(second, ans("a", "lost", 1), { t: "queued", id: "a" });
+    expect([at(two), two.recs[0].q]).toEqual(["unknown/unsure", true]);
+    const both = run(again, write("a", { looked: true }), ans("a", "lost", 1));
+    const open2 = { ...both, recs: both.recs.map((r) => ({ ...r, tries: r.tries.map((t) => ({ ...t, result: "open" as const })) })) };
+    expect(at(run(open2, { t: "read", id: "a" }, { t: "dropped", id: "a" }))).toBe("unknown/unsure");
+    // 대기에 들어간 같은 글도 마찬가지 — 이 시도가 한 글자도 안 들어갔으면 남의 것이다
+    expect(at(run(seeking, { t: "queued", id: "a" }, ans("a", "refused")))).toBe("noted");
   });
   it("둘째 시도가 거부돼도 앞 시도가 읽혔으면 읽음", () => {
     const b = run(again, write("a", { looked: true }), { t: "read", id: "a" });
@@ -222,7 +244,7 @@ describe("규칙 4 — 차례는 번호로", () => {
 describe("저장", () => {
   it("남은 말이 없으면 null · 쓰는 중에 본 것도 저장한다(읽은 자리는 이미 지나갔다)", () => {
     expect(dump(next(put, { t: "read", id: "a" }))).toBeNull();
-    expect(at(reopen(next(writing, { t: "read", id: "a" })))).toBe("읽음");
+    expect(reopen(next(writing, { t: "read", id: "a" })).recs[0].seen).toBe("read");
     const q = reopen(next(writing, { t: "queued", id: "a" }));
     expect([at(q), q.recs[0].q]).toEqual(["unknown", true]);
   });

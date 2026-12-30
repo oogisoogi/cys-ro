@@ -41,7 +41,8 @@ export interface OutRec {
   /** 마스터 쪽 대기에 들어간 것을 봤다(보이는 이름에만 씀) */
   q?: true;
   tries: Try[];
-  /** 쓰는 중에 기록에서 먼저 보인 것 — 답이 와야 이 말의 것인지 안다. 저장한다: 읽은 자리는 이미 지나갔으므로 여기 없으면 다시 못 찾는다 */
+  /** 답을 모르는 시도인데 기록에서 같은 글이 보였다 — 「썼다」 는 답이 와야 이 말의 것인지 안다(작업 화면이나 폰에서 친 같은 글일 수 있다).
+   *  그때까지 지우지 않는다. 저장한다: 읽은 자리는 이미 지나갔으므로 여기 없으면 다시 못 찾는다 */
   seen?: "queued" | "read";
 }
 export interface Gap {
@@ -90,8 +91,9 @@ export const emptyBox = (): Box => ({ last: 0, recs: [], passed: 0, gaps: [], li
 /** 갔을 수 있는 시도인가 — 거부됨·대기에서 빠짐은 안 갔음이 확정이다. */
 const mayHaveGone = (t: Try): boolean => t.result !== "refused" && t.result !== "dropped";
 const lastGone = (r: OutRec): Try | undefined => r.tries.filter(mayHaveGone).at(-1);
+const anyGone = (r: OutRec): boolean => r.tries.some(mayHaveGone);
 /** 다시 보내면 두 번 갈 수 있는 말인가 — 단추 옆에 「이미 받았다면 두 번 가요」 를 적는다. */
-export const risky = (r: OutRec): boolean => r.tries.some(mayHaveGone);
+export const risky = (r: OutRec): boolean => r.seen === "read" || anyGone(r);
 export const gapsOf = (b: Box, r: OutRec): Gap[] => b.gaps.filter((g) => r.tries.some((t) => mayHaveGone(t) && t.sid === g.sid && (t.from === null || t.from < g.to)));
 
 /** 규칙 2 — 마스터가 쉬는가. 하나라도 모르면 쉼이 아니다. questionOpen 이 undefined = 그 칸이 없는 옛 데몬(승인 대기까지만 막힌다). */
@@ -169,9 +171,10 @@ const swap = (b: Box, r: OutRec): Box => ({ ...b, recs: b.recs.map((x) => (x.id 
 const setTry = (r: OutRec, n: number, p: Partial<Try>): OutRec => ({ ...r, tries: r.tries.map((t, i) => (i === n ? { ...t, ...p } : t)) });
 const lose = (r: OutRec, ask: string): OutRec => ({ ...r, place: "unknown", ask });
 
-/** 기록에서 본 것을 자리에 옮긴다. 쓰는 중이면 답이 올 때까지 적어만 둔다. */
+/** 기록에서 본 것을 자리에 옮긴다. 쓰는 중이면 답이 올 때까지 적어만 둔다. 「썼다」 는 답이 없는 말은 읽힌 것으로 지우지 않고 사람에게 묻는다(unsure). */
 function show(b: Box, r: OutRec, seen: "queued" | "read"): Box {
   if (r.place === "writing") return swap(b, { ...r, seen: r.seen === "read" ? "read" : seen });
+  if (seen === "read" && !r.tries.some((t) => t.result === "written" || t.result === "daemon")) return swap(b, { ...r, place: "unknown", ask: "unsure", go: undefined, seen });
   return seen === "read" ? take(b, r) : swap(b, { ...r, place: "queued", q: true, ask: undefined, go: undefined, seen: undefined });
 }
 
@@ -183,10 +186,11 @@ function answer(b: Box, r: OutRec, e: Extract<OutEvent, { t: "answer" }>): Box {
   if (e.out === "refused" || e.out === "failed") {
     if (!mayHaveGone(was)) return b;
     const next = setTry(r, e.n, { result: "refused", rid });
-    if (r.place === "queued") return risky(next) ? swap(b, next) : b; // 대기에 들어간 것을 봤다 = 이 시도뿐이면 거부 쪽이 틀렸다
-    if (!last || r.place === "noted") return tidy(swap(b, next));
+    if (r.place === "queued" && anyGone(next)) return swap(b, next);
+    if (r.place === "queued" && was.result !== "open") return b; // 「썼다」 는 답도 대기에 들어간 것도 봤다 = 거부 쪽이 틀렸다
+    if ((!last && anyGone(next)) || r.place === "noted") return tidy(swap(b, next));
     const back: OutRec = { ...next, place: "noted", seen: undefined, ask: r.old ? "restarted" : e.out === "failed" ? "failed" : undefined };
-    if (r.seen && risky(next)) return show(b, back, r.seen); // 본 것은 앞 시도의 것이었다
+    if (r.seen && anyGone(next)) return show(b, back, r.seen); // 본 것은 앞 시도의 것이었다
     return tidy(swap(b, back));
   }
   if (e.out === "lost") {
@@ -196,7 +200,7 @@ function answer(b: Box, r: OutRec, e: Extract<OutEvent, { t: "answer" }>): Box {
   }
   if (was.result !== "open") return rid === was.rid ? b : swap(b, setTry(r, e.n, { rid }));
   const next = setTry(r, e.n, { result: e.out, rid });
-  if (!last || r.place === "queued") return swap(b, next);
+  if (!last || r.place === "queued") return r.seen && r.place !== "writing" ? show(b, next, r.seen) : swap(b, next);
   // 늦은 답이 「갔다」 고 하면 눌러 둔 다시 보내기도 거둔다(아직 안 쓴 둘째 시도).
   const put: OutRec = { ...next, place: "put", ask: undefined, go: undefined, seen: undefined };
   return r.seen ? show(b, put, r.seen) : swap(b, put);
@@ -221,25 +225,26 @@ export function next(b: Box, e: OutEvent): Box {
     case "abort": {
       if (!r || r.place !== "writing") return b;
       const back: OutRec = { ...r, place: "noted", seen: undefined, tries: r.tries.slice(0, -1) };
-      return r.seen && risky(back) ? show(b, back, r.seen) : swap(b, back);
+      return r.seen && anyGone(back) ? show(b, back, r.seen) : swap(b, back);
     }
     case "answer":
       return r ? answer(b, r, e) : b;
     case "queued":
-      return r && risky(r) && r.place !== "queued" ? show(b, r, "queued") : b;
+      if (!r || !anyGone(r) || r.place === "queued") return b;
+      return r.seen === "read" ? (r.q ? b : swap(b, { ...r, q: true })) : show(b, r, "queued"); // 못 읽은 구간을 나중에 읽으면 차례가 거꾸로 온다
     case "read":
       return r && r.tries.some((t) => t.result !== "refused") ? show(b, r, "read") : b;
     case "dropped": {
       const n = r ? r.tries.findIndex((t, i) => mayHaveGone(t) && !(r.place === "writing" && i === r.tries.length - 1)) : -1;
       if (!r || n < 0) return b;
       const cut = setTry(r, n, { result: "dropped" });
-      if (r.place === "writing" || r.place === "noted") return tidy(swap(b, cut));
-      return tidy(swap(b, risky(cut) ? { ...cut, place: "unknown", ask: undefined } : { ...cut, place: "noted", ask: "dropped", go: undefined }));
+      if (r.place === "writing" || r.place === "noted" || (r.seen === "read" && anyGone(cut))) return tidy(swap(b, cut));
+      return tidy(swap(b, anyGone(cut) ? { ...cut, place: "unknown", ask: undefined, seen: undefined } : { ...cut, place: "noted", ask: "dropped", go: undefined, seen: undefined }));
     }
     case "press": {
       if (!r || standOf(b, r).hand !== "click") return b;
       if (risky(r) && (b.free === null || (gapsOf(b, r).length > 0 && !e.looked))) return b;
-      return swap(b, { ...r, place: "noted", text: e.text ?? r.text, okAt: e.at, go: true, ask: undefined, old: undefined });
+      return swap(b, { ...r, place: "noted", text: e.text ?? r.text, okAt: e.at, go: true, ask: undefined, old: undefined, seen: undefined });
     }
     case "ask":
       return r && r.place === "noted" ? swap(b, { ...r, ask: e.why, go: undefined }) : b;
@@ -290,11 +295,11 @@ export function next(b: Box, e: OutEvent): Box {
   }
 }
 
-/** 갔을 수 있고 쓰는 중도 적음도 아닌 말에만. */
+/** 갔을 수 있고 쓰는 중도 적음도 아닌 말에만. 같은 글이 읽혀 사람에게 묻는 말(unsure)은 그대로 둔다. */
 function map(b: Box, f: (r: OutRec) => OutRec): Box {
   let changed = false;
   const recs = b.recs.map((r) => {
-    if (r.place === "noted" || r.place === "writing") return r;
+    if (r.place === "noted" || r.place === "writing" || r.seen === "read") return r;
     const x = f(r);
     if (x.place === r.place && x.ask === r.ask) return r;
     changed = true;
@@ -359,7 +364,7 @@ export function load(raw: string | null): Box | null {
   const gaps = (Array.isArray(o.gaps) ? o.gaps : []).filter((g): g is Gap => !!g && str(g.sid) && nat(g.from) && nat(g.to)).map((g) => ({ sid: g.sid, from: g.from, to: g.to }));
   const l = o.live as Box["live"] | undefined;
   const b = tidy({ last, recs: recs.sort((x, y) => x.no - y.no), passed, gaps: join(gaps), live: l && str(l.sid) && nat(l.off) ? { sid: l.sid, off: l.off } : null, free: null });
-  return [...read].reduce((x, id) => next(x, { t: "read", id }), b); // 쓰는 중에 읽힌 것을 보고 꺼졌다 = 모름 + 읽힘
+  return [...read].reduce((x, id) => next(x, { t: "read", id }), b); // 같은 글이 읽힌 것을 보고 꺼졌다
 }
 
 /** 1.1.29 까지의 두 열쇠(붙잡은 말 · 받아 둔 말) → 상자. 새 저장이 확인된 뒤에만 부르는 쪽이 옛 열쇠를 지운다. */

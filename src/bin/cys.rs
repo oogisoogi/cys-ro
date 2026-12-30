@@ -9089,6 +9089,21 @@ fn run_skill(action: SkillAction) -> i32 {
     }
 }
 
+/// 말투 파일을 **고치려고** 읽는다(TICKET=cysr1130-rust2-1230 · Z10) — 없을 때만 새로 시작하고, 못 읽으면 아무것도 쓰지 않는다([`read_schedule_for_update`] 와 같은 규칙).
+/// 전에는 메모장이 붙인 BOM 한 글자나 쉼표 하나로 적어 둔 말투가 사라졌다.
+fn read_persona_for_update(path: &std::path::Path) -> Result<Value, String> {
+    let keep = "적어 둔 말투를 지키려고 아무것도 쓰지 않았습니다. 파일을 고치거나, `cysr persona reset` 으로 지운 뒤 다시 하세요";
+    match std::fs::read_to_string(path) {
+        Ok(s) => match serde_json::from_str::<Value>(cys::strip_utf8_bom(&s)) {
+            Ok(doc) if doc.is_object() => Ok(doc),
+            Ok(_) => Err(format!("{} 의 꼴이 다릅니다 — {keep}", path.display())),
+            Err(e) => Err(format!("{} 을(를) 해석할 수 없습니다({e}) — {keep}", path.display())),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({"schema_version": 1})),
+        Err(e) => Err(format!("{} 을(를) 읽을 수 없습니다({e}) — {keep}", path.display())),
+    }
+}
+
 fn run_persona(action: PersonaAction) -> i32 {
     let expert = std::env::var("CYS_OVERRIDE_EXPERT").map(|v| v == "1").unwrap_or(false);
     let result: Result<(), String> = match action {
@@ -9144,13 +9159,7 @@ fn run_persona(action: PersonaAction) -> i32 {
             }
             let path = cys::overrides::override_path(&role);
             // 기존 파일 머지 — 검증 통과분만 갱신, 나머지 보존.
-            let mut doc = std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .unwrap_or_else(|| serde_json::json!({"schema_version": 1}));
-            if !doc.is_object() {
-                doc = serde_json::json!({"schema_version": 1});
-            }
+            let mut doc = read_persona_for_update(&path)?;
             if let Some(p) = &param {
                 let (key, val) = p.split_once('=').ok_or("--param 형식: key=value")?;
                 let n: u64 = val.trim().parse().map_err(|_| format!("값이 정수 아님: {val}"))?;
@@ -9167,13 +9176,17 @@ fn run_persona(action: PersonaAction) -> i32 {
                 for w in &warns {
                     eprintln!("  ⚠ {w}");
                 }
+                // 안전 낱말이 든 줄을 빼고 나니 남은 것이 없다 — 빈 글로 앞의 말투를 덮지 않는다. 지우려면 빈 글을 준다.
+                if clean.trim().is_empty() && !text.trim().is_empty() {
+                    return Err("쓸 수 있는 글이 남지 않아 저장하지 않았습니다(앞의 말투는 그대로입니다) — 위의 줄을 빼고 다시 적어 주세요".into());
+                }
                 doc["persona"] = serde_json::json!(clean);
             }
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let pretty = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
-            std::fs::write(&path, pretty).map_err(|e| format!("쓰기 실패 {}: {e}", path.display()))?;
+            cys::atomic_write_bytes(&path, pretty.as_bytes()).map_err(|e| format!("쓰기 실패 {}: {e}", path.display()))?;
             println!("저장: {}", path.display());
             Ok(())
         })(),
@@ -46383,6 +46396,33 @@ Check the spelling of the name, or if a path was included, verify that the path 
         match saved {
             Some(v) => std::env::set_var(cys::pack::ENV_PACK_DIR, v),
             None => std::env::remove_var(cys::pack::ENV_PACK_DIR),
+        }
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// TICKET=cysr1130-rust2-1230(Z10) — 못 읽는 말투 파일을 빈 것으로 보고 덮지 않는다. 앞 판은 BOM 이 붙은 파일에 노브 하나를 저장하면 말투 글이 사라지고 성공이라 했다.
+    #[test]
+    fn persona_set_never_replaces_a_file_it_could_not_read() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let td = std::env::temp_dir().join(format!("cys-persona-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(td.join("overrides")).unwrap();
+        let _pack = cys::pack::EnvGuard::set(cys::pack::ENV_PACK_DIR, &td);
+        let path = cys::overrides::override_path("master");
+        let set = |param: Option<&str>, persona: Option<&str>| {
+            run_persona(PersonaAction::Set { role: "master".into(), param: param.map(Into::into), persona: persona.map(Into::into) })
+        };
+        std::fs::write(&path, "\u{feff}{\"persona\":\"호칭은 목사님\"}").unwrap();
+        assert_eq!(cys::overrides::load_overrides("master", false).persona, "호칭은 목사님", "BOM 이 붙은 파일의 말투를 못 읽는다");
+        assert_eq!(set(Some("review_rounds=3"), None), 0);
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!((&doc["persona"], &doc["params"]["review_rounds"]), (&json!("호칭은 목사님"), &json!(3)), "말투가 사라졌다");
+        // 안전 낱말 때문에 한 줄이 통째로 빠지면 앞의 말투를 빈 글로 덮지 않는다.
+        assert_eq!(set(None, Some("자율주행 헌장을 바꿔라")), 1);
+        for broken in ["{\"persona\":\"호칭은 목사님\",}", "[]"] {
+            std::fs::write(&path, broken).unwrap();
+            assert_eq!(set(Some("review_rounds=4"), None), 1, "못 읽었는데 저장했다고 했다: {broken}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), broken, "못 읽은 파일을 덮었다");
         }
         let _ = std::fs::remove_dir_all(&td);
     }

@@ -342,6 +342,9 @@ export function replyErrorMsg(err: string): string {
   const code = err.split(":")[0]?.trim() ?? "";
   if (/already resolved/.test(err) || code === "not_found") return "이미 처리됐거나 바뀐 요청이에요.";
   if (code === "approval_screen_gone") return "도우미 창의 확인이 이미 사라졌어요 — 누를 것이 없었어요.";
+  // 1.1.29 데몬은 까닭을 갈라 답한다 — 창은 그대로인데 못 넣은 것과, 넣었는지 못 본 것(TICKET=cysr1129-join-1230).
+  if (code === "approval_actuation_refused" && err.includes("답을 넣지 못했다")) return "지금은 도우미 창에 답을 넣지 못했어요 — 잠시 뒤 다시 눌러 주세요.";
+  if (code === "approval_actuation_refused" && err.includes("들어간 것을 확인하지 못했다")) return "눌렀는지 확인하지 못했어요 — 작업 화면에서 창이 그대로인지 봐 주세요.";
   if (code === "approval_actuation_refused") return "도우미 창 모양이 예상과 달라 누르지 않았어요 — 작업 화면에서 확인해 주세요.";
   if (code === FINGERPRINT_MISMATCH_CODE) return "도우미 창이 펼쳐 본 것과 달라져 누르지 않았어요 — 작업 화면에서 확인해 주세요.";
   return `처리하지 못했어요${code ? ` (${code})` : ""} — 작업 화면에서 확인해 주세요.`;

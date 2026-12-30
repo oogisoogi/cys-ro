@@ -293,6 +293,15 @@ describe("직접 허락 준비(FR-C5a 펼침) · 처리 직전 재확인(FR-C5b 
     expect(replyErrorMsg("invalid_params: item already resolved")).toBe("이미 처리됐거나 바뀐 요청이에요.");
     expect(replyErrorMsg("approval_screen_gone: x")).toContain("이미 사라졌어요");
     expect(replyErrorMsg("approval_actuation_refused: x")).toContain("누르지 않았어요");
+    // TICKET=cysr1129-join-1230 — 데몬이 까닭을 갈라 답하는 셋(1.1.29)은 「창 모양」 탓으로 말하지 않는다. 글이 데몬의 것과 같은지는 ipc_args.test.ts 가 본다.
+    for (const [said, want] of [
+      ["좌석에 답을 넣지 못했다({why})", "잠시 뒤 다시 눌러 주세요"],
+      ["좌석에 답을 넣으려 했으나 들어간 것을 확인하지 못했다", "눌렀는지 확인하지 못했어요"],
+    ]) {
+      const shown = replyErrorMsg(`approval_actuation_refused: ${said.replace("{why}", "writer_busy")} — …`);
+      expect(shown).toContain(want);
+      expect(shown).not.toContain("모양");
+    }
     expect(replyErrorMsg("self_approval_denied: x")).toContain("self_approval_denied");
   });
 });

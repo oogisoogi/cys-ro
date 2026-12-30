@@ -2641,6 +2641,56 @@ def _boot_fatal_verdict(code, out):
     return _fatal_detail(bad, out)
 
 
+# 좌석은 열렸으나 아직 답이 없는 boot_node 결과(실패 아님 — 생존은 ⑤check 가 잰다).
+_NODE_UNCONFIRMED = ("injected_unverified", "seat_in_grace")
+
+
+def _closed_seats():
+    """사용자가 닫아 비워 둘 자리(orchestra 판정 그대로) — 못 물으면 빈 목록 = 전처럼 `cys boot`."""
+    try:
+        import javis_orchestra as _orch
+        return list(_orch.closed_seats_respected())
+    except Exception:
+        return []
+
+
+def _boot_around_closed(py, closed, budget_s, env):
+    """④ 의 다른 길 — 닫은 자리가 있을 때 모자란 자리만 하나씩 세운다 → `cys boot --json` 과 같은 꼴 (code, stdout, stderr).
+
+    `cys boot` 는 묘비를 보지 않고 기본 함대를 모두 열어, CSO 하나가 죽어도 사용자가 닫은 일꾼까지 다시 연다(579)."""
+    import javis_orchestra as _orch
+    rows, err = [], []
+    verdicts, _roster = _orch.check_verdicts(_cys_status_json() or {})
+    deadline = time.monotonic() + budget_s
+    for role, agent, policy in _orch.BOOT_PLAN:
+        v = verdicts.get(role)
+        if role in closed or v is None:
+            continue
+        row = {"role": role, "agent": agent, "mandatory": policy == _orch.FAIL_FATAL, "reason": v.get("why") or ""}
+        rows.append(row)
+        if v.get("grade") == BOOT_GATE_PENDING_OUTCOME:
+            row["outcome"] = BOOT_GATE_PENDING_OUTCOME
+            continue
+        if v.get("satisfied") and v.get("grade") != "unknown":
+            row["outcome"] = "already_alive"
+            continue
+        left = max(10, int(deadline - time.monotonic()))
+        code, so, se = _run_split([py, os.path.join(PACK, "bin", "javis_boot_node.py"), "--role", role, "--agent", agent,
+                                   "--json", "--timeout", str(max(10, left - 12))], timeout=left, env=env)
+        err.append(se)
+        try:
+            node = json.loads(so.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            node = {}
+        result = str(node.get("result") or "")
+        row.update(reason="%s/%s (exit %s)" % (result or "?", node.get("reason"), code), surface_ref=node.get("surface"),
+                   outcome="launched" if code == 0 else
+                   "resume_held" if result in ("resume_held", "resume_refused") else
+                   "skipped_unconfirmed" if result in _NODE_UNCONFIRMED or result.startswith("seat_kept_") else "failed")
+    code = 1 if any(r["mandatory"] and r["outcome"] in BOOT_FATAL_OUTCOMES for r in rows) else 0
+    return code, json.dumps({"roles": rows, "summary": {"closed_by_user": closed}}, ensure_ascii=False) + "\n", "".join(err)
+
+
 def _boot_was_busy(code, out):
     """④ `cys boot` 가 **무스폰 skip**(다른 boot 가 락 보유)이었나 — 티켓 소각 차단의 근거(G11).
 
@@ -4083,7 +4133,12 @@ def _cmd_run_chain(log):
         if records_out:
             boot_env["CYS_KEPT_PANE_NOTICE"] = "caller"
             boot_env["CYS_KEPT_PANE_RECORDS_OUT"] = records_out
-        code, boot_so, boot_se = _run_split(["cys", "boot", "--json"], timeout=boot_budget, env=boot_env)
+        closed = _closed_seats()
+        if closed:
+            _progress("④ 사용자가 닫은 자리(%s)는 열지 않는다 — 모자란 자리만 세운다" % ", ".join(closed))
+            code, boot_so, boot_se = _boot_around_closed(py, closed, boot_budget, boot_env)
+        else:
+            code, boot_so, boot_se = _run_split(["cys", "boot", "--json"], timeout=boot_budget, env=boot_env)
         boot_se, deferral_lines = _split_records_out_lines(boot_se, records_out)
         out = boot_so + boot_se
         skew_ran = False
@@ -5283,6 +5338,7 @@ def main(argv):
         try:
             import javis_orchestra as _o
             _o._BOOT_FLEET_QUERY = lambda: "full"
+            _o._CLOSED_ROLES_QUERY = lambda socket: ()
         except Exception:
             pass
         os.environ.pop("CYS_BOOT_FLEET", None)

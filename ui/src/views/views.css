@@ -11,7 +11,7 @@
   --cv-attn: #a33a0c;
   --cv-err: #a61e2a;
   --cv-line: #d5dae3;
-  --cv-me: #eef3ff;
+  --cv-me: #d3e0ff; /* (1.1.30 · 묶음 6) 바탕과의 대비 1.11 → 1.32 — 내 말이 어디까지인지 보인다 · 안의 글 모두 4.5 위 */
   --cv-master: #f4f5f7;
 }
 
@@ -53,7 +53,7 @@ body.view-chat #view-switch .vs-band { color: var(--cv-attn); } /* (1.1.29) 작�
 .cv-msg { max-width: 80%; padding: 10px 14px; border-radius: 12px; white-space: pre-wrap; word-break: break-word; }
 .cv-me { align-self: flex-end; background: var(--cv-me); }
 .cv-master { align-self: flex-start; background: var(--cv-master); }
-.cv-who { font-size: 18px; color: var(--cv-sub); }
+.cv-who { font-size: 18px; font-weight: 700; color: var(--cv-accent); } /* (1.1.30 · 묶음 6) 답이 시작되는 자리 */
 .cv-step { font-size: 18px; color: var(--cv-sub); margin-top: 4px; }
 .cv-me.step-held .cv-step, .cv-me.step-checking .cv-step, .cv-me.step-slow .cv-step, .cv-me.step-queued_hold .cv-step { color: var(--cv-wait); }
 .cv-me.step-failed .cv-step { color: var(--cv-err); }
@@ -93,7 +93,7 @@ body.view-chat #view-switch .vs-band { color: var(--cv-attn); } /* (1.1.29) 작�
     --cv-attn: #ff9b6b;
     --cv-err: #ff8a93;
     --cv-line: #343a46;
-    --cv-me: #1f2a44;
+    --cv-me: #273860; /* (1.1.30 · 묶음 6) 1.25 → 1.54 */
     --cv-master: #222630;
   }
 }
@@ -230,9 +230,9 @@ body.view-chat #view-switch .vs-band { color: var(--cv-attn); } /* (1.1.29) 작�
 @media (prefers-reduced-motion: reduce) { .cv-prog.live .cv-prog-caret { animation: none; } }
 .cv-steps { margin: 4px 0 0; padding: 0 0 0 1.1em; list-style: none; max-height: 16em; overflow-y: auto; }
 .cv-stepi { display: flex; gap: .5em; align-items: baseline; min-width: 0; }
-.cv-stepi-at { flex: none; font-variant-numeric: tabular-nums; opacity: .7; }
+.cv-stepi-at { flex: none; font-variant-numeric: tabular-nums; } /* (1.1.30 · 묶음 6) 흐림 .7 을 걷음 — 풍선 위 대비가 종전 3.44 · 새 바탕이면 3.12 라 4.5 에 못 미침 */
 .cv-stepi-label { flex: none; }
-.cv-stepi-hint { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .85; }
+.cv-stepi-hint { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ───── (TICKET=cysr-1119-s5) 대화 화면 틀 — CV-RAIL · CV-EX3(V10) · V2 · V3 · V6 · V8 · V11 · 값 = VISUAL-STUDY §4 카드 · mock/after.css(.cv 폭 = 920 그대로 · DESIGN §4-1 ⑥) ───── */
 :root { --cv-focus: #2d5bcb; --cv-focus-bar: #7ea2ff; }

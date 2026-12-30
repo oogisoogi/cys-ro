@@ -30,6 +30,25 @@ const rule = (sel: string) => {
 };
 const opacity = (sel: string) => Number(/opacity:\s*([\d.]+)/.exec(rule(sel))?.[1] ?? 1);
 
+describe("묶음 6 — 내 말과 답이 갈린다", () => {
+  for (const dark of [false, true]) {
+    const name = dark ? "어두운 모양" : "밝은 모양";
+    it(`${name}: 내 풍선이 바탕과 갈리고(1.3 위) 그 안의 모든 글이 4.5 를 넘는다`, () => {
+      const t = tokens(dark);
+      expect(ratio(t.me, t.bg)).toBeGreaterThan(1.3);
+      for (const k of ["ink", "sub", "accent", "wait", "attn", "err"]) expect([k, ratio(t[k], t.me) >= 4.5]).toEqual([k, true]);
+      // 과정 목록(시각 · 단서)은 흐림을 얹는다 — 얹은 뒤의 색으로 잰다
+      for (const s of [".cv-stepi-at", ".cv-stepi-hint"]) expect([s, ratio(over(t.sub, t.me, opacity(s)), t.me) >= 4.5]).toEqual([s, true]);
+    });
+    it(`${name}: 「마스터」 이름표 = 굵은 강조색 · 바탕 위 4.5 위`, () => {
+      const t = tokens(dark);
+      expect(rule(".cv-who")).toContain("color: var(--cv-accent)");
+      expect(rule(".cv-who")).toContain("font-weight: 700");
+      expect(ratio(t.accent, t.bg)).toBeGreaterThanOrEqual(4.5);
+    });
+  }
+});
+
 describe("묶음 7 — 피드백 창이 누구에게 가는지", () => {
   it("제목 바로 아래 한 줄 · 연락처 칸 안의 한 줄", () => {
     const i = MAIN.indexOf("<h3>피드백 보내기</h3>");

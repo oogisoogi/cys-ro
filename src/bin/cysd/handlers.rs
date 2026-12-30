@@ -13343,6 +13343,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 && caller_sid == Some(sid)
                 && crate::usage::lineage_proves_not_top_hook(lineage());
             *surface.repin_anchor.lock().unwrap() = if not_top { prev_anchor } else { Some(path.clone()) };
+            // 같은 대화를 다른 계정에서 다시 열었으면 그 계정을 지금 읽어 적는다(감시 틱 앞에 꺼지면 앞 계정으로 되살아났다).
+            crate::usage::observe_reopened_account(daemon, &surface, prev_registered.as_deref(), &path);
             Reply::Single(ok_response(&id, json!({"surface_id": sid})))
         }
 
@@ -28858,6 +28860,55 @@ mod tests {
         let (d, sid, _) = bootcso_seat(json!(R3_A), launch.clone());
         set_meta(&d, sid, Value::Null, Value::Null);
         assert_eq!(bootcso_rows(&d).1["session_id"], Value::Null, "새 대화로 띄웠는데 옛 대화를 품었다");
+    }
+
+    /// TICKET=cysr1130-rust-1230 — 같은 대화를 다른 계정에서 다시 연 좌석이 감시 틱(5초) 앞에 꺼져도 그 계정으로 돌아온다.
+    /// 종전: 대화 번호가 그대로라 등록은 저장을 부르지 않았고, 파일에는 앞 계정이 「OS 에서 읽은 값」 으로 남아 앞 계정으로 되살아났다.
+    #[cfg(unix)]
+    #[test]
+    fn a_seat_reopened_under_another_account_comes_back_on_that_account() {
+        use crate::governance::{observe_account_dir, persist_topology, settle_resuming_rows, EnvRead};
+        use crate::usage::account_probe_seam as probe;
+        let at = |account: &str, id: &str| format!("{account}/projects/-w/{id}.jsonl");
+        // 앞 계정(/acct)의 claude 가 등록을 마친 좌석. `read` = 감시 틱이 그 계정을 이미 읽었다(pid 50).
+        let seat = |read: bool| {
+            let (d, sid, _) = bootcso_seat(json!(R3_A), json!({"cmd": "sleep 30", "role": "cso", "title_agent": "claude"}));
+            let req = Request { id: json!(1), method: "surface.set_meta".into(),
+                                params: json!({"surface_id": sid, "agent": "claude", "agent_bin": "claude", "resuming_session": R3_A, "resuming_config_dir": "/acct"}) };
+            let Reply::Single(r) = dispatch(&d, req, None) else { panic!("단일 응답") };
+            assert!(r["error"].is_null(), "{r}");
+            let s = d.surfaces.lock().unwrap()[&sid].clone();
+            assert_eq!(usage_register(&d, sid, &at("/acct", R3_A), None)["ok"], json!(true));
+            *s.agent_session_id.lock().unwrap() = Some(R3_A.into()); // 수집기의 첫 틱
+            persist_topology(&d);
+            if read {
+                observe_account_dir(&d, &s, Some(50), |_| EnvRead::Observed("/acct".into()));
+            }
+            (d, sid)
+        };
+        // 등록 바로 뒤 데몬이 꺼지고 다음 데몬이 읽는 (대화, 계정, 권위). `seen` = 그 순간 좌석 안의 claude(pid · 계정).
+        let cut_off = |read: bool, account: &str, id: &str, seen: Option<(u32, EnvRead)>| {
+            let (d, sid) = seat(read);
+            probe::set(Some(seen));
+            assert_eq!(usage_register(&d, sid, &at(account, id), None)["ok"], json!(true));
+            probe::set(None);
+            let next = Daemon::new(d.socket_path.clone());
+            settle_resuming_rows(&next);
+            let r = bootcso_rows(&next).1;
+            (r["session_id"].clone(), r["seat_profile"].clone(), r["config_dir_authority"].clone())
+        };
+        let on = |account: &str| (json!(R3_A), json!(account), json!("os"));
+        let claude = |pid: u32, account: &str| Some((pid, EnvRead::Observed(account.into())));
+        for read in [false, true] {
+            assert_eq!(cut_off(read, "/acct2", R3_A, claude(60, "/acct2")), on("/acct2"), "다시 연 계정으로 돌아오지 않는다 · 앞서 읽음 = {read}");
+            // 대조: 같은 계정에서 다시 연 것 · 다른 대화의 등록은 프로세스를 찾지 않는다(찾았다면 /wrong 이 적힌다).
+            assert_eq!(cut_off(read, "/acct", R3_A, claude(60, "/wrong")), on("/acct"), "앞서 읽음 = {read}");
+            assert_eq!(cut_off(read, "/acct2", R3_B, claude(60, "/wrong")), on("/acct"), "앞서 읽음 = {read}");
+            // claude 가 안 보이면 적힌 값을 건드리지 않는다(감시 틱이 읽는다).
+            assert_eq!(cut_off(read, "/acct2", R3_A, None), on("/acct"), "앞서 읽음 = {read}");
+        }
+        // 좌석 안에서 다른 계정으로 돌린 `claude -p` 의 등록 — 좌석의 claude 는 그대로(pid 50)라 계정도 그대로다.
+        assert_eq!(cut_off(true, "/acct2", R3_A, claude(50, "/wrong")), on("/acct"));
     }
 
     /// cysr-1126-read-1224 의 재현 ㄴ-1 을 지금 꼴(좌석의 칸)로 — 되살리는 중인 `worker` 가 대화를 등록하기 앞에 작업 좌석을 하나 더 띄워도

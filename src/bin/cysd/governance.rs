@@ -3618,9 +3618,7 @@ pub(crate) fn account_read_before(rows: &[Value], agent: &str, session: &str, tr
     if transcript.file_stem()? != session {
         return None;
     }
-    // `<계정>/projects/<폴더>/<대화>.jsonl` 을 글자대로 가른 뒤 계정만 정규화한다 — 통째로 정규화하면 projects 를 링크로 함께 쓰는 두 계정이 같아진다.
-    let projects = transcript.parent()?.parent()?;
-    let account = projects.parent().filter(|_| projects.ends_with("projects"))?;
+    let account = account_of_transcript(transcript)?;
     rows.iter()
         .map(row_to_resume)
         .filter(|r| r["agent"] == agent && r["session_id"] == session)
@@ -3628,8 +3626,24 @@ pub(crate) fn account_read_before(rows: &[Value], agent: &str, session: &str, tr
         .map(String::from)
 }
 
+/// `<계정>/projects/<폴더>/<대화>.jsonl` 의 계정 폴더. 글자대로 가른다(견주는 쪽이 계정만 정규화한다) — 통째로 정규화하면 projects 를 링크로 함께 쓰는 두 계정이 같아진다.
+pub(crate) fn account_of_transcript(transcript: &std::path::Path) -> Option<&std::path::Path> {
+    let projects = transcript.parent()?.parent()?;
+    projects.parent().filter(|_| projects.ends_with("projects"))
+}
+
+/// 지금 이 좌석에서 도는 에이전트의 pid — 감시 틱과 같은 고르기를 틱 밖에서 한 번 한다(프로세스 표를 새로 읽는다).
+pub(crate) fn agent_env_pid_now(root: u32, agent: &str, bin: &str) -> Option<u32> {
+    let bin_base = bin.rsplit(['/', '\\']).next().unwrap_or(bin);
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    let root_is_agent = root_agent_cmd(&sys, root, &[(agent.to_string(), bin_base.to_string())])
+        .is_some_and(|c| cmdline_matches_agent_exec(&c, bin_base));
+    pick_agent_env_pid(root, root_is_agent, &collect_descendants_with_cmd(&sys, root), bin_base)
+}
+
 /// 같은 폴더인가 — 글자가 다르면 링크를 풀어 본다(못 풀면 다른 것).
-fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+pub(crate) fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
     a == b || std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
 }
 

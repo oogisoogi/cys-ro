@@ -2542,6 +2542,46 @@ pub(crate) mod clear_repin_env_seam {
     }
 }
 
+/// 시험 전용 — 「지금 좌석 안의 claude(pid)와 그 계정」 을 **이 스레드에서만** 대체한다(시험의 좌석은 sleep 이라 claude 가 없다). 안쪽 None = 안 보임.
+#[cfg(test)]
+pub(crate) mod account_probe_seam {
+    use crate::governance::EnvRead;
+    use std::cell::RefCell;
+    type Seen = Option<(u32, EnvRead)>;
+    thread_local! {
+        static OVERRIDE: RefCell<Option<Seen>> = const { RefCell::new(None) };
+    }
+    pub(crate) fn set(v: Option<Seen>) {
+        OVERRIDE.with(|c| *c.borrow_mut() = v);
+    }
+    pub(crate) fn get() -> Option<Seen> {
+        OVERRIDE.with(|c| c.borrow().clone())
+    }
+}
+
+/// 같은 대화가 다른 계정의 자리에서 다시 등록됐으면(TICKET=cysr1130-rust-1230) 좌석의 claude 를 찾아 계정을 바로 읽고 적는다. 대화 번호가 그대로라
+/// 수집기는 저장하지 않고, 감시 틱(5초) 앞에 꺼지면 파일에 앞 계정이 남아 그리로 되살아났다. 대화 번호가 바뀐 등록은 수집기가 핀을 옮기며 저장한다.
+/// 자리만 믿고 적지 않는다: 좌석 안 `claude -p` 도 등록하므로, 적는 값은 늘 좌석의 claude 에서 읽은 것이다. 윈도우는 읽지 않는다(기록값이 권위).
+pub(crate) fn observe_reopened_account(daemon: &Arc<Daemon>, s: &Surface, before: Option<&str>, transcript: &str) {
+    use crate::governance::{account_of_transcript, agent_env_pid_now, observe_account_dir, process_env_value, same_dir};
+    let path = Path::new(transcript);
+    let Some((agent, bin)) = s.agent_meta.lock().unwrap().clone().filter(|(a, _)| cys::is_claude_agent(a)) else { return };
+    let pin = s.agent_session_id.lock().unwrap().clone();
+    let (Some(account), true) = (account_of_transcript(path), pin.is_some() && pin == extract_session_id("claude", path)) else { return };
+    let known = s.os_observed_config_dir().map(PathBuf::from).or_else(|| account_of_transcript(Path::new(before?)).map(PathBuf::from));
+    if known.is_some_and(|k| same_dir(&k, account)) {
+        return;
+    }
+    #[cfg(test)]
+    if let Some(seen) = account_probe_seam::get() {
+        let (pid, read) = seen.unzip();
+        return observe_account_dir(daemon, s, pid, |_| read.expect("pid 와 함께 온다"));
+    }
+    if !cfg!(windows) {
+        observe_account_dir(daemon, s, agent_env_pid_now(s.pid, &agent, &bin), |p| process_env_value(p, "CLAUDE_CONFIG_DIR"));
+    }
+}
+
 /// ★R3-1 계통 판독 진입점 → (에이전트 개수, SessionStart 훅 기원) — 실제 판독은 `governance::caller_lineage`
 /// (조건·None 의미는 그 doc).
 pub(crate) fn clear_lineage(root_pid: u32, caller_pid: u32, agent_bin: &str) -> Option<(usize, bool)> {

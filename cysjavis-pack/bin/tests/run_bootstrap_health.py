@@ -487,6 +487,44 @@ ROLE_HOOK = "role-bootstrap.sh"                 # 런처(등록·실행)
 ROLE_BODY = "role-bootstrap-legacy.sh"          # 본체(내용 핀)
 
 
+def _repo_pack_override(env):
+    """(키, 값) — 팩 자리 환경값이 **이 저장소 체크아웃 안**을 가리키면. 아니면 None.
+
+    ★왜 거절하나(1.1.29 · 장부 589): 검체와 팩 시험은 그 자리에 팩을 깔고 고친다. 저장소를 주면
+      커밋된 팩 원본이 조용히 덮인다(2026-09-20 실사고). 배포 팩에서는 원본이 없으니 해당 없다."""
+    if not _is_git_checkout():
+        return None
+    keys = {k.upper() for k in _PRODUCT_PACK_ENV_KEYS}
+    for k, v in sorted(env.items()):
+        if v and k.upper() in keys and _path_within(v, REPO_DIR):
+            return k, v
+    return None
+
+
+def _repo_pack_state():
+    """저장소 팩의 지금 모습(상태 줄 + 고친 내용). 저장소가 아니면 None · git 이 답하지 않으면 예외."""
+    if not _is_git_checkout():
+        return None
+    out = []
+    for argv in (["status", "--porcelain", "--untracked-files=all"], ["diff", "HEAD", "--no-ext-diff"]):
+        r = _run(["git", "--no-optional-locks", "-C", REPO_DIR] + argv + ["--", os.path.basename(PACK_DIR)])
+        if r.returncode != 0:
+            raise RuntimeError("git %s rc=%s: %s" % (argv[0], r.returncode, r.stderr.strip()[:200]))
+        out.append(r.stdout)
+    return tuple(out)
+
+
+def _repo_pack_row(before, after):
+    """돌린 앞뒤로 저장소 팩이 달라졌으면 실패 줄 하나, 그대로면 None."""
+    if before == after:
+        return None
+    new = [ln for ln in after[0].splitlines() if ln not in before[0].splitlines()]
+    return {"id": "H-REPO-PACK", "wave": "W6", "title": "돌린 뒤 저장소 팩이 그대로",
+            "defects": ["저장소-팩-덮임"], "status": "fail", "fail_kind": "fail", "secs": 0.0,
+            "reason": "검체가 도는 동안 저장소 팩이 바뀌었다(같은 때 사람이 고쳤으면 다시 돌릴 것): %s"
+                      % (", ".join(new[:10]) or "이미 고쳐져 있던 파일의 내용")}
+
+
 def _git_show(relpath, ref=None):
     """기준 커밋의 파일 내용(계측기 자기검증용). 레포가 아니거나 실패면 None.
 
@@ -18032,6 +18070,12 @@ def main(argv=None):
                 title, ",".join(defects)))
         return 0
 
+    hit = _repo_pack_override(os.environ)
+    if hit:
+        sys.stderr.write("REFUSE: %s=%s 가 이 저장소 안이다 — 시험이 커밋된 팩을 덮을 수 있어 하나도 돌리지 않았다"
+                         "(exit 2). 빈 임시 폴더를 주거나 지우고 다시 돌려라.\n" % hit)
+        return 2
+    repo_pack_before = _repo_pack_state()
     only = {s.strip() for s in args.only.split(",") if s.strip()}
     # ★유령 ID(U4 C4-③ · 2026-09-23): `--only` 에 **등재에 없는** ID 가 있으면 그 몫은 아무것도 재지
     #   않았다. 종전엔 아래 루프가 그 ID 를 조용히 건너뛰어, 전부 유령이면 0건 실행 GREEN·exit 0 이었다
@@ -18141,6 +18185,9 @@ def main(argv=None):
             os.dup2(_out_fd, 1)
             os.close(_out_fd)
 
+    changed = _repo_pack_row(repo_pack_before, _repo_pack_state())
+    if changed:
+        rows.append(changed)
     counted = [r for r in rows if r.get("counted", True)]
     failed = [r for r in counted if r["status"] == "fail"]
     passed = [r for r in counted if r["status"] == "pass"]

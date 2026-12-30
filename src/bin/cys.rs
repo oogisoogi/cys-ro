@@ -6885,6 +6885,7 @@ fn run(command: Command) -> i32 {
 
         Command::NewSurface { cwd, cmd, title, role, agent, rows, cols } => {
             if let Some(m) = cys::agy_door::launch_refusal(agent.as_deref().unwrap_or(""), cmd.as_deref()) { eprintln!("[new-surface] {m}"); std::process::exit(cys::agy_door::EXIT_AGY_POLICY_REFUSED); } // ★agy 좌석 문
+            let cwd = match seat_cwd_arg(cwd, std::env::current_dir().ok().as_deref()) { Ok(c) => c, Err(e) => { eprintln!("error: {e}"); return 1; } };
             request(
                 "surface.create",
                 // (S3-D2) `agent` 는 부재 시 null 로 나간다 = 데몬이 메타를 쓰지 않는다(기존 동작).
@@ -7956,6 +7957,7 @@ fn run(command: Command) -> i32 {
         }
 
         Command::LaunchAgent { role, agent, cwd, resume_saved } => {
+            let cwd = match seat_cwd_arg(cwd, std::env::current_dir().ok().as_deref()) { Ok(c) => c, Err(e) => { eprintln!("error: {e}"); return 1; } };
             return if resume_saved {
                 run_launch_agent_resume_saved(&role, &agent, cwd)
             } else {
@@ -7965,7 +7967,9 @@ fn run(command: Command) -> i32 {
                 launch_agent_plain(|| launch_restore_refusal(&role), || run_launch_agent(&role, &agent, cwd))
             };
         }
-        Command::Boot { cwd, json } => return run_boot(cwd, json),
+        Command::Boot { cwd, json } => {
+            return match seat_cwd_arg(cwd, std::env::current_dir().ok().as_deref()) { Ok(cwd) => run_boot(cwd, json), Err(e) => { eprintln!("error: {e}"); 1 } }
+        }
         Command::AgentDetect { json } => return run_agent_detect(json),
         Command::GateCorpus { json, agent, detected_version } => {
             return run_gate_corpus(&agent, json, detected_version.as_deref())
@@ -22880,6 +22884,27 @@ fn resume_saved_lookup(role: &str) -> Result<Value, String> {
         return Err(SAVED_PIN_CONFLICT.into());
     }
     Ok(topo)
+}
+
+/// 새 좌석을 띄우는 명령의 `--cwd`(TICKET=cysr1130-rust2-1230 · Z8) — 상대 경로는 이 명령을 친 폴더에서 푼다. 전에는 그대로 데몬에 넘겨, 데몬이 못 찾고 말없이 홈에서 띄웠다.
+/// 없는 폴더: 상대 경로면 오류로 끝낸다(손으로 친 오타다) · 절대 경로면 말하고 전처럼 홈에서 띄운다 — 편성과 복구가 저장된 폴더를 넘기는 길이라,
+/// 폴더를 옮긴 사용자의 좌석이 하나도 안 뜨는 것보다 낫다.
+fn seat_cwd_arg(cwd: Option<String>, base: Option<&std::path::Path>) -> Result<Option<String>, String> {
+    let Some(raw) = cwd.filter(|c| !c.trim().is_empty()) else { return Ok(None) };
+    let given = std::path::Path::new(&raw);
+    if given.is_dir() && given.is_absolute() {
+        return Ok(Some(raw));
+    }
+    if given.is_absolute() {
+        eprintln!("⚠ 폴더가 없습니다: {raw} — 홈 폴더에서 띄웁니다.");
+        return Ok(Some(raw));
+    }
+    let full = base.ok_or("지금 폴더를 읽지 못해 상대 경로를 풀 수 없습니다 — 절대 경로로 주세요")?.join(given);
+    if !full.is_dir() {
+        return Err(format!("폴더가 없습니다: {raw} (찾은 자리 = {}) — 아무것도 띄우지 않았습니다.", full.display()));
+    }
+    let real = std::fs::canonicalize(&full).map_err(|e| format!("폴더를 열 수 없습니다: {} ({e})", full.display()))?;
+    Ok(Some(strip_verbatim_prefix(&real).to_string_lossy().into_owned()))
 }
 
 /// `--resume-saved` · `resume-check` 의 호출자 폴더(지정 없으면 지금 폴더).
@@ -46300,6 +46325,29 @@ Check the spelling of the name, or if a path was included, verify that the path 
         let _ = std::fs::remove_dir_all(&td);
         assert!(out.find("■ 사용자 오버라이드").is_none(), "오버라이드 없는데 블록 등장");
         assert!(out.find("■ 안전핵 재확인").is_none(), "오버라이드 없으면 안전핵 재선언도 생략");
+    }
+
+    /// TICKET=cysr1130-rust2-1230(Z8) — 상대 경로는 명령을 친 폴더에서 풀고, 없는 상대 경로는 오류다. 앞 판은 `./없는폴더` 도 그대로 데몬에 넘겨 홈에서 떴다.
+    #[test]
+    fn a_seat_folder_is_resolved_where_the_command_was_typed() {
+        let base = std::env::temp_dir().join(format!("cys-z8-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("일감/안")).unwrap();
+        let real = |p: std::path::PathBuf| strip_verbatim_prefix(&std::fs::canonicalize(p).unwrap()).to_string_lossy().into_owned();
+        let go = |c: &str| seat_cwd_arg(Some(c.into()), Some(&base));
+        assert_eq!(go("./일감"), Ok(Some(real(base.join("일감")))));
+        assert_eq!(go("일감/안/.."), Ok(Some(real(base.join("일감")))));
+        assert!(go("./없는폴더").unwrap_err().contains("아무것도 띄우지 않았습니다"));
+        assert!(seat_cwd_arg(Some("일감".into()), None).is_err());
+        // 전과 같은 것: 안 줌 · 절대 경로(있는 것 · 저장된 뒤 사라진 것).
+        let (there, gone) = (base.join("일감").to_string_lossy().into_owned(), base.join("사라짐").to_string_lossy().into_owned());
+        assert_eq!((seat_cwd_arg(None, Some(&base)), go(" ")), (Ok(None), Ok(None)));
+        assert_eq!((go(&there), go(&gone)), (Ok(Some(there.clone())), Ok(Some(gone.clone()))));
+        let src = include_str!("cys.rs");
+        for arm in ["        Command::NewSurface { cwd, cmd", "        Command::LaunchAgent { role, agent, cwd", "        Command::Boot { cwd, json }"] {
+            let at = src.find(arm).unwrap_or_else(|| panic!("갈래 없음: {arm}"));
+            assert!(src[at..].lines().take(3).any(|l| l.contains("seat_cwd_arg(cwd,")), "{arm}: 폴더를 풀지 않는다");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

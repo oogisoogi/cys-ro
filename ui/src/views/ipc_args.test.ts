@@ -365,8 +365,9 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     발신 좌석도 `from` 도 없어 그 함수가 곧바로 0 으로 돌아간다 → 쓰는 바이트·판정 무접촉. state.rs = 큐 항목 칸 `overtaken` 하나와 그 읽고 쓰기 · 시험 자료.
   //   · ★1.1.29(TICKET=cysr1129-left23-1230 · M5 · 의식적 재핀) handlers.rs = `"surface.create" => {` 가 복원이 만드는 좌석(`restoring`)을 묘비 역할이면 거절함과 시험 하나 — 사람 쓰기 갈래 둘은 바로 위와 글자 같음.
   //   · ★1.1.29 합침(TICKET=cysr1129-join-1230 · 의식적 재핀) handlers.rs = 카드 거절 글 하나(「답을 정하는 키는 넣지 않았고」)와 시험 — 사람 쓰기 갈래 둘은 ec7d1e6ff 와 글자 같음. state.rs 그대로.
+  //   · ★1.1.29 합침(TICKET=cysr1129-join-1230 · 의식적 재핀) handlers.rs = 시험 하나(창을 바꾸는 때를 답을 기다리는 사이로) — 제품 줄 0. state.rs 그대로.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "667a1214b077b5275f01d32e122898364e0fe91a0b7f1600fe1d3be0d894e670",
+    "src/bin/cysd/handlers.rs": "569a69db1bf320086da168fe23f229dfee56730bdf658a593c5edbc4b20a31b1",
     "src/bin/cysd/state.rs": "69f3cb92a9e1ce6e931a7fe5a8c2fe4c4b694672639e660b106d4322c1aec7fa",
   };
   it("카드의 답을 못 넣은 까닭 — 화면이 가르는 데 쓰는 글이 데몬의 거절 글에 그대로 있다(TICKET=cysr1129-join-1230)", () => {

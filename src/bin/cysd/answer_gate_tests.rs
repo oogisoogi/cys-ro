@@ -866,7 +866,8 @@ fn seam_the_queue_reads_a_dialog_with_the_same_eyes_as_the_gate() {
 }
 
 /// (독립 읽기 899 · B1) codex 의 빈 입력칸(안내 문구) 위에 남은 옛 글이 번호·`Yes` 로 시작해도 창이 아니다 — 깃발 없는 키와 글이 그대로 간다.
-/// 커서가 입력칸에 없으면(창을 그리는 중일 수 있음) · 관문 스위치를 끄면 종전 판독이다. 진짜 허락 창·권유 창은 r6_… 와 seam_… 이 본다.
+/// 커서가 입력칸에 없으면(창을 그리는 중일 수 있음) 큐와 관문이 같은 답을 내고 · 관문 스위치를 끄면 종전 판독이다. 1.1.29(883ca4feb)부터 가로줄에 싸인 입력칸 위의 옛 번호 줄은
+/// 뒤에 답이 이어졌으면 커서가 딴 데 있어도 창이 아니다(codex_seat_does_not_read_an_old_numbered_question_as_a_window). 진짜 허락 창·권유 창은 r6_… 와 seam_… 이 본다.
 #[test]
 fn b1_an_old_line_above_the_empty_codex_composer_is_not_a_dialog() {
     let fx = fx("b1old");
@@ -891,8 +892,8 @@ fn b1_an_old_line_above_the_empty_codex_composer_is_not_a_dialog() {
             if !dialog && (queue || eyes) || dialog && queue != eyes {
                 bad.push(format!("{name} · 커서 {at:?} · 스위치 {gate}: 큐 {queue} · 관문 {eyes}"));
             }
-            if dialog && name == "번호로 시작한 글" && !eyes {
-                bad.push(format!("{name} · 커서 {at:?} · 스위치 {gate}: 종전 판독이 바뀌었다"));
+            if dialog && name == "번호로 시작한 글" && eyes != (gate == "0") {
+                bad.push(format!("{name} · 커서 {at:?} · 스위치 {gate}: 관문 {eyes}"));
             }
             if !dialog {
                 for (key, want) in [("Escape", &b"\x1b"[..]), ("Return", b"\r")] {

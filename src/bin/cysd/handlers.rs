@@ -24037,7 +24037,7 @@ mod tests {
     }
 
     /// ★1.1.16(S4-4 · codex 1R blocking ②) writer 쓰기 직전 재대조: 대조를 통과한 허락이 writer 큐에서 기다리는 동안 창이 바뀌면 키 0 ·
-    /// 대조군(창 그대로)은 같은 대기 뒤 Return 이 실제로 들어간다.
+    /// 대조군(창 그대로)은 같은 대기 뒤 Return 이 실제로 들어간다. 1.1.29(fb3055317)부터 답은 키가 써진 뒤에 돌아오므로 창은 **답을 기다리는 사이**에 바꾸고, 그 답은 「넣었다」 가 아니라 지문 불일치다.
     #[test]
     fn debt_d_s44_writer_rechecks_the_fingerprint_right_before_the_key() {
         let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -24050,13 +24050,23 @@ mod tests {
             let fp = daemon.approval_fps.lock().unwrap().get(&rid).cloned().expect("지문");
             // writer 를 0.6초 붙잡아 둔다(앞 요청) — 그동안 대조를 통과한 키는 큐에서 기다린다.
             seat.write_tx.send(crate::state::WriteReq::DataAfter { bytes: Vec::new(), delay_ms: 600 }).unwrap();
-            let r = d12_rpc(&daemon, pid, "feed.reply", json!({"request_id": rid, "decision": "allow", "screen_fingerprint": fp}));
-            assert_eq!(r["result"]["actuated"], json!("return"), "{r}");
+            let r = std::thread::scope(|sc| {
+                if swap {
+                    sc.spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        d2_paint(&seat, "rm -rf ~/late");
+                    });
+                }
+                d12_rpc(&daemon, pid, "feed.reply", json!({"request_id": rid, "decision": "allow", "screen_fingerprint": fp}))
+            });
             if swap {
-                d2_paint(&seat, "rm -rf ~/late");
+                assert_eq!(r["error"]["code"], json!("approval_fingerprint_mismatch"), "{r}");
+                let st = daemon.feed_items.lock().unwrap().iter().find(|i| i.request_id == rid).map(|i| i.status.clone());
+                assert_eq!(st.as_deref(), Some("pending"), "답이 안 들어갔는데 카드가 닫혔다");
                 std::thread::sleep(std::time::Duration::from_millis(900));
                 assert!(d24_sink_bytes(&sink, false).is_empty(), "대조 뒤 창이 바뀌었는데 writer 가 키를 썼다");
             } else {
+                assert_eq!(r["result"]["actuated"], json!("return"), "{r}");
                 assert_eq!(d24_sink_bytes(&sink, true), b"\r".to_vec(), "대조군: 창 그대로인데 키가 안 들어갔다");
             }
         }

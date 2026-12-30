@@ -16148,19 +16148,22 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
     let topology = || request("system.topology", json!({})).unwrap_or(Value::Null);
     let at_start = topology();
     let fresh_start = !plan.is_empty() && plan.iter().all(|(role, _, _)| role_closed_by_person(&at_start, role));
-    if fresh_start {
-        // 묘비는 첫 좌석을 열기 앞에 모두 걷는다(TICKET=cysr1129-join-1230): 부트가 도중에 끊겨도(부른 쪽의 시간 제한 · 앱 종료) 아직 못 연 자리가 「사용자가 닫은 자리」 로
-        //   남지 않고, 여는 사이 사용자가 다시 닫은 창의 묘비를 부트가 걷는 일도 없다. 옛 대화를 잇지 않는 것은 아래 기동이 시작 때의 묘비로 안다.
+    // 묘비는 첫 좌석을 열기 앞에 모두 걷는다(TICKET=cysr1129-join-1230): 부트가 도중에 끊겨도(부른 쪽의 시간 제한 · 앱 종료) 아직 못 연 자리가 「사용자가 닫은 자리」 로
+    //   남지 않고, 여는 사이 사용자가 다시 닫은 창의 묘비를 부트가 걷는 일도 없다. 걷은 뒤에는 묘비가 옛 대화를 가려 주지 않으므로 `start_new` 가 대신 가린다.
+    //   저장 목록을 못 읽었거나(기동이 보류될 자리) 걷기가 거절되면 묘비를 둔 채 연다 — 그때는 묘비가 가린다.
+    let start_new = fresh_start && plan.iter().all(|(role, _, _)| recover_saved_pins(&at_start, role, cfg!(windows)).is_ok()) && {
         for (role, _, _) in plan {
             let _ = request("tombstone.set", json!({"role": role, "remove": true}));
         }
-    }
-    // 처음부터 여는 부트는 거둔 좌석의 옛 대화도 되살리지 않는다(묘비가 있을 때와 같다).
-    let seat_row = |rows: &[Value], role: &str| if fresh_start { find_seat_row(rows, role).cloned() } else { boot_seat_row(rows, role) };
+        let now = topology();
+        !plan.iter().any(|(role, _, _)| role_closed_by_person(&now, role))
+    };
+    // 새로 시작하는 부트는 거둔 좌석의 옛 대화도 되살리지 않는다(묘비가 있을 때와 같다).
+    let seat_row = |rows: &[Value], role: &str| if start_new { find_seat_row(rows, role).cloned() } else { boot_seat_row(rows, role) };
     let mut closed_by_user: Vec<&str> = Vec::new();
     for (role, agent, mandatory) in plan {
         // 앞 좌석을 여는 사이에도 닫을 수 있어 역할마다 다시 읽는다. 좌석이 남아 있으면(죽은 `worker-2` 포함) 닫힌 것이 아니다 → 아래 되살리기로 간다.
-        if !fresh_start && role_closed_by_person(&topology(), role) && try_fetch_surfaces().is_ok_and(|rows| boot_seat_row(&rows, role).is_none()) {
+        if (start_new || !fresh_start) && role_closed_by_person(&topology(), role) && try_fetch_surfaces().is_ok_and(|rows| boot_seat_row(&rows, role).is_none()) {
             println!("· {agent}: 역할 '{role}' 은 사용자가 닫은 자리 — 열지 않음 · 다시 열려면 `cys launch-agent --role {role} --agent {agent}`");
             closed_by_user.push(role);
             continue;
@@ -16578,8 +16581,8 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
         let launch_cwd = boot_seat_cwd(role, &cwd);
         println!("· {agent}: 기동 시작 (role={role})…");
         // ★조각 1: 좌석 없는 기동도 저장 핀을 본다 — 새 대화 좌석이 저장되는 순간 옛 핀이 밀려 사라진다. 핀이 없으면 지금과 같은 새 기동이다.
-        //   처음부터 여는 부트는 사용자가 닫은 옛 대화를 잇지 않는다(시작 때 묘비였으므로 핀 없음). 저장 목록을 못 읽었으면 전처럼 아래 판정이 보류한다.
-        let launch_rc = if fresh_start && recover_saved_pins(&at_start, role, cfg!(windows)).is_ok() {
+        //   새로 시작하는 부트는 사용자가 닫은 옛 대화를 잇지 않는다(시작 때 묘비였으므로 핀 없음).
+        let launch_rc = if start_new {
             run_launch_agent(role, agent, launch_caller_cwd(launch_cwd))
         } else {
             run_launch_agent_resume_saved(role, agent, launch_cwd)
@@ -64570,6 +64573,11 @@ mod b360_tests {
             assert!(text.contains("cys launch-agent --role worker --agent claude"), "{released:?}: 다시 여는 길이 없다\n{text}");
             assert_eq!(rc, 0, "{released:?}: {text}");
         }
+        // 모두 닫았어도 저장 목록을 못 읽으면 묘비를 걷지 않고 보류한다(걷으면 목록이 돌아온 순간 닫은 옛 대화를 잇는다).
+        let unread = r2c_ok(json!({"saved": [], "saved_unreadable": true, "live": [], "tombstones": ["cso", "worker"]}));
+        let (_, report, text, calls) = p1_boot(&w, unread, None);
+        assert_eq!(r2c_role(&report, "worker")["outcome"], "resume_held", "{text}");
+        assert_eq!(r2c_count(&calls, "tombstone.set"), 0, "{text}");
         // 대조군: 기본 함대를 모두 닫은 뒤의 부트는 처음부터 여는 것 · 다른 이름을 닫은 것은 일꾼을 닫은 것이 아니다 → 전처럼 연다.
         for tombs in [json!(["cso", "worker"]), json!(["worker-2", "reviewer-codex"]), json!([])] {
             let (rc, report, text, calls) = p1_boot(&w, topo(tombs.clone()), None);
@@ -64666,6 +64674,7 @@ mod b360_tests {
         path.push(std::env::var_os("PATH").unwrap_or_default());
         envs.push(("PATH", path));
         let (_, out, err) = r2c_child("boot", &daemon, &envs);
+        assert_eq!(at_create.lock().unwrap().len(), 1, "CSO 를 여는 사이 사용자가 닫은 일꾼을 열었다\n{out}\n{err}");
         assert_eq!(at_create.lock().unwrap().first(), Some(&json!([])), "여기서 끊기면 못 연 자리가 닫힌 자리로 남는다\n{out}\n{err}");
         assert_eq!(*tombs.lock().unwrap(), vec![json!("worker")], "여는 사이 사용자가 다시 닫은 창의 묘비를 걷었다\n{out}\n{err}");
     }

@@ -12371,7 +12371,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                                 &if why == "write_unconfirmed" {
                                     "좌석에 답을 넣으려 했으나 들어간 것을 확인하지 못했다 — 항목은 대기 중이다 · 좌석 화면을 보고 창이 그대로면 다시 답하라(cys read-screen)".to_string()
                                 } else {
-                                    format!("좌석에 답을 넣지 못했다({why}) — 창은 아직 답을 받지 않았고 항목은 대기 중이다 · 잠시 뒤 다시 답하라")
+                                    format!("좌석에 답을 넣지 못했다({why}) — 답을 정하는 키는 넣지 않았고 항목은 대기 중이다 · 잠시 뒤 다시 답하라")
                                 },
                             ));
                         }

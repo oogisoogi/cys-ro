@@ -215,7 +215,7 @@ pub fn keep_run_level_for_reinstall(kept: &Path, seal: &dyn LevelSeal, now: u64,
     if kept_run_level(kept, sealed(seal, now)) != RUN_LEVEL_HIGHEST {
         return Ok(());
     }
-    seal.write(Some(&format!("{RUN_LEVEL_HIGHEST} {now}")))?;
+    let _ = seal.write(Some(&format!("{RUN_LEVEL_HIGHEST} {now}"))); // 보통 창이면 기한을 못 늘린다 — 앞 표가 듣는 동안만 남는다(codex 1R)
     crate::atomic_write_bytes(&carried(kept), RUN_LEVEL_HIGHEST.as_bytes()).map_err(|e| e.to_string())
 }
 
@@ -224,8 +224,11 @@ pub fn keep_run_level_for_reinstall(kept: &Path, seal: &dyn LevelSeal, now: u64,
 /// (작업이 없을 때만 읽음 · 관리자 창이 아니면 낮춰 등록). 맡긴 기록도 기록 파일과 똑같이 표가 듣는 동안만 힘이 있다 — 거짓으로 적어도 새로 얻는 것이 없다.
 pub fn restore_after_reinstall(kept: &Path, seal: &dyn LevelSeal, now: u64) {
     let carried = carried(kept);
-    if !kept.exists() && kept_run_level(&carried, sealed(seal, now)) == RUN_LEVEL_HIGHEST {
-        let _ = crate::atomic_write_bytes(kept, RUN_LEVEL_HIGHEST.as_bytes());
+    if !kept.exists()
+        && kept_run_level(&carried, sealed(seal, now)) == RUN_LEVEL_HIGHEST
+        && crate::atomic_write_bytes(kept, RUN_LEVEL_HIGHEST.as_bytes()).is_err()
+    {
+        return; // 제자리에 못 적었으면 맡긴 것을 남긴다 — 거두는 길(해제 · 완전 초기화)은 이것도 지운다
     }
     let _ = std::fs::remove_file(carried);
 }
@@ -1549,6 +1552,16 @@ mod tests {
         assert_eq!(pc.level(), Some(lo));
         assert_eq!(pc.install(true), None);
         assert_eq!(pc.level(), Some(hi));
+        // 낮춰진 채 보통 창에서 한 번 더 다시 깔아도(표의 기한은 못 늘림) 남는다.
+        let mut pc = Pc::new("reinst-plain", hi);
+        pc.wiped(true);
+        pc.install(false);
+        pc.admin.set(false);
+        assert_eq!(keep_run_level_for_reinstall(&pc.kept, &pc, NOW, &Ok(pc.task.clone())), Ok(()));
+        pc.task = None;
+        std::fs::remove_dir_all(pc.kept.parent().unwrap()).unwrap();
+        assert_eq!(pc.install(true), None);
+        assert_eq!(pc.level(), Some(hi), "보통 창의 다시 깔기");
         // 되살리면 안 되는 것
         let mut person = Pc::new("reinst-person", hi);
         person.wiped(false);

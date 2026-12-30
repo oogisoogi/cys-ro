@@ -3653,7 +3653,7 @@ def _bd_big_delete(command, cur, env, whole=None, depth=0):
             return env[name]
         if name in os.environ:
             return [os.environ[name]]
-        if runs_other or re.search(r"(?<![\w$])(?<!\$\{)%s\b" % re.escape(name), whole):
+        if runs_other or re.search(r"(?<![\w$])(?<!\$\{)%s\b|\$\{%s[^}\w]" % (name, name), whole):   # 정하는 자리(`X=` · `read X` · `${X:=…}`)
             return None
         return [""]
 
@@ -3697,7 +3697,7 @@ def _bd_big_delete(command, cur, env, whole=None, depth=0):
             return None
         if os.name == "nt":
             p = p.replace("\\", "/")
-        head, _, last = p.rpartition("/")
+        head, _, last = p.rstrip("/").rpartition("/")
         if last in BD_ALL_NAMES:
             p = head + "/"
         if not p.strip("/"):
@@ -3734,7 +3734,8 @@ def _bd_big_delete(command, cur, env, whole=None, depth=0):
         while i < len(seg):
             name, eq, v = seg[i].partition("=")
             if eq and re.match(r"[A-Za-z_]\w*$", name):
-                here[name] = words(v, name) or None
+                array = not v and i + 1 == len(seg) and sep.startswith("(")      # `A=( … )` = 모름
+                here[name] = None if array else words(v, name) or None
             elif _wrapper_name(seg[i]) is not None:         # `sudo -u x rm` · `timeout 30 rm` — 아는 명령이 나올 때까지
                 j = i + 1
                 while j < len(seg) and os.path.basename(_txt(seg[j])) != "rm" and _shell_exec_name(seg[j]) is None:
@@ -3761,6 +3762,8 @@ def _bd_big_delete(command, cur, env, whole=None, depth=0):
                 new = full(got[0]) if len(got) == 1 and got[0] != "-" else None
                 new = _bd_native(new) if new else None
                 cur = new if new and os.path.isdir(new) else None
+            elif head in ("pushd", "popd"):
+                cur = None
             elif head == "rm":
                 cut = args.index("--") if "--" in args else len(args)
                 opts = [_txt(a) for a in args[:cut] if a.startswith("-")]

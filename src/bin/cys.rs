@@ -16147,7 +16147,16 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
     //   기본 함대를 모두 닫은 뒤의 부트는 처음부터 여는 것이라 전처럼 다 연다. 묘비를 못 읽으면 전처럼 채운다. 다시 연 자리는 데몬이 묘비를 지운다.
     let topology = || request("system.topology", json!({})).unwrap_or(Value::Null);
     let at_start = topology();
-    let fresh_start = plan.iter().all(|(role, _, _)| role_closed_by_person(&at_start, role));
+    let fresh_start = !plan.is_empty() && plan.iter().all(|(role, _, _)| role_closed_by_person(&at_start, role));
+    if fresh_start {
+        // 묘비는 첫 좌석을 열기 앞에 모두 걷는다(TICKET=cysr1129-join-1230): 부트가 도중에 끊겨도(부른 쪽의 시간 제한 · 앱 종료) 아직 못 연 자리가 「사용자가 닫은 자리」 로
+        //   남지 않고, 여는 사이 사용자가 다시 닫은 창의 묘비를 부트가 걷는 일도 없다. 옛 대화를 잇지 않는 것은 아래 기동이 시작 때의 묘비로 안다.
+        for (role, _, _) in plan {
+            let _ = request("tombstone.set", json!({"role": role, "remove": true}));
+        }
+    }
+    // 처음부터 여는 부트는 거둔 좌석의 옛 대화도 되살리지 않는다(묘비가 있을 때와 같다).
+    let seat_row = |rows: &[Value], role: &str| if fresh_start { find_seat_row(rows, role).cloned() } else { boot_seat_row(rows, role) };
     let mut closed_by_user: Vec<&str> = Vec::new();
     for (role, agent, mandatory) in plan {
         // 앞 좌석을 여는 사이에도 닫을 수 있어 역할마다 다시 읽는다. 좌석이 남아 있으면(죽은 `worker-2` 포함) 닫힌 것이 아니다 → 아래 되살리기로 간다.
@@ -16186,7 +16195,7 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
         // ── ★(W2 · B3) 스킵 술어: `!exited` 단독 → `!exited ∧ (awake ∨ presumed ∨ unknown-해소)` ──
         let surfaces = fetch_surfaces();
         // 소유 클론 — 아래 Unknown 시한부 해소가 목록을 재조회하므로 참조를 들고 가지 않는다.
-        let mut seat: Option<Value> = boot_seat_row(&surfaces, role);
+        let mut seat: Option<Value> = seat_row(&surfaces, role);
         let (mut grade, mut why) = match seat.as_ref() {
             Some(row) => seat_liveness(row),
             None => (SeatLiveness::Absent, "좌석 없음"),
@@ -16201,7 +16210,7 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
             eprintln!("[boot] role={role}: 좌석 판정 불가 — 워치독 1주기(5s) 대기 후 재조회 1회");
             std::thread::sleep(std::time::Duration::from_secs(5));
             let refreshed = fetch_surfaces();
-            seat = boot_seat_row(&refreshed, role);
+            seat = seat_row(&refreshed, role);
             let (g2, w2) = match seat.as_ref() {
                 Some(row) => seat_liveness(row),
                 None => (SeatLiveness::Absent, "좌석 없음(재조회)"),
@@ -16569,7 +16578,12 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
         let launch_cwd = boot_seat_cwd(role, &cwd);
         println!("· {agent}: 기동 시작 (role={role})…");
         // ★조각 1: 좌석 없는 기동도 저장 핀을 본다 — 새 대화 좌석이 저장되는 순간 옛 핀이 밀려 사라진다. 핀이 없으면 지금과 같은 새 기동이다.
-        let launch_rc = run_launch_agent_resume_saved(role, agent, launch_cwd);
+        //   처음부터 여는 부트는 사용자가 닫은 옛 대화를 잇지 않는다(시작 때 묘비였으므로 핀 없음). 저장 목록을 못 읽었으면 전처럼 아래 판정이 보류한다.
+        let launch_rc = if fresh_start && recover_saved_pins(&at_start, role, cfg!(windows)).is_ok() {
+            run_launch_agent(role, agent, launch_caller_cwd(launch_cwd))
+        } else {
+            run_launch_agent_resume_saved(role, agent, launch_cwd)
+        };
         // ★seatkeep-t1: 대화 임대 거절 92(작성자 살아 있음)도 같은 보류다 — 93 은 조각 1 과 같은 값(생존 판정 불가 포함).
         if launch_rc == EXIT_SESSION_WRITER_LIVE {
             println!("· {agent}: 역할 '{role}' 저장 대화를 살아 있는 다른 프로세스가 쓰는 중 — 기동 보류 · 새 좌석·새 대화 0(사유는 위 '--resume-saved' 줄)");
@@ -16612,14 +16626,6 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
             outcomes.push(json!({"role": role, "agent": agent, "outcome": "failed",
                                  "mandatory": mandatory,
                                  "install_hint": install_hint(agent)}));
-        }
-    }
-    // 처음부터 여는 부트에서 못 연 자리는 닫힌 자리가 아니다 — 묘비를 그대로 두면 다음 부트가 「사용자가 닫음」 으로 보아 끝내 안 연다(codex 1R). 연 자리는 데몬이 이미 지웠다.
-    //   먼저 지우지 않는 까닭: 묘비가 없으면 위 기동이 사용자가 닫은 옛 대화를 이어 연다.
-    if fresh_start && !plan.is_empty() {
-        let now = topology();
-        for (role, _, _) in plan.iter().filter(|(role, _, _)| role_closed_by_person(&now, role)) {
-            let _ = request("tombstone.set", json!({"role": role, "remove": true}));
         }
     }
     // ★(M3) 집계는 **전부 typed outcome 에서 파생**한다(손 계상 0 — 위 선언부 주석 참조).
@@ -64282,8 +64288,15 @@ mod b360_tests {
         let old = (chrono::Local::now().timestamp() - 3600) as f64;
         let (mut pastes, mut acked, mut regained) = (0, false, false);
         let mut created: Option<Value> = None;
+        let mut topology = topology;
         let daemon = R2cDaemon::start(move |method, p| match method {
             "system.topology" => topology.clone(),
+            "tombstone.set" => {
+                if let Some(tombs) = topology["result"]["tombstones"].as_array_mut() {
+                    tombs.retain(|t| *t != p["role"]); // 걷은 묘비는 다음 물음의 답에서도 없다(진짜 데몬처럼)
+                }
+                r2c_ok(json!({}))
+            }
             "system.resolve_role" => p1_no_role_seat(),
             "role.restore_released" => {
                 regained = true;
@@ -64563,6 +64576,8 @@ mod b360_tests {
             assert_eq!(r2c_role(&report, "worker")["outcome"], "launched", "{tombs}: {text}");
             assert_eq!(r2c_count(&calls, "surface.create"), 1, "{tombs}: {text}");
             assert_eq!(report["summary"]["closed_by_user"], json!([]), "{tombs}: {report}");
+            // 처음부터 여는 부트는 사용자가 닫은 옛 대화를 잇지 않는다 · 나머지는 저장된 대화를 전처럼 잇는다.
+            assert_eq!(p1_launch_line(&calls).contains("--resume"), tombs != json!(["cso", "worker"]), "{tombs}: {text}");
             assert_eq!(rc, 0, "{tombs}: {text}");
         }
     }
@@ -64619,6 +64634,40 @@ mod b360_tests {
                 .map(|(_, p)| p["role"].as_str().unwrap_or("").to_string()).collect();
             assert_eq!(cleared, want, "{tombs}: {out}\n{err}");
         }
+    }
+
+    /// TICKET=cysr1129-join-1230 — 처음부터 여는 부트는 첫 좌석을 열기 앞에 묘비를 모두 걷고, 그 뒤로는 안 건드린다: 거기서 끊겨도 일꾼이 닫힌 자리로 남지 않고,
+    /// 여는 사이 사용자가 다시 닫은 창의 묘비(여기서는 좌석을 만든 순간 다시 섬)도 남아 다음 부트가 그 창을 열지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn a_fresh_boot_clears_the_closings_only_before_the_first_seat() {
+        let pack = R2cPack::new();
+        let tombs = std::sync::Arc::new(std::sync::Mutex::new(vec![json!("cso"), json!("worker")]));
+        let at_create = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let (told, seen) = (std::sync::Arc::clone(&tombs), std::sync::Arc::clone(&at_create));
+        let daemon = R2cDaemon::start(move |method, p| match method {
+            "system.topology" => r2c_ok(json!({"saved": [], "live": [], "tombstones": *told.lock().unwrap()})),
+            "tombstone.set" => {
+                told.lock().unwrap().retain(|t| *t != p["role"]);
+                r2c_ok(json!({}))
+            }
+            "surface.list" => r2c_ok(json!({"surfaces": []})),
+            "surface.create" => {
+                let mut now = told.lock().unwrap();
+                seen.lock().unwrap().push(json!(*now));
+                *now = vec![json!("worker")];
+                r2c_reply("b360_no_spawn: this fake daemon makes no new surface")
+            }
+            _ => r2c_ok(json!({})),
+        });
+        let mut envs = pack.envs();
+        let mut path = std::ffi::OsString::from(pack.dir.join("bin"));
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        envs.push(("PATH", path));
+        let (_, out, err) = r2c_child("boot", &daemon, &envs);
+        assert_eq!(at_create.lock().unwrap().first(), Some(&json!([])), "여기서 끊기면 못 연 자리가 닫힌 자리로 남는다\n{out}\n{err}");
+        assert_eq!(*tombs.lock().unwrap(), vec![json!("worker")], "여는 사이 사용자가 다시 닫은 창의 묘비를 걷었다\n{out}\n{err}");
     }
 
     /// 좌석 목록을 못 읽은 것은 「좌석이 없다」 가 아니다 — 닫힌 자리로 적지 않는다(옆의 죽은 좌석을 못 본 채 되살리기를 건너뛰지 않게).

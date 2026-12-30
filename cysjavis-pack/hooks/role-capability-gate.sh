@@ -3581,7 +3581,7 @@ def emit_deny(reason):
 # ── 큰 지우기 막이(1.1.30 N8 · TICKET=cysr1130-vendpack-1230) ─────────────────────────────────────
 #   역할이 있는 좌석이 `rm -r` 로 **집 폴더 통째 · 디스크 뿌리 · 공용 캐시 통째**를 지우려 하면 묻지 않고 거절한다.
 #   그 안의 폴더 하나는 막지 않는다(`~/.cache/uv` 통과). 해석하지 못한 명령은 통과한다 — 이 층은 실수를 막는 것이지
-#   악의를 막는 벽이 아니다. 못 보는 것: 스크립트 파일 안의 명령 · `find -delete` · 다른 언어의 지우기 · 다른 컴퓨터(ssh).
+#   악의를 막는 벽이 아니다. 못 보는 것: 따옴표로 담은 별표를 뒤에서 펼치는 변수(zsh 는 안 펼침) · 스크립트 파일 안의 명령 · `find -delete` · 다른 언어의 지우기 · 다른 컴퓨터(ssh).
 #   비용: `rm` 이라는 낱말이 없는 호출은 정규식 한 번으로 끝난다.
 BD_CACHES = (".cache", ".cargo", ".rustup", ".npm", ".codex", "Library/Caches")
 BD_WORD = re.compile(r"\brm\b")
@@ -3598,7 +3598,9 @@ BD_UNLIT = {ord(v): k for k, v in BD_LIT.items()}
 
 def _bd_mark(command):
     cleaned, mask = scan_shell(command)
-    return "".join(BD_LIT.get(c, c) if m != "u" else c for c, m in zip(cleaned, mask))
+    out = "".join(BD_LIT.get(c, c) if m != "u" else c for c, m in zip(cleaned, mask))
+    # `"${이름}"` 의 중괄호는 변수 표기다(홑따옴표 안이면 `$` 자체가 뒤에서 글자로 바뀐다)
+    return re.sub(r"\$%s(\w+)%s" % (BD_LIT["{"], BD_LIT["}"]), r"${\1}", out)
 
 
 def _bd_native(p):

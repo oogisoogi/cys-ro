@@ -46,6 +46,8 @@ DENY = [
     ("셸 안의 셸", "worker", "bash -c 'rm -rf ~/.cache'"),
     ("따옴표 밖의 별표", "worker", 'rm -rf "$HOME/.cache/"*'),
     ("셸 안의 셸 · 별표", "worker", 'bash -c "rm -rf ~/.cache/*"'),
+    ("따옴표 안의 ${HOME}", "worker", 'rm -rf "${HOME}/.cache"'),
+    ("따옴표 안의 빈 ${변수}", "worker", 'rm -rf "${NEVER_SET_BIGDEL}"/*'),
     ("감싼 명령", "worker", "sudo rm -r --force ~/.cache"),
 ]
 # 통과해야 하는 것
@@ -69,6 +71,7 @@ PASS_ = [
     ("막아 둔 별표", "worker", "rm -rf ~/.cache/\\*"),
     ("따옴표 안의 묶음 표기", "worker", 'rm -rf "$HOME/{.cache,.npm}"'),
     ("셸 안의 셸에서 따옴표 안의 별표", "worker", """bash -c 'rm -rf "$HOME/.cache/*"'"""),
+    ("홑따옴표 안의 ${HOME} = 글자 그대로", "worker", "rm -rf '${HOME}/.cache'"),
     ("이름이 ~ 인 폴더", "worker", "rm -rf './~'"),
 ]
 

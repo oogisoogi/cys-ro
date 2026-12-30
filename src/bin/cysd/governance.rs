@@ -10362,8 +10362,8 @@ pub(crate) struct PendingInputState {
     pub esc_exempt_pgid: i32,
     /// TICKET=cysr1130-rust2-1230 — 사람이 글이 있는 줄에 Ctrl-U 를 눌러 계수가 0 이 됐는데, 입력칸이 정말 비었는지는 아직 못 봤다. Ctrl-U 는 커서부터 그 줄 머리까지만
     /// 지우므로 여러 줄 글의 첫 줄이나 글 가운데에서 누르면 나머지가 남는다. 서 있는 동안은 화면 증거([`cleared_draft_left`])를 본 뒤에만 기계가 쓴다.
-    /// 서는 곳 = 사람의 0x15 · 내리는 곳 = CR · Ctrl-C · 증거를 본 때 · `Surface::clear_pending_input`(Default).
-    pub clear_unproven: bool,
+    /// 값 = 누른 때. 서는 곳 = 사람의 0x15 · 내리는 곳 = CR · Ctrl-C · 증거를 본 때 · `Surface::clear_pending_input`(Default).
+    pub clear_unproven: Option<std::time::Instant>,
 }
 
 /// ★(0.14.43 · R1F-IN ⓐ) [`PendingInputState::esc_exempt_pgid`] 의 **임시 값** — 스텝 함수가 "이번 청크에서 사람의 단독 Esc 를 V3 로 면제했다"고 알리는 표지다(전경 그룹 번호는 호출자가 채운다).
@@ -10681,8 +10681,8 @@ pub(crate) fn pending_input_step_model(
             });
             if let Some(pos) = reset {
                 match seg[pos] {
-                    0x15 if is_human && (st.count > 0 || pos > 0) => st.clear_unproven = true,
-                    b'\r' | 0x03 => st.clear_unproven = false,
+                    0x15 if is_human && (st.count > 0 || pos > 0) => st.clear_unproven = Some(now),
+                    b'\r' | 0x03 => st.clear_unproven = None,
                     _ => {}
                 }
                 st.count = (seg.len() - pos - 1) as u64;
@@ -12537,19 +12537,30 @@ pub(crate) fn input_line_visibility(
 /// 사람이 Ctrl-U 로 지운 줄에 글이 남아 있는가(TICKET=cysr1130-rust2-1230 · [`PendingInputState::clear_unproven`]). 표지가 없는 좌석은 늘 거짓이라, 옅은 제안 글이 배달을 막던
 /// 일(2시간 10분)은 되살아나지 않는다. 표지가 있으면 편집 영역이 비고 커서 뒤가 비었거나 전부 옅은 글일 때만 거짓이고, 그때 표지를 내린다.
 /// 입력칸이 안 보이거나 선택 창이면 이 함수가 말할 것이 없다(거짓 · 그 화면은 다른 축이 본다).
+/// 누른 지 [`CLEAR_REPAINT_SECS`] 안의 화면은 증거가 아니다 — 누르기 앞에 읽었거나 아직 다시 안 그린 빈 화면으로 표지를 내리면 남은 글에 붙는다(codex 5R 막음).
 pub(crate) fn cleared_draft_left(s: &crate::state::Surface, obs: &PromptObs, placeholder: Option<&str>) -> bool {
-    let flagged = || s.pending_input.lock().unwrap_or_else(|e| e.into_inner()).clear_unproven;
-    let Some((_, after)) = obs.line.as_ref().filter(|_| !obs.selector_row && flagged()) else { return false };
-    let gen = s.input_gen.load(Ordering::Acquire);
-    let empty = input_line_visibility(obs, placeholder).0 == Some(false) && (after.trim().is_empty() || obs.after_cursor_dim == Some(true));
+    let Some((_, after)) = obs.line.as_ref().filter(|_| !obs.selector_row) else { return false };
+    let Some(cleared_at) = s.pending_input.lock().unwrap_or_else(|e| e.into_inner()).clear_unproven else { return false };
+    if cleared_at.elapsed().as_secs() < CLEAR_REPAINT_SECS {
+        return true;
+    }
+    // 어댑터의 안내 문구(좁은 창이 자른 것도)는 옅지 않아도 빈 칸의 표시다.
+    let clipped = clipped_layout_placeholder(obs, &obs.marker, placeholder);
+    let hint = clipped.as_deref().or(placeholder).map(cys::first_run_gates::flatten).filter(|h| !h.is_empty());
+    let nothing_after = after.trim().is_empty() || obs.after_cursor_dim == Some(true) || hint.is_some_and(|h| cys::first_run_gates::flatten(after) == h);
+    let empty = nothing_after && input_line_visibility(obs, placeholder).0 == Some(false);
     if empty && obs.frame_consistent() {
         let mut st = s.pending_input.lock().unwrap_or_else(|e| e.into_inner());
-        if s.input_gen.load(Ordering::Acquire) == gen {
-            st.clear_unproven = false; // 그 사이 사람이 더 친 것이 없을 때만
+        // 본 화면이 지금 화면이고 그 사이 다시 누르지 않았을 때만 내린다.
+        if st.clear_unproven == Some(cleared_at) && s.output_gen.load(Ordering::Acquire) == obs.output_gen {
+            st.clear_unproven = None;
         }
     }
     !empty
 }
+
+/// Ctrl-U 뒤 에이전트가 입력칸을 다시 그릴 틈(초). 큐는 사람이 친 뒤 30초를 어차피 기다리므로, 이 틈이 늦추는 것은 다른 좌석이 바로 보낸 글뿐이다(큐로 간다).
+const CLEAR_REPAINT_SECS: u64 = 5;
 
 /// 진단용 어댑터 정의의 **신선도 창**(초) — watchdog 주기와 같다. 진단은 사실을 알리는 일이라 이 정도 낡음은 무해하다(게이트·배달 판정에는 쓰지 않는다).
 const DIAG_ADAPTER_TTL_SECS: u64 = 5;
@@ -29496,6 +29507,16 @@ mod tests {
             assert_eq!(s.pending_input_bytes.load(AtomicOrdering::Relaxed), 0, "{tag}: 전제 = 계수는 0");
             let e = daemon.next_queue_entry("[보고] 큐 본문".into(), None, "test");
             s.pending_queue.lock().unwrap().push_back(e);
+            if keys == b"\x15" {
+                // 막 누른 뒤의 빈 화면(아직 다시 안 그렸을 수 있다)은 증거가 아니다 — 표지도 그대로다.
+                paint_screen(&s, &empty, 1, 2, false);
+                quiet_since(&s, 10);
+                tick(&daemon);
+                assert_eq!(s.pending_queue.lock().unwrap().len(), 1, "{tag}: 누른 직후의 화면을 믿었다");
+                let mut st = s.pending_input.lock().unwrap();
+                assert!(st.clear_unproven.is_some(), "{tag}: 누른 직후의 화면으로 표지를 내렸다");
+                st.clear_unproven = Some(std::time::Instant::now() - std::time::Duration::from_secs(super::CLEAR_REPAINT_SECS + 1));
+            }
             paint_screen(&s, screen, 1, 2, false);
             quiet_since(&s, 10);
             tick(&daemon);
@@ -29513,7 +29534,7 @@ mod tests {
             quiet_since(&s, 10);
             tick(&daemon);
             assert!(s.pending_queue.lock().unwrap().is_empty(), "{tag}: 빈 칸인데 계속 막는다");
-            assert!(!s.pending_input.lock().unwrap().clear_unproven, "{tag}: 증거를 보고도 표지가 남았다");
+            assert!(s.pending_input.lock().unwrap().clear_unproven.is_none(), "{tag}: 증거를 보고도 표지가 남았다");
         }
     }
 

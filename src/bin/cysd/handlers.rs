@@ -12825,14 +12825,11 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   · 상태를 빼고 새 일감을 적었으면 일을 시작한 것이라 전처럼 working · 순환 표지(quiescing)는 잇지 않는다(전처럼 다음 보고가 푼다).
             //   · 컨텍스트는 잇지 않는다: 잰 때가 따로 없어, 비운 뒤의 옛 수치가 방금 잰 값으로 읽힌다(순환 판정 재료).
             let asked_task = param_str(&params, "task").map(|t| t.chars().take(500).collect::<String>());
-            let before = surface.agent_status.lock().unwrap().clone();
-            let state = param_str(&params, "state").unwrap_or_else(|| {
-                before.as_ref().filter(|b| asked_task.is_none() && b.state != "quiescing").map_or_else(|| "working".into(), |b| b.state.clone())
-            });
+            let asked_state = param_str(&params, "state");
             // C0(§2.2): "quiescing" = master surface가 clear·복원·cycle-agent 진행 중이라
             // 채널 inbox 주입을 보류해야 하는 상태(자기보고). 채널 배달기가 이 값을 게이트로 읽는다.
             const STATES: [&str; 5] = ["working", "waiting", "blocked", "done", "quiescing"];
-            if !STATES.contains(&state.as_str()) {
+            if asked_state.as_deref().is_some_and(|s| !STATES.contains(&s)) {
                 return Reply::Single(err_response(
                     &id,
                     "invalid_params",
@@ -12840,19 +12837,23 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 ));
             }
             let context_pct = param_u64(&params, "context").map(|v| v.min(100) as u8);
-            let task = match asked_task {
-                Some(t) => Some(t).filter(|t| !t.trim().is_empty()), // 빈 글 = 지우기
-                None => before.and_then(|b| b.task),
-            };
             let role = surface.role.lock().unwrap().clone();
-            let status = crate::state::AgentStatus {
-                state: state.clone(),
-                context_pct,
-                task: task.clone(),
-                updated_at: crate::state::now_epoch(),
-            };
-            let (changed, task_changed) = {
+            // 앞 값 읽기와 쓰기는 한 잠금 안에서(codex 5R) — 사이에 든 다른 보고를 옛 값으로 덮지 않는다.
+            let (state, task, changed, task_changed) = {
                 let mut cur = surface.agent_status.lock().unwrap();
+                let state = asked_state.unwrap_or_else(|| {
+                    cur.as_ref().filter(|b| asked_task.is_none() && b.state != "quiescing").map_or_else(|| "working".into(), |b| b.state.clone())
+                });
+                let task = match asked_task {
+                    Some(t) => Some(t).filter(|t| !t.trim().is_empty()), // 빈 글 = 지우기
+                    None => cur.as_ref().and_then(|b| b.task.clone()),
+                };
+                let status = crate::state::AgentStatus {
+                    state: state.clone(),
+                    context_pct,
+                    task: task.clone(),
+                    updated_at: crate::state::now_epoch(),
+                };
                 let changed = cur
                     .as_ref()
                     .map(|c| c.state != state || c.context_pct != context_pct)
@@ -12864,7 +12865,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     .map(|c| c.task != task)
                     .unwrap_or(task.is_some());
                 *cur = Some(status);
-                (changed, task_changed)
+                (state, task, changed, task_changed)
             };
             // ★(W2 · B6) 각성 래치 — **주입 후 첫 set-status 시각**을 못박는다(1회성·이후 불변).
             // 단일 write path 는 여기뿐이다: 자기보고가 도착했다는 것은 "노드가 디렉티브를 읽고

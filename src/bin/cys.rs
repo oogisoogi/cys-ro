@@ -3467,10 +3467,14 @@ enum ScheduleAction {
 }
 
 /// 자유 글 깃발의 값(TICKET=cysr1130-rust2-1230 · Z11) — 「- 지울 파일 3개」 처럼 `-` 로 시작하는 글도 글로 받는다. 전에는 문법 오류(종료 2)였고, `feed push --wait` 에서는
-/// 그 번호가 「거부」 와 같아 카드도 안 뜬 채 거부로 읽혔다. 띄어쓰기 없는 `--wait` 는 값을 빠뜨린 것이라 전처럼 오류다(글로 받으면 기다리지 않고 0 = 「허락」 으로 끝난다).
+/// 그 번호가 「거부」 와 같아 카드도 안 뜬 채 거부로 읽혔다. `--wait` 처럼 깃발 꼴로 시작하면(뒤에 무엇이 붙었든) 값을 빠뜨린 것으로 보아 전처럼 오류다 — 글로 받으면
+/// 기다리지 않고 0 = 「허락」 으로 끝난다.
 fn free_text(raw: &str) -> Result<String, String> {
-    if raw.len() > 1 && raw.starts_with('-') && !raw.contains(char::is_whitespace) {
-        return Err("깃발로 보입니다 — 앞 깃발의 글이 빠졌는지 보세요(글이면 띄어쓰기를 넣으세요)".into());
+    let letter = |s: &str| s.starts_with(|c: char| c.is_ascii_alphabetic());
+    let long = raw.strip_prefix("--").is_some_and(letter);
+    let short = raw.strip_prefix('-').is_some_and(letter) && !raw.contains(char::is_whitespace);
+    if long || short {
+        return Err("깃발로 보입니다 — 앞 깃발의 글이 빠졌는지 보세요".into());
     }
     Ok(raw.to_string())
 }
@@ -3962,7 +3966,7 @@ fn sent_to_all(all: usize, missed: &[(u64, String)]) -> Result<(), String> {
     }
     let lines: Vec<String> = missed.iter().map(|(sid, e)| format!("  {} — {e}", surface_ref(*sid))).collect();
     Err(format!(
-        "{all}곳 가운데 {}곳에서 거절됐다. 나머지에는 보냈으니 모두에게 다시 보내지 말고, 아래 자리만 까닭을 보고 정하라(queued 라고 적힌 자리는 이미 큐에 있다).\n{}",
+        "{all}곳 가운데 {}곳에는 다 가지 못했다. 나머지에는 보냈으니 모두에게 다시 보내지 말고, 아래 자리만 까닭을 보고 정하라(queued 라고 적힌 자리는 이미 큐에 있다).\n{}",
         missed.len(),
         lines.join("\n")
     ))
@@ -7102,14 +7106,16 @@ fn run(command: Command) -> i32 {
                 let mut any_fallback = false;
                 // ★(0.14.42 · A2) 흡수도 같다 — 'OK' 를 덧붙이면 직접 제출로 오독한다(rc 는 0).
                 let mut any_absorbed = false;
-                let mut left_behind: Vec<String> = Vec::new();
                 let (all, mut missed) = (sids.len(), Vec::new()); // 한 자리의 거절이 뒤 자리를 막지 않는다(TICKET=cysr1130-rust2-1230 · Z6 · `cys send` 와 같음)
                 for sid in sids {
+                    let at = std::cell::Cell::new(0usize); // 지금 넣는 키가 몇 번째인가 — 앞의 키가 들어간 뒤 거절됐으면 그렇게 말한다
                     let mut one = || -> Result<(), String> {
+                    let mut left_behind = None;
                     let mut sid_fallback = false;
                     let mut sid_absorbed = false;
                     let tag = if multi { format!(" → surface:{sid}") } else { String::new() };
-                    for key in &keys {
+                    for (i, key) in keys.iter().enumerate() {
+                        at.set(i);
                         let params = send_key_request_params(sid, key, queued, pair, from);
                         // ★1.1.25(TICKET=cysr-1125-gate-impl-1223) `--operator` = 창에 답하는 키 — 답하기 표를 싣고 큐로는 절대 바꾸지 않는다.
                         let params = if operator { with_answer_token(params) } else { params };
@@ -7181,7 +7187,7 @@ fn run(command: Command) -> i32 {
                             // ★1.1.28(TICKET=cysr-1128-close-1228 ㉠) 손으로 친 `--queued` 도 글을 두고 왔으면 QUEUED 라 하지 않는다(위 r2 와 같은 판정).
                             //   여럿에게 보낼 때는 뒤 좌석까지 보낸 뒤 끝에서 알린다 — 종전에 모두 가던 것이 앞 좌석 하나 때문에 멈추지 않게.
                             if let Some(why) = return_queued_without_sender(&r, sid, from) {
-                                left_behind.push(why);
+                                left_behind = Some(why);
                                 sid_fallback = true;
                                 continue;
                             }
@@ -7205,9 +7211,14 @@ fn run(command: Command) -> i32 {
                     if multi && !sid_fallback && !sid_absorbed {
                         println!("OK → surface:{sid}");
                     }
+                    if let Some(why) = left_behind {
+                        at.set(0); // 키가 거절된 것이 아니라 글을 두고 온 것
+                        return Err(why);
+                    }
                     Ok(())
                     };
                     match one() {
+                        Err(e) if multi && at.get() > 0 => missed.push((sid, format!("앞의 키 {}개는 이미 들어갔고 그 뒤가 거절됐다 · {e}", at.get()))),
                         Err(e) if multi => missed.push((sid, e)),
                         r => r?,
                     }
@@ -7215,13 +7226,7 @@ fn run(command: Command) -> i32 {
                 if !multi && !queued && !any_fallback && !any_absorbed {
                     println!("OK");
                 }
-                if let Err(e) = sent_to_all(all, &missed) {
-                    left_behind.push(e);
-                }
-                if !left_behind.is_empty() {
-                    return Err(left_behind.join("\n"));
-                }
-                Ok(())
+                sent_to_all(all, &missed)
             })
         }
 
@@ -22912,7 +22917,7 @@ fn resume_saved_lookup(role: &str) -> Result<Value, String> {
 /// 없는 폴더: 상대 경로면 오류로 끝낸다(손으로 친 오타다) · 절대 경로면 말하고 전처럼 홈에서 띄운다 — 편성과 복구가 저장된 폴더를 넘기는 길이라,
 /// 폴더를 옮긴 사용자의 좌석이 하나도 안 뜨는 것보다 낫다.
 fn seat_cwd_arg(cwd: Option<String>, base: Option<&std::path::Path>) -> Result<Option<String>, String> {
-    let Some(raw) = cwd.filter(|c| !c.trim().is_empty()) else { return Ok(None) };
+    let Some(raw) = cwd.filter(|c| !c.is_empty()) else { return Ok(None) };
     let given = std::path::Path::new(&raw);
     if given.is_dir() && given.is_absolute() {
         return Ok(Some(raw));
@@ -46362,7 +46367,7 @@ Check the spelling of the name, or if a path was included, verify that the path 
         assert!(seat_cwd_arg(Some("일감".into()), None).is_err());
         // 전과 같은 것: 안 줌 · 절대 경로(있는 것 · 저장된 뒤 사라진 것).
         let (there, gone) = (base.join("일감").to_string_lossy().into_owned(), base.join("사라짐").to_string_lossy().into_owned());
-        assert_eq!((seat_cwd_arg(None, Some(&base)), go(" ")), (Ok(None), Ok(None)));
+        assert_eq!((seat_cwd_arg(None, Some(&base)), go("")), (Ok(None), Ok(None)));
         assert_eq!((go(&there), go(&gone)), (Ok(Some(there.clone())), Ok(Some(gone.clone()))));
         let src = include_str!("cys.rs");
         for arm in ["        Command::NewSurface { cwd, cmd", "        Command::LaunchAgent { role, agent, cwd", "        Command::Boot { cwd, json }"] {
@@ -46382,13 +46387,14 @@ Check the spelling of the name, or if a path was included, verify that the path 
             vec!["cys", "schedule", "add", "--id", "a", "--every", "5", "--to", "master", "--text", list],
             vec!["cys", "persona", "set", "--persona", list],
             vec!["cys", "skill", "new", "a", "--description", list],
+            vec!["cys", "feed", "push", "--title", "-1", "--body=-5도"],
             vec!["cys", "skill", "run", "a", "--ticket", list],
         ] {
             assert!(Cli::try_parse_from(&argv).is_ok(), "{argv:?}: {}", Cli::try_parse_from(&argv).err().map(|e| e.to_string()).unwrap_or_default());
         }
         let Command::Feed { action: FeedAction::Push { body, wait, .. } } = Cli::parse_from(["cys", "feed", "push", "--title", "t", "--body", list, "--wait"]).command else { panic!("feed push") };
         assert_eq!((body.as_str(), wait), (list, true));
-        for argv in [vec!["cys", "feed", "push", "--title", "t", "--body", "--wait"], vec!["cys", "feed", "push", "--title", "--wait"], vec!["cys", "persona", "set", "--persona", "--param"]] {
+        for argv in [vec!["cys", "feed", "push", "--title", "t", "--body", "--wait"], vec!["cys", "feed", "push", "--title", "--wait"], vec!["cys", "feed", "push", "--title", "t", "--body", "--wait= "], vec!["cys", "persona", "set", "--persona", "--param"]] {
             assert!(Cli::try_parse_from(&argv).is_err(), "깃발을 글로 삼켰다: {argv:?}");
         }
     }

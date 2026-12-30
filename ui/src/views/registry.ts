@@ -80,8 +80,14 @@ export class Registry<S, A> {
     return this.open(id, false);
   }
 
+  /** visit 로 열려 아직 기억하지 않은 화면 — 사람이 그 화면의 단추를 누르면 그때 기억한다(codex 1R). */
+  private visiting: string | null = null;
+
   private async open(id: string, remember: boolean): Promise<void> {
-    if (id === this.live?.id) return;
+    if (id === this.live?.id) {
+      if (remember && this.visiting === id) this.remember(id);
+      return;
+    }
     const v = this.views.find((x) => x.id === id);
     if (!v || (this.fails.get(id) ?? 0) >= FAIL_LIMIT) return;
     let a: Avail;
@@ -96,18 +102,22 @@ export class Registry<S, A> {
       return;
     }
     this.unavailable.delete(id);
+    if (!remember) this.visiting = id;
     return this.request(id, remember);
+  }
+
+  private remember(id: string): void {
+    this.visiting = null;
+    try {
+      this.env.store.set(VIEW_KEY, storedViewText(id));
+    } catch {
+      /* 기억 실패는 전환을 막지 않는다 */
+    }
   }
 
   private request(id: string, remember: boolean): Promise<void> {
     this.wanted = id;
-    if (remember) {
-      try {
-        this.env.store.set(VIEW_KEY, storedViewText(id));
-      } catch {
-        /* 기억 실패는 전환을 막지 않는다 */
-      }
-    }
+    if (remember) this.remember(id);
     if (this.running) return this.chain;
     this.running = true;
     this.chain = (async () => {

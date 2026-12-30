@@ -82,6 +82,16 @@ describe("registry — 수명 계약", () => {
     expect(t.reg.current).toBe("chat");
     expect(t.mem.get(VIEW_KEY)).toBe(kept as string);
   });
+  it("(1.1.30 · codex 1R) 잠깐 연 화면에서 그 단추를 사람이 누르면 그때 기억한다 · 그냥 켜져 있던 화면의 단추는 종전대로 쓰기 0", async () => {
+    const t = setup();
+    await t.reg.start("work");
+    await t.reg.choose("work");
+    expect(t.mem.size).toBe(0);
+    await t.reg.visit("chat");
+    await t.reg.choose("chat");
+    expect(JSON.parse(t.mem.get(VIEW_KEY) as string).id).toBe("chat");
+    expect(t.log.filter((x) => x === "mount:chat").length).toBe(1); // 다시 띄우지 않는다
+  });
   it("(1.1.30) 잠깐 열기도 쓸 수 없는 화면은 열지 않고 까닭을 남긴다", async () => {
     const t = setup({ chatAvail: { ok: false, why: "까닭" } });
     await t.reg.start("work");

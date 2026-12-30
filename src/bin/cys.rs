@@ -3946,6 +3946,19 @@ fn resolve_targets(explicit: &Option<String>, to: &Option<String>) -> Result<Vec
     target_surface(explicit, to).map(|sid| vec![sid])
 }
 
+/// 여럿에게 보낸 뒤의 결론(순수) — 못 간 자리가 하나라도 있으면 그 자리와 까닭을 한 줄씩 적어 오류로 끝낸다.
+fn sent_to_all(all: usize, missed: &[(u64, String)]) -> Result<(), String> {
+    if missed.is_empty() {
+        return Ok(());
+    }
+    let lines: Vec<String> = missed.iter().map(|(sid, e)| format!("  {} — {e}", surface_ref(*sid))).collect();
+    Err(format!(
+        "{all}곳 가운데 {}곳에서 거절됐다. 나머지에는 보냈으니 모두에게 다시 보내지 말고, 아래 자리만 까닭을 보고 정하라(queued 라고 적힌 자리는 이미 큐에 있다).\n{}",
+        missed.len(),
+        lines.join("\n")
+    ))
+}
+
 /// surface.list에서 한 surface의 항목 조회 (agent 메타·role·cwd 확인용)
 fn surface_entry(sid: u64) -> Result<Value, String> {
     let r = request("surface.list", json!({}))?;
@@ -6920,7 +6933,11 @@ fn run(command: Command) -> i32 {
                 let settle_budget_env = std::env::var("CYS_SEND_SETTLE_BUDGET_MS").ok();
                 // ★B3 #4: 본문 채널은 argv·표준입력·파일 셋이며 결정은 한 곳에서 한다.
                 let body = read_send_body(&text, stdin, file.as_deref())?;
+                // TICKET=cysr1130-rust2-1230(Z6) — 여럿에게 보낼 때 한 자리가 거절돼도 뒤 자리까지 보내고, 못 간 자리는 끝에서 한 줄씩 알린다(종료 1).
+                //   전에는 첫 거절에서 멈춰 뒤 자리는 글을 못 받았고, 못 받았다는 말도 없었다.
+                let (all, mut missed) = (sids.len(), Vec::new());
                 for sid in sids {
+                    let one = || -> Result<(), String> {
                     let tag = if multi { format!(" → surface:{sid}") } else { String::new() };
                     // T3-13 권위 전달: clear_first는 데몬이 원자적으로(Ctrl-U 선정리 → paste → CR)
                     // 집행한다. 클라측 C-u·150ms sleep·게이트는 제거 — 비원자 split·race를 없앤다.
@@ -7022,7 +7039,7 @@ fn run(command: Command) -> i32 {
                             }
                             warn_if_daemon_paused();
                             println!("QUEUED (depth {depth}){}{tag}", queue_durable_suffix(&r2));
-                            continue;
+                            return Ok(());
                         }
                         Err(e) => return Err(e),
                     };
@@ -7039,8 +7056,14 @@ fn run(command: Command) -> i32 {
                             eprintln!("{w}");
                         }
                     }
+                    Ok(())
+                    };
+                    match one() {
+                        Err(e) if multi => missed.push((sid, e)),
+                        r => r?,
+                    }
                 }
-                Ok(())
+                sent_to_all(all, &missed)
             })
         }
 
@@ -7070,7 +7093,9 @@ fn run(command: Command) -> i32 {
                 // ★(0.14.42 · A2) 흡수도 같다 — 'OK' 를 덧붙이면 직접 제출로 오독한다(rc 는 0).
                 let mut any_absorbed = false;
                 let mut left_behind: Vec<String> = Vec::new();
+                let (all, mut missed) = (sids.len(), Vec::new()); // 한 자리의 거절이 뒤 자리를 막지 않는다(TICKET=cysr1130-rust2-1230 · Z6 · `cys send` 와 같음)
                 for sid in sids {
+                    let mut one = || -> Result<(), String> {
                     let mut sid_fallback = false;
                     let mut sid_absorbed = false;
                     let tag = if multi { format!(" → surface:{sid}") } else { String::new() };
@@ -7170,9 +7195,18 @@ fn run(command: Command) -> i32 {
                     if multi && !sid_fallback && !sid_absorbed {
                         println!("OK → surface:{sid}");
                     }
+                    Ok(())
+                    };
+                    match one() {
+                        Err(e) if multi => missed.push((sid, e)),
+                        r => r?,
+                    }
                 }
                 if !multi && !queued && !any_fallback && !any_absorbed {
                     println!("OK");
+                }
+                if let Err(e) = sent_to_all(all, &missed) {
+                    left_behind.push(e);
                 }
                 if !left_behind.is_empty() {
                     return Err(left_behind.join("\n"));
@@ -50884,6 +50918,68 @@ Check the spelling of the name, or if a path was included, verify that the path 
             let _ = std::fs::remove_file(&stop_sock);
         };
         (sock, calls, stop)
+    }
+
+    /// TICKET=cysr1130-rust2-1230(Z6) — 여럿에게 보낼 때 첫 자리가 거절돼도 뒤 자리는 받는다. 앞 판은 첫 거절에서 멈춰 둘째 자리로 가는 요청이 0 이었다.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_seat_does_not_keep_the_next_seat_from_the_message() {
+        use std::io::{BufRead, BufReader, Write};
+        let _lk = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sock = std::path::PathBuf::from(format!("/tmp/.z6-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("가짜 소켓 bind");
+        let server = std::thread::spawn(move || {
+            let mut got: Vec<(String, u64)> = Vec::new();
+            for stream in listener.incoming().flatten() {
+                let (mut line, mut w) = (String::new(), stream.try_clone().unwrap());
+                if BufReader::new(stream).read_line(&mut line).is_err() || line.trim().is_empty() {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(line.trim()).unwrap();
+                let method = req["method"].as_str().unwrap_or("").to_string();
+                let sid = req["params"]["surface_id"].as_u64().unwrap_or(0);
+                let seat = |n: u64| json!({"surface_id": n, "surface_ref": format!("surface:{n}"), "role": format!("reviewer-{n}"), "exited": false});
+                let resp = match method.as_str() {
+                    "__stop" => return got,
+                    "surface.list" => json!({"id": req["id"], "ok": true, "result": {"surfaces": [seat(7), seat(8), seat(9)]}}),
+                    "surface.send_text" | "surface.send_key" => {
+                        got.push((method.clone(), sid));
+                        if sid == 9 {
+                            json!({"id": req["id"], "ok": true, "result": {"ok": true}})
+                        } else {
+                            json!({"id": req["id"], "ok": false, "error": {"code": "no_agent", "message": "no_agent (queued)"}})
+                        }
+                    }
+                    _ => json!({"id": req["id"], "ok": true, "result": {}}),
+                };
+                let _ = writeln!(w, "{resp}");
+            }
+            got
+        });
+        let _env = (
+            cys::pack::EnvGuard::set(cys::ENV_SOCKET, &sock),
+            cys::pack::EnvGuard::remove("CYS_SURFACE_ID"),
+            cys::pack::EnvGuard::remove("JAVIS_SURFACE_ID"),
+            cys::pack::EnvGuard::remove("AITERM_SURFACE_ID"),
+        );
+        let go = |argv: &'static [&'static str]| {
+            std::thread::Builder::new().stack_size(8 << 20).spawn(move || run(Cli::parse_from(argv).command)).unwrap().join().unwrap()
+        };
+        assert_eq!(go(&["cys", "send", "--to", "reviewer-*", "멈춰"]), 1, "못 간 자리가 있는데 성공이라 했다");
+        assert_eq!(go(&["cys", "send-key", "--to", "reviewer-*", "Escape", "Down"]), 1);
+        assert_eq!(go(&["cys", "send", "--to", "reviewer-9", "하나"]), 0);
+        let mut s = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        let _ = writeln!(s, "{}", json!({"id": 1, "method": "__stop", "params": {}}));
+        let got = server.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
+        let to = |m: &str| got.iter().filter(|g| g.0 == m).map(|g| g.1).collect::<Vec<_>>();
+        assert_eq!(to("surface.send_text"), [7, 8, 9, 9], "뒤 자리가 글을 못 받았다");
+        // 거절된 자리에는 뒤 키를 더 넣지 않는다.
+        assert_eq!(to("surface.send_key"), [7, 8, 9, 9], "뒤 자리가 키를 못 받았거나 거절된 자리에 뒤 키를 넣었다");
+        let e = sent_to_all(3, &[(7, "까닭 하나".into()), (8, "까닭 둘".into())]).unwrap_err();
+        assert!(e.contains("3곳 가운데 2곳") && e.contains("surface:7 — 까닭 하나") && e.contains("surface:8 — 까닭 둘"), "{e}");
+        assert!(sent_to_all(3, &[]).is_ok());
     }
 
     /// 정착 증명 거부 문구(데몬 `submit_settle_proof` 가 붙이는 그대로 — lib 단일 정의처).

@@ -2730,10 +2730,13 @@ fn check_approvals(
             //   ★1.1.29(TICKET=cysr1129-left23-1230) 같은 명령을 다시 물은 창도 새 카드면 다시 깨운다 — 열쇠에 카드 번호를 넣는다. 글에는 넣지 않는다: 앞 글이
             //   아직 큐에 서 있으면 겹쳐 싣지 않는 규칙(같은 글)이 그대로 듣게.
             let card = daemon.pending_daemon_approvals(s.id).pop().unwrap_or_default();
-            let woken = enqueue_master_wakeup_keyed(
+            //   ★1.1.30(TICKET=cysr1130-rust-1230) 창이 바뀌어 글이 달라졌으면 아직 안 전한 앞 글을 새 글로 갈음한다 — 한 좌석에 창은 하나라 앞 글은 사라진 창의 것이다.
+            //   둘 다 남으면 「즉시 처리하라 … Return」 과 「대신 허락하지 말라」 가 함께 전해진다.
+            let woken = enqueue_master_wakeup_replacing(
                 daemon,
                 s.id,
                 &format!("{card}{command}"),
+                |queued| approval_wake_is_about(queued, s.id),
                 &format!(
                     "[승인감지] {agent} {}에 승인 프롬프트 대기 — {}{}: {excerpt}",
                     cys::surface_ref(s.id),
@@ -3022,6 +3025,20 @@ pub(crate) fn wake_restore_master(daemon: &Arc<Daemon>, held: &[crate::HeldSeat]
 /// [`enqueue_master_wakeup`] 의 본체 — `what` 은 같은 글이라도 다른 사건임을 가르는 재료(승인 창의 명령 원문)다. 빈 글 = 글만으로 가른다.
 /// 아직 큐에 서 있는 같은 글은 `what` 과 무관하게 억제한다(마스터가 곧 그 좌석의 화면을 읽는다).
 fn enqueue_master_wakeup_keyed(daemon: &Arc<Daemon>, detected_sid: u64, what: &str, text: &str) -> MasterWoken {
+    enqueue_master_wakeup_replacing(daemon, detected_sid, what, |_| false, text)
+}
+
+/// 큐의 이 글이 그 좌석의 승인 창을 알리던 글인가(글 머리로 가른다 — 재시작 뒤 되살린 항목에도 듣게).
+fn approval_wake_is_about(queued: &str, sid: u64) -> bool {
+    queued
+        .strip_prefix("[승인감지] ")
+        .and_then(|t| t.split_once("에 승인 프롬프트 대기 — "))
+        .is_some_and(|(who, _)| who.ends_with(&format!(" {}", cys::surface_ref(sid))))
+}
+
+/// 새 글을 실을 때 `stale` 인 앞 글을 뺀다. 못 싣는 경우(같은 글 억제 · 마스터 없음)에는 앞 글도 그대로 둔다. 이미 써지고 있는 항목은 빼지 않는다
+/// (되돌릴 수 없는 바이트에 「버림」 을 적게 된다 — 배달 결판이 처분한다).
+fn enqueue_master_wakeup_replacing(daemon: &Arc<Daemon>, detected_sid: u64, what: &str, stale: impl Fn(&str) -> bool, text: &str) -> MasterWoken {
     let Some(master_sid) = daemon.roles.lock().unwrap().get("master").copied() else {
         return MasterWoken::NoMaster;
     };
@@ -3038,6 +3055,7 @@ fn enqueue_master_wakeup_keyed(daemon: &Arc<Daemon>, detected_sid: u64, what: &s
     let window = approval_wakeup_window();
     let now = now_epoch();
     let mut suppressed = false;
+    let mut replaced: Vec<crate::state::QueueEntry> = Vec::new();
     let enqueued = {
         let mut q = s.pending_queue.lock().unwrap();
         // 락 순서: pending_queue → APPROVAL_WAKEUP_RECENT. 이 static 은 여기서만 잡히므로
@@ -3050,12 +3068,16 @@ fn enqueue_master_wakeup_keyed(daemon: &Arc<Daemon>, detected_sid: u64, what: &s
             recent.retain(|_, t| now - *t <= 2.0 * window);
         }
         let key = format!("{what}{text}");
+        let in_flight = s.inject_reservation.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.ids.clone()).unwrap_or_default();
+        let old = |e: &crate::state::QueueEntry| e.origin == "governance-approval" && stale(&e.text) && !in_flight.contains(&e.id);
         if approval_wakeup_suppressed(&q, &recent, &key, now, window) || (window > 0.0 && q.iter().any(|e| e.text == text)) {
             suppressed = true;
             None
-        } else if q.len() >= 100 {
+        } else if q.len() >= 100 && !q.iter().any(&old) {
             None // 큐 포화 — 종전대로 조용히 무시
         } else {
+            replaced = q.iter().filter(|e| old(e)).cloned().collect();
+            q.retain(|e| !old(e));
             // ★G1(W2-A): enqueue 3경로 중 governance 경로 — origin 태그로 관통 추적.
             // ★G1(W2-B): 이벤트에 항목 조준점(queue_entry_id/seq/enqueued_at)을 동봉하려
             // entry를 밖으로 넘긴다(발급-적재-발행의 항목 동일성 보장).
@@ -3082,6 +3104,10 @@ fn enqueue_master_wakeup_keyed(daemon: &Arc<Daemon>, detected_sid: u64, what: &s
     let Some((entry, depth)) = enqueued else {
         return MasterWoken::Full;
     };
+    if !replaced.is_empty() {
+        record_active_drain(daemon, master_sid, &replaced, "approval_replaced");
+        daemon.bus.publish("queue.dropped", "queue", Some(master_sid), crate::state::queue_dropped_payload("approval_replaced", &replaced, None));
+    }
     daemon.bus.publish(
         "queue.enqueued",
         "queue",

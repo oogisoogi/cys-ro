@@ -23804,6 +23804,62 @@ mod tests {
         assert_eq!(st.as_deref(), Some("pending"));
     }
 
+    /// TICKET=cysr1130-rust-1230 — 마스터가 아직 못 읽은 깨우는 글은 그 좌석의 창이 바뀌면 새 글로 갈음된다. 종전: 둘 다 남아 「즉시 처리하라 … Return」 과
+    /// 「대신 허락하지 말라」 가 함께 전해졌다. 다른 좌석의 글 · 보통 전언 · 이미 써지고 있는 글은 그대로다.
+    #[test]
+    fn a_changed_window_replaces_the_wake_still_waiting_for_that_seat() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, dir) = daemon_with_acl("wake-replace", r#"{"default":"allow","rules":[]}"#);
+        m24_agents(&dir);
+        let pid = 999_880;
+        let master = v7_pane(&daemon, "master", pid);
+        let once = "Auto mode can't check actions in this session, so this one needs your approval";
+        let standing = BARE_NO_357.replace(once, "An earlier request got no answer, so this one needs your approval. If you allow it, later actions won't need\n your approval for this reason.");
+        assert_ne!(standing, BARE_NO_357);
+        let (seat, _) = d24_seat(&daemon, &dir, "wr-a", pid + 1, false);
+        let (other, _) = d24_seat(&daemon, &dir, "wr-b", pid + 2, false);
+        let head = |s: &crate::state::Surface| format!("[승인감지] claude {}에", cys::surface_ref(s.id));
+        let about = |s: &crate::state::Surface| {
+            let q = master.pending_queue.lock().unwrap();
+            q.iter().filter(|e| e.text.starts_with(&head(s))).map(|e| (e.id.clone(), e.text.clone())).collect::<Vec<_>>()
+        };
+        let shows = |screen: &str| {
+            bare_show(&seat, screen);
+            crate::governance::scan_approvals_once(&daemon, &mut std::collections::HashMap::new());
+            about(&seat)
+        };
+        let is_standing = |t: &str| t.contains(crate::governance::STANDING_ALLOW_WAKE);
+        let mail = daemon.next_queue_entry("보통 전언".into(), None, "send");
+        master.pending_queue.lock().unwrap().push_back(mail);
+        bare_show(&other, BARE_NO_357);
+        let mut events = daemon.bus.subscribe();
+        let first = shows(BARE_NO_357);
+        let second = shows(&standing);
+        let third = shows(BARE_NO_357);
+        // 배달이 이미 쥔 글은 빼지 않는다.
+        let guard = Arc::new(crate::state::InjectGuard::new(Some(master.output_gen.load(Ordering::Acquire)), master.output_gen.clone(), false, None));
+        *master.inject_reservation.lock().unwrap() =
+            Some(crate::state::InjectReservation { ids: third.iter().map(|(id, _)| id.clone()).collect(), guard });
+        let fourth = shows(&standing);
+        *master.inject_reservation.lock().unwrap() = None;
+        let (others, mails) = (about(&other).len(), master.pending_queue.lock().unwrap().iter().filter(|e| e.text == "보통 전언").count());
+        let mut dropped = Vec::new();
+        while let Ok(e) = events.try_recv() {
+            if e["name"] == json!("queue.dropped") {
+                dropped.push((e["payload"]["reason"].clone(), e["payload"]["queue_entry_ids"].clone()));
+            }
+        }
+        d12_cleanup(&daemon, &dir);
+        let kinds = |v: &[(String, String)]| v.iter().map(|(_, t)| is_standing(t)).collect::<Vec<_>>();
+        assert_eq!(kinds(&first), [false], "{first:?}");
+        assert_eq!(kinds(&second), [true], "사라진 창의 글이 함께 남았다: {second:?}");
+        assert_eq!(kinds(&third), [false], "{third:?}");
+        assert_eq!(kinds(&fourth), [false, true], "써지고 있는 글을 뺐다: {fourth:?}");
+        assert_eq!((others, mails), (1, 1), "다른 좌석의 글이나 보통 전언을 건드렸다");
+        let want = [&first[0].0, &second[0].0].map(|id| (json!("approval_replaced"), json!([id])));
+        assert_eq!(dropped, want, "뺀 글을 말하지 않았다");
+    }
+
     /// TICKET=cysr1129-rust-1230 — 「허락하면 뒤의 동작은 다시 안 묻는다」 창: 카드는 서지만 허용은 안 낸다(목록에 지문 칸 0 = 화면에 「허용」 단추 0 · 지문을 실어 답해도 키 0).
     /// 거부는 된다. 대조 = 같은 창의 보통 까닭 글이면 지문 칸이 있다.
     #[test]

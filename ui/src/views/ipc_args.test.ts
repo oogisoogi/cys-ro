@@ -366,7 +366,7 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   · ★1.1.29(TICKET=cysr1129-left23-1230 · M5 · 의식적 재핀) handlers.rs = `"surface.create" => {` 가 복원이 만드는 좌석(`restoring`)을 묘비 역할이면 거절함과 시험 하나 — 사람 쓰기 갈래 둘은 바로 위와 글자 같음.
   //   · ★1.1.29 합침(TICKET=cysr1129-join-1230 · 의식적 재핀) handlers.rs = 카드 거절 글 하나(「답을 정하는 키는 넣지 않았고」)와 시험 — 사람 쓰기 갈래 둘은 ec7d1e6ff 와 글자 같음. state.rs 그대로.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "95151e5a1630f9be579bed25db1b22ede41450b1e36a3e5ef109fed4a6ac86f3",
+    "src/bin/cysd/handlers.rs": "a901be5f33dc5360c99c9ab1cad8d6f0d015f25ee5a76024aec130a8793d82d3",
     "src/bin/cysd/state.rs": "69f3cb92a9e1ce6e931a7fe5a8c2fe4c4b694672639e660b106d4322c1aec7fa",
   };
   it("카드의 답을 못 넣은 까닭 — 화면이 가르는 데 쓰는 글이 데몬의 거절 글에 그대로 있다(TICKET=cysr1129-join-1230)", () => {

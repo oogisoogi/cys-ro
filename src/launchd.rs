@@ -668,6 +668,15 @@ fn unregistered(launchctl: &Path, label: &str, path: &Path, log: &Path) -> std::
     Ok(job_or_advice(launchctl, label, path, log)? == Job::Absent)
 }
 
+/// 이 맥의 화면에 로그인하지 않아(원격 접속만) launchd 에 `gui/` 자리가 없는가(TICKET=cysr1129-rust-1230) — 그때는 등록 해제가 데몬에 닿지 않는다.
+pub fn no_login_session() -> bool {
+    no_login_session_at(Path::new("launchctl"), LAUNCHD_LABEL, &plist_path(), &log_path())
+}
+
+fn no_login_session_at(launchctl: &Path, label: &str, path: &Path, log: &Path) -> bool {
+    matches!(job(launchctl, label, path, log), Err(e) if e.kind() == NO_GUI_DOMAIN_KIND)
+}
+
 /// 소유권을 넘겨받기 앞에 등록된 작업을 내린다. 등록 파일은 그대로 둔다. 오류 = 작업이 내려가지 않았거나 확인하지 못했다.
 /// 이 맥의 화면에 로그인하지 않은 사용자(원격 접속만)는 launchd 에 `gui/` 자리가 없어 물을 데가 없다([`NO_GUI_DOMAIN`]) — 그때는 이 확인이
 /// 생기기 앞처럼 이어 간다. 여기서 멈추면 그런 맥은 다시 켜기를 못 한다(TICKET=cysr1129-left23-1230).
@@ -1733,6 +1742,11 @@ mod tests {
         assert_eq!(ask(&on(Path::new("/elsewhere/x.plist"))), Ok(false), "다른 자리의 파일로 실린 것도 데몬을 되살린다");
         for answer in ["exit 5", "exit 112", "kill -9 $$"] {
             assert!(ask(answer).is_err(), "{answer}: 못 물어본 것을 내려갔다고 했다");
+        }
+        // 멈춘 뒤의 말은 화면 로그인이 없는 것(112)만 따로 가른다.
+        for (answer, none) in [("exit 112", true), ("exit 5", false), ("exit 113", false), (on(&path).as_str(), false)] {
+            let _ = ask(answer);
+            assert_eq!(no_login_session_at(&exe, "x", &path, &path.with_file_name("cysd.log")), none, "{answer}");
         }
         sweep(&path);
     }

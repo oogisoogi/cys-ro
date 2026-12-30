@@ -1345,11 +1345,37 @@ fn scan_cysd_pids() -> Vec<u32> {
 /// ★P0-6: 정지 단계가 이미 남긴 **비가역 부수효과**를 사용자에게 알리는 단일 문구.
 /// 실패·중단 경로 전부(CLI stderr·GUI 토스트)가 이 문장을 쓴다 — "실패했으니 원래대로겠지"라는
 /// 치명적 오해를 막는다(실제로는 세션이 전멸했고 자동시작 등록이 해제됐다).
+/// TICKET=cysr1129-rust-1230 — 데몬이 정말 멈췄는지 **보고** 말한다. 화면 로그인이 없는 맥에서는 해제가 데몬에 닿지 않아 데몬도 세션도 그대로인데 「이미 정지되었고」 라고 했다.
 pub fn stop_side_effects_note() -> &'static str {
+    let alive = !scan_cysd_pids().is_empty();
+    #[cfg(target_os = "macos")]
+    let no_login = alive && crate::launchd::no_login_session();
+    #[cfg(not(target_os = "macos"))]
+    let no_login = false;
+    side_effects_note(alive, no_login)
+}
+
+/// `alive` = cysd 가 아직 돈다 · `no_login` = 이 맥의 화면에 로그인하지 않았다(등록 해제가 데몬에 닿지 않음).
+fn side_effects_note(alive: bool, no_login: bool) -> &'static str {
+    match (alive, no_login) {
+        (true, true) => {
+            "⚠ 데몬은 멈추지 않았습니다 — 그대로 돌고 있고, 열려 있는 세션과 데이터도 그대로입니다. \
+             이 맥의 화면에 로그인한 뒤 다시 해 주세요."
+        }
+        (true, false) => {
+            "⚠ 데몬이 아직 돌고 있습니다. 끄는 중이었다면 곧 멈추고, 그러면 열려 있던 세션이 모두 끝납니다. \
+             자동시작 등록은 해제/비활성되었을 수 있습니다. 격리는 진행되지 않아 데이터는 그대로입니다. \
+             멈춘 뒤 되살리려면: 앱을 다시 실행하거나 `cys daemon install` \
+             (Windows 에서 작업이 비활성으로 남았다면 `schtasks /Change /TN cysd /ENABLE`)"
+        }
+        (false, _) => STOPPED_NOTE,
+    }
+}
+
+const STOPPED_NOTE: &str =
     "⚠ 데몬은 이미 정지되었고(열려 있던 세션 전부 종료) 자동시작 등록이 해제/비활성되었습니다. \
      격리는 진행되지 않아 데이터는 그대로입니다. 되살리려면: 앱을 다시 실행하거나 \
-     `cys daemon install` (Windows 에서 작업이 비활성으로 남았다면 `schtasks /Change /TN cysd /ENABLE`)"
-}
+     `cys daemon install` (Windows 에서 작업이 비활성으로 남았다면 `schtasks /Change /TN cysd /ENABLE`)";
 
 /// 격리가 성공한 뒤에만 plist 파일을 지운다(P0-6 — 실패 시 자동시작을 잃지 않게).
 /// bootout 은 이미 stop 단계에서 끝났으므로 여기서는 파일 정리뿐이다.
@@ -4165,6 +4191,23 @@ mod tests {
             !seg.contains("remove_file(plist)"),
             "stop 단계가 plist 를 삭제한다 — 격리 실패 시 자동시작만 잃는 경로가 되살아났다(P0-6)"
         );
+    }
+
+    /// TICKET=cysr1129-rust-1230 — 살아 있는 데몬을 「이미 정지되었고 세션도 끝났다」 고 하지 않는다. 멈춘 뒤의 말은 전과 같다.
+    #[test]
+    fn a_failed_stop_does_not_say_a_living_daemon_is_gone() {
+        for no_login in [true, false] {
+            let gone = side_effects_note(false, no_login);
+            assert!(gone.contains("이미 정지되었고") && gone.contains("cys daemon install"), "{gone}");
+            let alive = side_effects_note(true, no_login);
+            assert!(!alive.contains("이미 정지되었고") && !alive.contains("세션 전부 종료") && alive.contains("데이터"), "{alive}");
+            assert_eq!(alive.contains("화면에 로그인"), no_login, "{alive}");
+            assert_eq!(alive.contains("daemon install"), !no_login, "{alive}");
+        }
+        // 말은 멈췄는지를 본 뒤에 고른다.
+        let me = include_str!("factory_reset.rs");
+        let body = me.split_once("pub fn stop_side_effects_note()").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert!(body.contains("scan_cysd_pids()") && body.contains("crate::launchd::no_login_session()"), "{body}");
     }
 
     /// ★P1-1 ①: 심링크 settings 는 거부가 아니라 **실파일 추종**(홈 아래 일반 파일일 때만).

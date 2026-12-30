@@ -10,6 +10,8 @@
 // ★등급: 줄 하나라도 health(실패·확인 필요)면 장 전체가 health(빨간 테두리)이고 제목이 「확인할 것이 있어요」 — 실패가 성공 줄에 묻히지 않는다.
 // ★기록: stickyToast 는 같은 id 를 이력에서 최신 1건으로 합친다(toastttl pushAlarm) — 최신 장이 모든 줄을 담으므로 이력에서도 빠지는 줄이 없다.
 
+import { RESTART_DEPT_WINDOWS_MISSING, RESTART_DONE, restartDeptsFailedLine } from "./alertcopy";
+
 export const RESTART_PILL_ID = "restart-daemon";
 /** 재시작을 누른 뒤 결과를 한 장에 모으는 창 — 대화 이어짐 실측(최대 120초 기다림) + 여유. 넘으면 종전 낱장 알림. */
 export const RESTART_PILL_WINDOW_MS = 300_000;
@@ -98,12 +100,12 @@ export function restartResultText(failedDepts: readonly string[], deptRestoreFai
     return { category: "health", name: "본부 재시작 확인 필요", detail: [engineNote, failed, restore, ...restoreNotes].filter(Boolean).join(" ") };
   }
   if (failedDepts.length)
-    return { category: "health", name: "⚠ 일부 부서 재시작 실패", detail: `메인 데몬은 재시작됐으나 부서 교대가 실패했습니다: ${failedDepts.join(", ")} — 상태를 점검하세요.${restoreNotes.length ? ` ${restoreNotes.join(" ")}` : ""}` };
+    return { category: "health", name: "⚠ 일부 부서 재시작 실패", detail: [restartDeptsFailedLine(failedDepts), ...restoreNotes].join(" ") };
   if (deptRestoreFailed)
     return {
       category: "health",
       name: restoreNotes.length ? "재시작 뒤 부서를 확인해 주세요" : "⚠ 재시작 후 부서 복원 실패",
-      detail: restoreNotes.length ? restoreNotes.join(" ") : "데몬은 재시작됐으나 일부 부서 노드 복원이 실패했습니다 — 상태를 점검하세요.",
+      detail: restoreNotes.length ? restoreNotes.join(" ") : RESTART_DEPT_WINDOWS_MISSING,
     };
-  return { category: "watchdog", name: "✅ 데몬 재시작 완료", detail: "데몬이 다시 시작됐습니다. 부서·노드 복원이 진행됩니다." };
+  return { category: "watchdog", name: RESTART_DONE.title, detail: RESTART_DONE.body };
 }

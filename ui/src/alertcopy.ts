@@ -148,3 +148,11 @@ export function seatFolderDeniedCopy(no: number | null, p: Record<string, unknow
     body: `${seatName(no, p.role, p.dept)}이 ${cwd ? `${cwd} ` : "작업 "}폴더를 열지 못해 AI가 시작되지 않았습니다. 시스템 설정 → 개인정보 보호 및 보안 → 파일 및 폴더 → cysr 에서 「${folderName} 폴더」를 켠 뒤 앱을 재시작하세요.`,
   };
 }
+
+// ── ↻ 다시 시작 결과 세 줄(1.1.29 · TICKET=cysr1129-ui-1230) — 종전 글의 「데몬 · 노드 · 교대」 는 처음 쓰는 분이 모르는 말이고,
+//    「상태를 점검하세요」 는 무엇을 하라는지 알 수 없었다. 할 일 = 마스터에게 그대로 적으면 되는 한마디.
+export const RESTART_DONE: AlertCopy = { title: "✅ 다시 시작했어요", body: "부서와 작업 창을 다시 불러오고 있어요. 잠시 기다려 주세요." };
+export const RESTART_DEPT_WINDOWS_MISSING = "다시 시작은 됐지만 일부 부서의 창이 돌아오지 않았어요. 마스터에게 「돌아오지 않은 부서 창을 다시 열어 줘」라고 적어 주세요.";
+export function restartDeptsFailedLine(depts: readonly string[]): string {
+  return `본부는 다시 시작됐지만 이 부서는 다시 시작하지 못했어요: ${depts.join(", ")}. 마스터에게 「${depts.join(", ")} 부서를 다시 켜 줘」라고 적어 주세요.`;
+}

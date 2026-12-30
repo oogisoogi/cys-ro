@@ -114,7 +114,7 @@ it("E6 도구 실패와 엔진 완료가 한 장에 남는다", async () => {
   const s = setup({ ...matched, pack_note: pack });
   await s.app.manualRestartAllDaemons();
   expect(s.last()).toContain(pack);
-  expect(s.last()).toContain("완료");
+  expect(s.last()).toContain("다시 시작했어요");
   expect(s.last()).toContain("health");
   expect(s.last()).not.toContain("재시작 실패");
   await s.app.manualRotateSkewed("1.1.24", true, []);

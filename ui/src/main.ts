@@ -6765,6 +6765,19 @@ function openThemePopover(anchor: HTMLElement) {
   bgCtl.append(mkBg("하얀 바탕", WHITE_BG), mkBg("처음 색", null), picker);
   row.appendChild(bgCtl);
 
+  // (1.1.30 · 묶음 9) 터미널 글자 크기 — 종전에는 ⌘+ ⌘− 뿐이고 화면에 안내가 없었다. 같은 applyZoom(8 ~ 32 · 저장) · 모양은 「왼쪽 목록 글자 크기」 와 같다.
+  const termFontRow = document.createElement("div"); termFontRow.className = "theme-pop-row"; termFontRow.textContent = "터미널 글자 크기";
+  const termFontCtl = document.createElement("span"); termFontCtl.className = "sp-wsfont";
+  const termFontNow = document.createElement("span"); termFontNow.className = "sp-wsfont-pct";
+  const syncTermFont = () => { termFontNow.textContent = String(fontSize); };
+  const mkTermFont = (glyph: string, dir: number, tip: string) => {
+    const b = document.createElement("button"); b.type = "button"; b.textContent = glyph; b.title = tip; b.setAttribute("aria-label", tip);
+    b.addEventListener("click", () => { applyZoom(dir); syncTermFont(); }); return b;
+  };
+  termFontCtl.append(termFontNow, mkTermFont("A−", -1, "터미널 글자 축소"), mkTermFont("A＋", +1, "터미널 글자 확대"));
+  syncTermFont();
+  termFontRow.appendChild(termFontCtl);
+
   // 폰트 선택(오너 요청 2026-07-12) — 선택지=appearance.ts FONT_CHOICES, 변경 즉시 전 pane 적용.
   const fontRow = document.createElement("label");
   fontRow.className = "theme-pop-row";
@@ -6847,6 +6860,7 @@ function openThemePopover(anchor: HTMLElement) {
   const resetLook = () => {
     applyBgColor(null);
     picker.value = DEFAULT_BG;
+    applyZoom(null); syncTermFont();
     applyFontFace(null);
     fontSel.value = "";
     applyTitleSize(null); tsInp.value = "20";
@@ -6863,7 +6877,7 @@ function openThemePopover(anchor: HTMLElement) {
 
   // ① 글자·배경 — 종전 「테마」 항목 전부 그대로.
   const look = mkSection("look", "글자·배경");
-  look.body.append(ccOpenRow, row, fontRow, titleSizeRow, titleWeightRow, titleColorRow, groupTabsRow, boardPosRow, calmRow, termWeightRow, menuWeightRow, menuSizeRow, wsFontRow,
+  look.body.append(row, termFontRow, fontRow, titleSizeRow, titleWeightRow, titleColorRow, groupTabsRow, boardPosRow, calmRow, termWeightRow, menuWeightRow, menuSizeRow, wsFontRow, ccOpenRow,
     mkReset("이 구획만 기본값으로", resetLook));
 
   // ② 상단 단추 — 줄 = [≡ 끌기 손잡이] [이름] [▲] [▼] [켬/끔]. 목록의 위 → 아래 = 상단의 왼쪽 → 오른쪽.
@@ -6943,7 +6957,7 @@ function openThemePopover(anchor: HTMLElement) {
     mkNote("끈 단추는 상단에서만 숨겨집니다 — 여기서 다시 켜면 바로 보이고, 단축키는 그대로 됩니다."),
     tbList,
     tbUnsaved,
-    mkNote("「화면 설정」은 끌 수 없습니다(순서만 바꿀 수 있어요). Control Center 는 끄면 「컨트롤 센터 열기」(맨 위 줄)로 엽니다. 목록의 위쪽이 상단의 왼쪽입니다."),
+    mkNote("「화면 설정」은 끌 수 없습니다(순서만 바꿀 수 있어요). Control Center 는 끄면 「컨트롤 센터 열기」(「글자·배경」 의 맨 아래 줄)로 엽니다. 목록의 위쪽이 상단의 왼쪽입니다."),
     mkReset("이 구획만 기본값으로", resetBar),
   );
 

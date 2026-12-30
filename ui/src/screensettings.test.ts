@@ -42,7 +42,13 @@ describe("이름·입구 — 「화면 설정」", () => {
   });
 
   it("① 글자·배경 = 종전 항목 8개 + 묶음 탭 노브 1개(tabs-sidebar 조각2 · 기본 켜짐 · 끄면 전부 나란히) + (1.1.20 F2) 메뉴 크기 바로 아래 「왼쪽 목록 글자 크기」 + (A+ 1208) 상황판 위치 아래 「왼쪽 목록 간결하게」", () => {
-    expect(pop).toContain("look.body.append(ccOpenRow, row, fontRow, titleSizeRow, titleWeightRow, titleColorRow, groupTabsRow, boardPosRow, calmRow, termWeightRow, menuWeightRow, menuSizeRow, wsFontRow,");
+    expect(pop).toContain("look.body.append(row, termFontRow, fontRow, titleSizeRow, titleWeightRow, titleColorRow, groupTabsRow, boardPosRow, calmRow, termWeightRow, menuWeightRow, menuSizeRow, wsFontRow, ccOpenRow,");
+    // (1.1.30 · 묶음 9) 「배경색」 이 첫 줄 · 바로 아래 「터미널 글자 크기」(⌘+ ⌘− 와 같은 applyZoom) · 「컨트롤 센터 열기」 는 구획 끝 · 그 자리를 말하는 글도 함께
+    expect(pop).toContain('"터미널 글자 크기"');
+    expect(pop).toContain("applyZoom(dir); syncTermFont();");
+    expect(pop).toContain("applyZoom(null); syncTermFont();");
+    expect(pop).toContain("(「글자·배경」 의 맨 아래 줄)");
+    expect(pop).not.toContain("맨 위 줄");
     for (const t of ['"배경색"', '"폰트"', '"제목 크기"', '"제목 굵기"', '"제목=역할색"', '"묶음 탭"', '"왼쪽 목록 간결하게"', '"본문 굵기"', '"메뉴 굵기"', '"메뉴 크기(%)"']) expect(pop).toContain(t);
   });
 

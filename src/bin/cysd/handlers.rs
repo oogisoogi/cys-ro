@@ -12371,7 +12371,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                                 &if why == "write_unconfirmed" {
                                     "좌석에 답을 넣으려 했으나 들어간 것을 확인하지 못했다 — 항목은 대기 중이다 · 좌석 화면을 보고 창이 그대로면 다시 답하라(cys read-screen)".to_string()
                                 } else {
-                                    format!("좌석에 답을 넣지 못했다({why}) — 키를 넣지 않았고 항목은 대기 중이다 · 잠시 뒤 다시 답하라")
+                                    format!("좌석에 답을 넣지 못했다({why}) — 창은 아직 답을 받지 않았고 항목은 대기 중이다 · 잠시 뒤 다시 답하라")
                                 },
                             ));
                         }
@@ -23799,7 +23799,7 @@ mod tests {
         let (daemon, dir) = daemon_with_acl("bare-standing", r#"{"default":"allow","rules":[]}"#);
         m24_agents(&dir);
         let pid = 999_860;
-        let _master = v7_pane(&daemon, "master", pid);
+        let master = v7_pane(&daemon, "master", pid);
         let once = "Auto mode can't check actions in this session, so this one needs your approval";
         let standing = BARE_NO_357.replace(once, "An earlier request got no answer, so this one needs your approval. If you allow it, later actions won't need\n your approval for this reason.");
         assert_ne!(standing, BARE_NO_357);
@@ -23818,7 +23818,15 @@ mod tests {
         let keys = d24_sink_bytes(&seen[1].1, false);
         let deny = d12_rpc(&daemon, pid, "feed.reply", json!({"request_id": seen[1].2, "decision": "deny"}));
         let esc = d24_sink_bytes(&seen[1].1, true);
+        let queued: Vec<String> = master.pending_queue.lock().unwrap().iter().map(|e| e.text.clone()).collect();
+        let woken: Vec<&str> = seen.iter().map(|(seat, ..)| {
+            let head = format!("[승인감지] claude {}에", cys::surface_ref(seat.id));
+            queued.iter().find(|t| t.starts_with(&head)).map(String::as_str).unwrap_or_default()
+        }).collect();
         d12_cleanup(&daemon, &dir);
+        // TICKET=cysr1129-join-1230 — 마스터를 깨우는 글도 그 창에서는 누르는 키를 알려 주지 않고, 사용자가 그 창에서 답한다고 말한다.
+        assert!(woken[0].contains("즉시 처리하라") && !woken[0].contains(crate::governance::STANDING_ALLOW_WAKE), "보통 창의 글이 바뀌었다: {}", woken[0]);
+        assert!(woken[1].contains(crate::governance::STANDING_ALLOW_WAKE) && !woken[1].contains("Return") && !woken[1].contains("즉시 처리하라"), "{}", woken[1]);
         assert!(seen[0].3["screen_fingerprint"].is_string(), "보통 창의 카드에서 허용이 사라졌다: {}", seen[0].3);
         assert!(!seen[0].3["body"].as_str().unwrap().contains(crate::governance::STANDING_ALLOW_NOTE), "{}", seen[0].3);
         assert_eq!(seen[1].3.get("screen_fingerprint"), None, "허용 단추가 선다: {}", seen[1].3);

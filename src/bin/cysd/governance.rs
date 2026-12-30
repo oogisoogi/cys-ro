@@ -2699,6 +2699,7 @@ fn check_approvals(
             let screen_lines: Vec<&str> = hay.lines().collect();
             let match_row = hay[..m.start()].matches('\n').count();
             let command = approval_command_block(&screen_lines, match_row);
+            let standing = merged_ready_marker(&agents, &embed_agents, &agent).is_some_and(|m| standing_allow_window(&rows, cursor_row, &m));
             if !wake_again {
                 let readonly = approval_readonly_verdict(&command);
                 daemon.bus.publish(
@@ -2714,7 +2715,6 @@ fn check_approvals(
                 } else {
                     format!("{excerpt}\n— 명령 원문:\n{command}\n— 읽기 전용 판정(기계 추정 · 근거 아님): {readonly}")
                 };
-                let standing = merged_ready_marker(&agents, &embed_agents, &agent).is_some_and(|m| standing_allow_window(&rows, cursor_row, &m));
                 let body = if standing { format!("{STANDING_ALLOW_NOTE}\n{body}") } else { body };
                 daemon.push_feed_notification(
                     "approval",
@@ -2735,10 +2735,14 @@ fn check_approvals(
                 s.id,
                 &format!("{card}{command}"),
                 &format!(
-                    "[승인감지] {agent} {}에 승인 프롬프트 대기 — read-screen으로 확인 후 즉시 처리하라{}: {excerpt}",
+                    "[승인감지] {agent} {}에 승인 프롬프트 대기 — {}{}: {excerpt}",
                     cys::surface_ref(s.id),
+                    // TICKET=cysr1129-join-1230 — 뒤의 동작까지 허락하는 창에 누르는 키를 알려 주면 마스터가 대신 허락한다.
+                    if standing { STANDING_ALLOW_WAKE } else { "read-screen으로 확인 후 즉시 처리하라" },
                     // ★1.1.25 바로 칠 명령(관문 스위치가 꺼지면 1.1.24 문구 그대로)
-                    if crate::knobs::answer_gate_enabled() {
+                    if standing {
+                        String::new()
+                    } else if crate::knobs::answer_gate_enabled() {
                         format!("(창에 답하는 키 = cys send-key --operator --surface {} Return · 숫자·Down·Esc 도 같다)", cys::surface_ref(s.id))
                     } else {
                         String::new()
@@ -11337,6 +11341,9 @@ pub(crate) fn standing_allow_window(rows: &[String], cursor_row: usize, marker: 
 /// 그 창의 카드에 붙는 한 줄. `feed.list` 는 이 줄이 있는 항목에 창 지문을 싣지 않는다 → 화면에 「허용」 단추가 안 선다(지문 칸 없음 = 직접 허락 미지원).
 pub(crate) const STANDING_ALLOW_NOTE: &str = "이 창은 허락하면 뒤의 동작도 다시 묻지 않습니다 — 카드에서는 허용할 수 없으니 그 창에서 직접 답해 주세요";
 
+/// 그 창이 떴을 때 마스터를 깨우는 글의 가운데 토막.
+pub(crate) const STANDING_ALLOW_WAKE: &str = "이 창은 허락하면 뒤의 동작도 다시 묻지 않는다. 대신 허락하지 말고, 무엇을 묻는지 read-screen으로 보고 사용자에게 알려 그 창에서 직접 답하게 하라";
+
 /// 선택 표시를 한 칸 내리는 키.
 const FOCUS_DOWN: &[u8] = b"\x1b[B";
 
@@ -11404,7 +11411,7 @@ pub(crate) fn press_seen(
 
 /// 번호 없는 권한 창에 「허용」 을 넣는다(1.1.26 · TICKET=cysr-1126-order-1224). `No` 에 있으면 한 칸 내리고, **화면에서 `❯ Yes` 를 확인한 뒤에만** Return 을 누른다.
 /// 두 키 모두 writer 가 쓰기 직전에 다시 본다: 같은 창(지문 `fp`) · 선택 표시가 기대한 자리 · 그 사이 사람이 키를 치지 않음. 하나라도 아니면 그 키를 쓰지 않는다.
-/// 못 눌렀으면 `selected_not_yes`(Return 0) — 창은 그대로 떠 있고 항목은 대기로 남는다. 선택 표시는 `Yes` 로 옮겨져 있을 수 있다.
+/// 못 눌렀으면 `selected_not_yes`(줄이 바빠 못 넣었으면 `writer_busy` · 둘 다 Return 0) — 창은 그대로 떠 있고 항목은 대기로 남는다. 선택 표시는 `Yes` 로 옮겨져 있을 수 있다.
 fn press_bare_yes(s: &Arc<crate::state::Surface>, marker: &str, fp: &str, at_yes: bool) -> Result<&'static str, &'static str> {
     use std::time::{Duration, Instant};
     let human = |s: &crate::state::Surface| *s.last_human_input.lock().unwrap_or_else(|e| e.into_inner());
@@ -11421,7 +11428,7 @@ fn press_bare_yes(s: &Arc<crate::state::Surface>, marker: &str, fp: &str, at_yes
     let press = |bytes: &'static [u8], yes: bool| {
         let (weak, same_window) = (Arc::downgrade(s), same_window.clone());
         press_seen(&s.write_tx, &s.inject_track, bytes, move || weak.upgrade().is_some_and(|s| same_window(&s, yes))).map_err(|why| match why {
-            "write_unconfirmed" | "writer_closed" => why,
+            "write_unconfirmed" | "writer_closed" | "writer_busy" => why,
             _ => "selected_not_yes",
         })
     };

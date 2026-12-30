@@ -702,7 +702,9 @@ fn modaltail_bare_permission_allow_never_presses_anything_else() {
     let mut bad = Vec::new();
     for (name, on_down) in cases {
         let (got, bytes) = actuate(&fx, name, (40, 120, BARE_NO), true, on_down);
-        if got != Err("selected_not_yes") || bytes != DOWN {
+        // 창은 그대로인데 쓰는 줄이 바빠 못 넣은 것은 창의 모양 탓이 아니다(TICKET=cysr1129-join-1230).
+        let want = if name == "stalled" { "writer_busy" } else { "selected_not_yes" };
+        if got != Err(want) || bytes != DOWN {
             bad.push(format!("{name}: {got:?} · {bytes:02x?}"));
         }
     }

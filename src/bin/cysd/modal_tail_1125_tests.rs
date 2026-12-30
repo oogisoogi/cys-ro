@@ -498,7 +498,7 @@ const BARE_NO: &str = include_str!("testdata/claude_2_1_357_auto_check_then_perm
 const BARE_YES: &str = include_str!("testdata/claude_2_1_357_auto_check_then_permission_yes_120x40.txt");
 const DOWN: &[u8] = b"\x1b[B";
 
-/// 카드의 결정을 넣고 좌석이 받은 바이트를 돌려준다. `on_down` = 좌석이 Down 을 받은 뒤 할 일(창이 다시 그려지는 것을 흉내 낸다).
+/// 카드의 결정을 넣고 좌석이 받은 바이트를 돌려준다. `on_down` = 좌석이 Down 을 받은 뒤 할 일(창이 다시 그려지는 것을 흉내 낸다). 화면의 카드처럼 그 창의 지문을 함께 싣는다.
 fn actuate(fx: &Fx, name: &str, screen: (u16, u16, &str), allow: bool, on_down: impl FnOnce(&Arc<Surface>) + Send) -> (Result<&'static str, &'static str>, Vec<u8>) {
     let out = fx.dir.join(format!("rx-bare-{name}.bin"));
     let t = super::b16_fix2::recorder_seat(fx, &out);
@@ -513,7 +513,8 @@ fn actuate(fx: &Fx, name: &str, screen: (u16, u16, &str), allow: bool, on_down: 
                 std::thread::sleep(Duration::from_millis(10));
             }
         });
-        let got = crate::governance::actuate_screen_approval(&fx.daemon, t.id, allow);
+        let fp = crate::governance::approval_fingerprint_now(&t);
+        let got = crate::governance::actuate_screen_approval_checked(&fx.daemon, t.id, allow, fp.as_deref());
         done.store(true, Ordering::SeqCst);
         got
     });
@@ -535,6 +536,133 @@ fn modaltail_bare_permission_allow_picks_yes() {
     assert_eq!(got, (Ok("return"), b"\r".to_vec()), "사람이 이미 Yes 로 옮겨 둔 창");
     let got = actuate(&fx, "deny", (40, 120, BARE_NO), false, |_| ());
     assert_eq!(got, (Ok("escape"), b"\x1b".to_vec()), "거부");
+}
+
+/// TICKET=cysr1129-rust-1230 — 지문을 안 실은 「허용」 은 번호 없는 창을 누르지 않는다(어느 창을 허락하는지 모른다 — 카드가 선 뒤 15초 안에 다른 창으로 바뀌었을 수 있다).
+/// 거부(Esc)와 번호 있는 창은 전과 같다.
+#[test]
+fn modaltail_bare_permission_allow_needs_the_fingerprint() {
+    let fx = fx("modaltail-bare-nofp");
+    let t = agent_pane_settled(&fx, "worker-1", P + 3506);
+    let answer = |screen: &str, allow: bool| {
+        show_sized(&t, 40, 120, screen);
+        let w0 = t.inject_track.wrote();
+        let got = crate::governance::actuate_screen_approval(&fx.daemon, t.id, allow);
+        std::thread::sleep(Duration::from_millis(250));
+        (got, t.inject_track.wrote() - w0)
+    };
+    for (name, screen) in [("no", BARE_NO), ("yes", BARE_YES)] {
+        assert_eq!(answer(screen, true), (Err("fingerprint_required"), 0), "{name}: 어느 창인지 모르고 눌렀다");
+    }
+    assert_eq!(answer(BARE_NO, false).0, Ok("escape"), "거부가 막혔다");
+    assert_eq!(answer(include_str!("testdata/claude_2_1_357_bash_120x40.txt"), true).0, Ok("return"), "번호 있는 창의 옛 호출이 막혔다");
+}
+
+/// TICKET=cysr1129-rust-1230 — 「허용됨」 은 키가 정말 써진 뒤에만 말한다: 쓰기 실패 · 닫힌 좌석 · 막힌 줄 · 쓰기 직전에 바뀐 창은 저마다 다른 까닭으로 못 했다고 답한다.
+#[test]
+fn modaltail_a_press_is_reported_only_after_it_was_written() {
+    #[derive(Clone, Default)]
+    struct Pty {
+        got: Arc<std::sync::Mutex<Vec<u8>>>,
+        broken: bool,
+    }
+    impl std::io::Write for Pty {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            if self.broken {
+                return Err(std::io::Error::other("PTY 닫힘"));
+            }
+            self.got.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let try_press_in = |room: usize, broken: bool, stalled_ms: u64, alive: bool, same: bool| {
+        let (tx, rx) = crate::writer_gate::WriterSender::channel(room);
+        let (track, stop) = (Arc::new(crate::state::InjectTrack::default()), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let pty = Pty { broken, ..Default::default() };
+        let got = Arc::clone(&pty.got);
+        let writer = if alive {
+            let (track, stop) = (Arc::clone(&track), Arc::clone(&stop));
+            Some(std::thread::spawn(move || crate::state::run_writer_loop_tracked(pty, rx, stop, Some(track))))
+        } else {
+            drop(rx);
+            None
+        };
+        if stalled_ms > 0 {
+            tx.send(crate::state::WriteReq::DataAfter { bytes: Vec::new(), delay_ms: stalled_ms }).unwrap();
+            std::thread::sleep(Duration::from_millis(50)); // 쓰는 실이 그 채움을 집을 시간
+        }
+        let answer = crate::governance::press_seen(&tx, &track, b"\r", move || same);
+        std::thread::sleep(Duration::from_millis(stalled_ms.saturating_sub(900)));
+        stop.store(true, Ordering::SeqCst);
+        drop(tx);
+        if let Some(w) = writer {
+            w.join().unwrap();
+        }
+        let bytes = got.lock().unwrap().clone();
+        (answer, bytes)
+    };
+    let try_press = |broken, stalled_ms, alive, same| try_press_in(16, broken, stalled_ms, alive, same);
+    assert_eq!(try_press(false, 0, true, true), (Ok(()), b"\r".to_vec()));
+    // 줄이 하나뿐이고 앞 글이 붙잡고 있어 키 뒤에 표지가 바로 못 서도, 써졌으면 썼다고 한다.
+    assert_eq!(try_press_in(1, false, 300, true, true), (Ok(()), b"\r".to_vec()), "표지를 못 세운 것을 못 썼다고 했다");
+    assert_eq!(try_press(true, 0, true, true), (Err("write_unconfirmed"), vec![]), "못 쓴 키를 넣었다고 했다");
+    assert_eq!(try_press(false, 0, true, false), (Err("changed"), vec![]), "바뀐 창에 썼거나 까닭이 틀리다");
+    assert_eq!(try_press(false, 0, false, true), (Err("writer_closed"), vec![]));
+    assert_eq!(try_press(false, 1600, true, true), (Err("writer_busy"), vec![]), "못 넣었다고 한 뒤에 뒤늦게 썼다");
+}
+
+/// TICKET=cysr1129-rust-1230(codex 1R) — 지문 없는 옛 허용(번호 있는 창)도 줄에서 기다리는 사이 다른 창으로 바뀌거나 고른 줄이 옮겨지면 안 쓴다.
+#[test]
+fn modaltail_an_old_numbered_allow_never_lands_in_another_window() {
+    let fx = fx("modaltail-old-swap");
+    let bash = include_str!("testdata/claude_2_1_357_bash_120x40.txt");
+    let moved = bash.replace("❯ 1. Yes", "  1. Yes").replacen("   2. ", " ❯ 2. ", 1);
+    assert!(moved.contains("❯ 2. ") && !moved.contains("❯ 1. "), "견본의 꼴이 바뀌었다");
+    for (i, (name, after)) in [("bare", BARE_YES), ("moved", moved.as_str())].into_iter().enumerate() {
+        let t = agent_pane_settled(&fx, &format!("worker-{}", i + 1), P + 3507 + i as u32);
+        show_sized(&t, 40, 120, bash);
+        t.write_tx.send(crate::state::WriteReq::DataAfter { bytes: Vec::new(), delay_ms: 600 }).unwrap();
+        let w0 = t.inject_track.wrote();
+        let got = std::thread::scope(|sc| {
+            sc.spawn(|| {
+                std::thread::sleep(Duration::from_millis(250));
+                show_sized(&t, 40, 120, after);
+            });
+            crate::governance::actuate_screen_approval(&fx.daemon, t.id, true)
+        });
+        assert_eq!(got, Err("fingerprint_mismatch"), "{name}");
+        assert_eq!(t.inject_track.wrote() - w0, 1, "{name}: 채움 하나 말고 키를 썼다");
+    }
+}
+
+/// TICKET=cysr1129-rust-1230 — 뒤의 동작까지 허락하는 창을 글로 가른다: 접힌 줄 · 상자 테두리 · 둥근 따옴표 · 번호 있는 꼴. 실물 견본 아홉과 창 위 대화에 인용된 글은 아니다.
+#[test]
+fn modaltail_standing_allow_is_read_from_the_window_text() {
+    let read = |text: &str| {
+        let rows: Vec<String> = text.lines().map(str::to_string).collect();
+        let cur = rows.iter().rposition(|r| r.trim_start().trim_start_matches("│ ").starts_with('❯')).unwrap_or(0);
+        crate::governance::standing_allow_window(&rows, cur, "❯")
+    };
+    let once = "Auto mode can't check actions in this session, so this one needs your approval";
+    let long = "An earlier request got no answer, so this one needs your approval. If you allow it, later actions won't need your approval for this reason.";
+    for (name, why) in [
+        ("one-line", long.to_string()),
+        ("wrapped", long.replace("later actions won't need ", "later actions\n won't need\n ")),
+        ("curly", long.replace('\'', "’")),
+        ("boxed", long.replace("actions won't", "actions │\n │ won't")),
+    ] {
+        let text = BARE_NO.replace(once, &why);
+        assert_ne!(text, BARE_NO);
+        assert!(read(&text), "{name}: 뒤의 동작까지 허락하는 창을 못 알아봤다");
+        assert!(read(&text.replace(" ❯ No\n   Yes\n", " ❯ 1. Yes\n   2. No\n")), "{name}: 번호 있는 꼴");
+    }
+    for w in WINDOWS.iter().filter(|w| w.0.contains("then_permission") || w.0.starts_with("bash") || w.0.starts_with("write")) {
+        assert!(!read(w.3), "{}: 한 번 허락하는 창이다", w.0);
+    }
+    assert!(!read(&format!("● {long}\n{BARE_NO}")), "창 위 대화에 인용된 글");
 }
 
 /// 「허용」 이 다른 선택지를 누르는 일이 없다 — `Yes` 를 확인하지 못하면 Return 은 0 이고 답은 거절이다.

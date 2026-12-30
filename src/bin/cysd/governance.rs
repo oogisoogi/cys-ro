@@ -2714,6 +2714,8 @@ fn check_approvals(
                 } else {
                     format!("{excerpt}\n— 명령 원문:\n{command}\n— 읽기 전용 판정(기계 추정 · 근거 아님): {readonly}")
                 };
+                let standing = merged_ready_marker(&agents, &embed_agents, &agent).is_some_and(|m| standing_allow_window(&rows, cursor_row, &m));
+                let body = if standing { format!("{STANDING_ALLOW_NOTE}\n{body}") } else { body };
                 daemon.push_feed_notification(
                     "approval",
                     &format!("{agent} 승인 대기 감지 ({})", cys::surface_ref(s.id)),
@@ -11320,8 +11322,85 @@ pub(crate) fn approval_actuation_bytes(
     }
 }
 
+/// 「허락하면 뒤의 동작은 다시 묻지 않는다」 고 적힌 창인가(순수 · TICKET=cysr1129-rust-1230) — 카드의 「허용」 은 도구 한 번 허락이라 그런 창은 대신 누르지 않는다.
+/// claude 2.1.358 실행 파일의 글: `An earlier request got no answer, so this one needs your approval. If you allow it, later actions won't need your approval for this reason.`
+/// 그 창의 실물은 아직 못 봤다(선택지가 `No`·`Yes` 두 줄인지 모름) → 창의 꼴이 아니라 그 글로 가른다. 좁은 창에서 접힌 줄과 상자 테두리는 펴서 본다.
+pub(crate) fn standing_allow_window(rows: &[String], cursor_row: usize, marker: &str) -> bool {
+    let Some(region) = approval_prompt_region(rows, cursor_row, marker) else {
+        return false;
+    };
+    let words: Vec<&str> = region.iter().flat_map(|r| r.split_whitespace()).filter(|w| *w != "│").collect();
+    let text = words.join(" ").replace('’', "'").to_lowercase();
+    ["later actions won't need", "won't need your approval"].iter().any(|w| text.contains(w))
+}
+
+/// 그 창의 카드에 붙는 한 줄. `feed.list` 는 이 줄이 있는 항목에 창 지문을 싣지 않는다 → 화면에 「허용」 단추가 안 선다(지문 칸 없음 = 직접 허락 미지원).
+pub(crate) const STANDING_ALLOW_NOTE: &str = "이 창은 허락하면 뒤의 동작도 다시 묻지 않습니다 — 카드에서는 허용할 수 없으니 그 창에서 직접 답해 주세요";
+
 /// 선택 표시를 한 칸 내리는 키.
 const FOCUS_DOWN: &[u8] = b"\x1b[B";
+
+/// 키 하나를 넣고 **쓴 것까지 본다**(TICKET=cysr1129-rust-1230). writer 가 쓰기 직전에 `ok` 를 보고, 거짓이면 한 바이트도 안 쓴다.
+/// `Ok` = 썼다 · `changed` = `ok` 가 거짓이라 안 썼다 · `writer_busy` = 1초 안에 차례가 안 와 거뒀다(뒤늦게 써지지 않는다) · `writer_closed` = 좌석이 닫혔다 ·
+/// `write_unconfirmed` = 쓰라고 했는데 쓴 것을 못 봤다. writer 는 쓰기에 실패하면 그 자리에서 끝나므로, 키 바로 뒤에 세운 빈 표지가 돌면 앞의 쓰기는 성공이다.
+pub(crate) fn press_seen(
+    write_tx: &crate::writer_gate::WriterSender,
+    track: &crate::state::InjectTrack,
+    bytes: &'static [u8],
+    ok: impl Fn() -> bool + Send + Sync + 'static,
+) -> Result<(), &'static str> {
+    use std::sync::atomic::{AtomicBool, AtomicU8};
+    use std::time::{Duration, Instant};
+    const WAITING: u8 = 0;
+    const WRITE: u8 = 1;
+    const CHANGED: u8 = 2;
+    const GAVE_UP: u8 = 3;
+    let (verdict, done) = (Arc::new(AtomicU8::new(WAITING)), Arc::new(AtomicBool::new(false)));
+    let decide = |v: &AtomicU8, to: u8| v.compare_exchange(WAITING, to, Ordering::SeqCst, Ordering::SeqCst).is_ok();
+    let (seen, reached) = (Arc::clone(&verdict), Arc::clone(&done));
+    let refuse: crate::state::SafetyProbe = Arc::new(move || {
+        let ok = ok();
+        !(decide(&seen, if ok { WRITE } else { CHANGED }) && ok)
+    });
+    let mark: crate::state::SafetyProbe = Arc::new(move || {
+        reached.store(true, Ordering::SeqCst);
+        true
+    });
+    let submits = bytes.iter().any(|b| matches!(b, b'\r' | b'\n'));
+    if submits {
+        track.submit_handed();
+    }
+    let key = crate::state::WriteReq::SubmitAfterGap { bytes: bytes.to_vec(), min_gap_ms: 0, withhold: None, refuse: Some(refuse) };
+    if let Err(e) = write_tx.try_send(key) {
+        if submits {
+            track.submit_hand_failed();
+        }
+        return Err(if matches!(e, std::sync::mpsc::TrySendError::Disconnected(_)) { "writer_closed" } else { "writer_busy" });
+    }
+    // 표지는 줄이 차 있으면 못 선다 → 설 때까지 다시 세운다(못 세운 것을 「못 썼다」 로 읽지 않게 · codex 1R).
+    let marked = std::cell::Cell::new(false);
+    let wait = |cond: &dyn Fn() -> bool| {
+        let until = Instant::now() + Duration::from_secs(1);
+        loop {
+            if !marked.get() {
+                let mark = crate::state::WriteReq::SubmitAfterGap { bytes: Vec::new(), min_gap_ms: 0, withhold: None, refuse: Some(Arc::clone(&mark)) };
+                marked.set(write_tx.try_send(mark).is_ok());
+            }
+            if cond() || Instant::now() >= until {
+                return cond();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(&|| verdict.load(Ordering::SeqCst) != WAITING);
+    decide(&verdict, GAVE_UP);
+    match verdict.load(Ordering::SeqCst) {
+        WRITE if wait(&|| done.load(Ordering::SeqCst)) => Ok(()),
+        WRITE => Err("write_unconfirmed"),
+        CHANGED => Err("changed"),
+        _ => Err("writer_busy"),
+    }
+}
 
 /// 번호 없는 권한 창에 「허용」 을 넣는다(1.1.26 · TICKET=cysr-1126-order-1224). `No` 에 있으면 한 칸 내리고, **화면에서 `❯ Yes` 를 확인한 뒤에만** Return 을 누른다.
 /// 두 키 모두 writer 가 쓰기 직전에 다시 본다: 같은 창(지문 `fp`) · 선택 표시가 기대한 자리 · 그 사이 사람이 키를 치지 않음. 하나라도 아니면 그 키를 쓰지 않는다.
@@ -11339,39 +11418,15 @@ fn press_bare_yes(s: &Arc<crate::state::Surface>, marker: &str, fp: &str, at_yes
                 && human(s) == started
         }
     };
-    // 키 하나 — 참 = writer 가 확인하고 썼다. 1초 안에 차례가 안 오면 거두고(뒤늦게 써지지 않는다) 거짓.
-    let press = |bytes: &'static [u8], yes: bool| -> bool {
-        const WAITING: u8 = 0;
-        const WROTE: u8 = 1;
-        const DROPPED: u8 = 2;
-        let verdict = Arc::new(std::sync::atomic::AtomicU8::new(WAITING));
-        let decide = |v: &std::sync::atomic::AtomicU8, to: u8| v.compare_exchange(WAITING, to, Ordering::SeqCst, Ordering::SeqCst).is_ok();
-        let (weak, seen, same_window) = (Arc::downgrade(s), Arc::clone(&verdict), same_window.clone());
-        let refuse: crate::state::SafetyProbe = Arc::new(move || {
-            let ok = weak.upgrade().is_some_and(|s| same_window(&s, yes));
-            !(decide(&seen, if ok { WROTE } else { DROPPED }) && ok)
-        });
-        if bytes == b"\r" {
-            s.inject_track.submit_handed();
-        }
-        let req = crate::state::WriteReq::SubmitAfterGap { bytes: bytes.to_vec(), min_gap_ms: 0, withhold: None, refuse: Some(refuse) };
-        if s.write_tx.try_send(req).is_err() {
-            if bytes == b"\r" {
-                s.inject_track.submit_hand_failed();
-            }
-            return false;
-        }
-        let until = Instant::now() + Duration::from_secs(1);
-        while verdict.load(Ordering::SeqCst) == WAITING && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        decide(&verdict, DROPPED);
-        verdict.load(Ordering::SeqCst) == WROTE
+    let press = |bytes: &'static [u8], yes: bool| {
+        let (weak, same_window) = (Arc::downgrade(s), same_window.clone());
+        press_seen(&s.write_tx, &s.inject_track, bytes, move || weak.upgrade().is_some_and(|s| same_window(&s, yes))).map_err(|why| match why {
+            "write_unconfirmed" | "writer_closed" => why,
+            _ => "selected_not_yes",
+        })
     };
     if !at_yes {
-        if !press(FOCUS_DOWN, false) {
-            return Err("selected_not_yes");
-        }
+        press(FOCUS_DOWN, false)?;
         let until = Instant::now() + Duration::from_millis(1500);
         while !same_window(s, true) {
             if Instant::now() >= until {
@@ -11380,12 +11435,12 @@ fn press_bare_yes(s: &Arc<crate::state::Surface>, marker: &str, fp: &str, at_yes
             std::thread::sleep(Duration::from_millis(30));
         }
     }
-    if press(b"\r", true) { Ok("return") } else { Err("selected_not_yes") }
+    press(b"\r", true).map(|()| "return")
 }
 
 /// D24ⓐ 집행 — 좌석 `sid` 의 어댑터 승인 창에 오퍼레이터 결정을 넣는다. `Ok(키 이름)` = 넣음 · `Err(사유)` = 키 0.
 /// 사유: `gone`(좌석·창 없음) · `agent_unknown` · `marker_unknown` · `selected_row_ambiguous` · `selected_not_yes` · `window_cut` ·
-/// `writer_closed`. 첫기동 관문 창은 판독에서 뺀다(관문 통과 = 부트 경로 소관).
+/// `fingerprint_required` · `standing_allow` · `writer_closed` · `writer_busy` · `write_unconfirmed`([`press_seen`]). 첫기동 관문 창은 판독에서 뺀다(관문 통과 = 부트 경로 소관).
 pub(crate) fn actuate_screen_approval(
     daemon: &Arc<Daemon>,
     sid: u64,
@@ -11468,7 +11523,8 @@ fn surface_rows_and_cursor(s: &Arc<crate::state::Surface>) -> (Vec<String>, usiz
 }
 
 /// [`actuate_screen_approval`] + 지문 대조(★1.1.16 S4-4 ②) — `want_fp` 가 있으면 키를 넣기 **직전** 같은 화면 판독에서 다시 계산한 지문과
-/// 비교하고, 다르면 `Err("fingerprint_mismatch")`(키 0). `None` = 종전 동작(지문 없는 옛 호출 · master#75867925 결정 A).
+/// 비교하고, 다르면 `Err("fingerprint_mismatch")`(키 0). `None` = 종전 동작(지문 없는 옛 호출 · master#75867925 결정 A). 단 번호 없는 권한 창의 허용은 지문이 있어야
+/// 한다(`Err("fingerprint_required")` · 키 0 · TICKET=cysr1129-rust-1230).
 pub(crate) fn actuate_screen_approval_checked(
     daemon: &Arc<Daemon>,
     sid: u64,
@@ -11500,42 +11556,35 @@ pub(crate) fn actuate_screen_approval_checked(
             return Err("fingerprint_mismatch");
         }
     }
+    if allow && standing_allow_window(&rows, cursor_row, &marker) {
+        return Err("standing_allow");
+    }
     let bytes = approval_actuation_bytes(&rows, &marker, allow)?;
     if allow && bare_permission_window(&rows, &marker).is_some() {
-        let fp = approval_screen_fingerprint(&rows, cursor_row, &marker).ok_or("window_cut")?;
-        return press_bare_yes(&s, &marker, &fp, bytes != FOCUS_DOWN);
+        // TICKET=cysr1129-rust-1230 — 지문 없는 답(명령줄)은 카드가 선 창과 지금 창이 같은지 알 수 없다(승인 감지는 15초마다 돈다). 이 창은 받침에서 키가 안 나가던 창이라 옛 호출과의 약속도 없다.
+        let fp = want_fp.ok_or("fingerprint_required")?;
+        return press_bare_yes(&s, &marker, fp, bytes != FOCUS_DOWN);
     }
-    let req = match want_fp {
-        // ★1.1.16(TICKET=cysr-1116-debt-d-1119 · S4-4 · codex 1R blocking ②): 지문을 실은 허락은 writer 가 키를 쓰기 **직전**에 지금 창 지문을 한 번 더
-        //   본다(SubmitAfterGap.refuse = 다르면 한 바이트도 안 씀 · 재제출 없음). 위 대조와 실제 쓰기 사이(writer 큐 대기)에 창이 바뀐 틈을 닫는다.
-        //   간격 0 · 보류 탐침 없음. CR 이면 제출 표식 계수를 함께 올린다(writer 가 소비하며 내린다 — 다른 길과 같은 짝).
-        Some(want) if !(cfg!(test) && std::env::var("CYS_U1_MUTANT").as_deref() == Ok("S44-NO-WRITER-RECHECK")) => {
-            let weak = Arc::downgrade(&s);
-            let (want, marker) = (want.to_string(), marker.clone());
-            let refuse: crate::state::SafetyProbe = Arc::new(move || match weak.upgrade() {
-                None => true,
-                Some(s) => {
-                    let (rows, cursor_row) = surface_rows_and_cursor(&s);
-                    let same = approval_screen_fingerprint(&rows, cursor_row, &marker).as_deref() == Some(want.as_str());
-                    if !same {
-                        eprintln!("cysd: 승인 키 쓰기 직전 창 지문이 바뀌어 키를 쓰지 않았다(surface:{})", s.id);
-                    }
-                    !same
-                }
-            });
-            if bytes.iter().any(|b| matches!(b, b'\r' | b'\n')) {
-                s.inject_track.submit_handed();
+    // ★1.1.16(TICKET=cysr-1116-debt-d-1119 · S4-4 · codex 1R blocking ②): 지문을 실은 허락은 writer 가 키를 쓰기 **직전**에 지금 창 지문을 한 번 더
+    //   본다(다르면 한 바이트도 안 씀 · 재제출 없음). 위 대조와 실제 쓰기 사이(writer 큐 대기)에 창이 바뀐 틈을 닫는다.
+    // TICKET=cysr1129-rust-1230 — 넣은 것으로 치지 않고 [`press_seen`] 이 쓴 것까지 본다(전에는 창이 바뀌어 안 쓴 키도 「넣었다」 고 답했다).
+    // 지문 없는 옛 호출도 **방금 읽은 창**에만 쓴다 — 줄에서 기다리는 사이 다른 창(번호 없는 창 · 뒤의 동작까지 허락하는 창)으로 바뀌면 안 쓴다(codex 1R). 고른 줄도 다시 본다(지문은 선택 표시를 뺀 값).
+    let want = want_fp.map(str::to_string).or_else(|| approval_screen_fingerprint(&rows, cursor_row, &marker))
+        .filter(|_| !(cfg!(test) && std::env::var("CYS_U1_MUTANT").as_deref() == Ok("S44-NO-WRITER-RECHECK")));
+    let weak = Arc::downgrade(&s);
+    press_seen(&s.write_tx, &s.inject_track, bytes, move || {
+        let Some(want) = &want else { return true };
+        weak.upgrade().is_some_and(|s| {
+            let (rows, cursor_row) = surface_rows_and_cursor(&s);
+            let same = approval_screen_fingerprint(&rows, cursor_row, &marker).as_ref() == Some(want)
+                && approval_actuation_bytes(&rows, &marker, allow) == Ok(bytes);
+            if !same {
+                eprintln!("cysd: 승인 키 쓰기 직전 창 지문이 바뀌어 키를 쓰지 않았다(surface:{})", s.id);
             }
-            crate::state::WriteReq::SubmitAfterGap { bytes: bytes.to_vec(), min_gap_ms: 0, withhold: None, refuse: Some(refuse) }
-        }
-        _ => crate::state::WriteReq::Data(bytes.to_vec()),
-    };
-    if s.write_tx.send(req).is_err() {
-        if want_fp.is_some() && bytes.iter().any(|b| matches!(b, b'\r' | b'\n')) {
-            s.inject_track.submit_hand_failed();
-        }
-        return Err("writer_closed");
-    }
+            same
+        })
+    })
+    .map_err(|why| if why == "changed" { "fingerprint_mismatch" } else { why })?;
     Ok(if allow { "return" } else { "escape" })
 }
 

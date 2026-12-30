@@ -818,6 +818,7 @@ enum Command {
         /// `{"roles":[{"role","agent","outcome","mandatory","install_hint"}],"summary":{…}}`.
         /// outcome ∈ launched | already_alive | busy | missing | failed | recovered |
         /// skipped_unconfirmed | resume_held(저장 대화를 잇지 못해 멈춤 · 새 좌석 0).
+        /// 사용자가 닫은 자리는 `roles` 에 없고 `summary.closed_by_user` 에만 이름이 있다(다시 열지 않는다).
         /// ★(W4) bare exit 계약: **0 = Fatal 없음(Degrade-only 포함) · 1 = Fatal 실패(mandatory 역할의
         /// failed·missing) · 75 = busy(다른 boot 가 락 보유 — 무스폰 skip)**. 세 의미가 분리돼 있으므로
         /// 소비부는 `!success()` 하나로 판정하지 말고 75 를 별도 분기해야 한다(위경보 방지).
@@ -3510,7 +3511,7 @@ enum FeedAction {
         #[arg(long)]
         operator: bool,
         /// ★1.1.16(S4-4) 데몬 감지 승인 항목의 창 지문(`cys feed list --json` 의 screen_fingerprint) — 주면 데몬이 키 직전 같은 창인지
-        /// 대조한다(다르면 키 0 · approval_fingerprint_mismatch). 선택 — 없으면 종전 동작.
+        /// 대조한다(다르면 키 0 · approval_fingerprint_mismatch). 선택 — 없으면 종전 동작. 단 선택지에 번호가 없는 권한 창의 allow 에는 있어야 한다.
         #[arg(long = "screen-fingerprint")]
         screen_fingerprint: Option<String>,
     },
@@ -3802,6 +3803,9 @@ fn command_never_autostarts(command: &Command) -> bool {
             }
             // 완전 초기화는 데몬을 죽이는 명령 — 어떤 경로로도 자동 기동을 발화하면 안 된다.
             | Command::FactoryReset { .. }
+            // TICKET=cysr1129-rust-1230 — 훅과 상태줄의 사용량 보고는 버려도 되는 관측이다. 도구를 쓸 때마다 불려서, 사용자가 꺼 둔 데몬을 다음 도구 호출이 되살렸다.
+            | Command::UsageEventStdin { .. }
+            | Command::UsageReportStdin { .. }
             // ★D9(1.1.5 트랙 DAEMON) — **관측 구독은 데몬을 절대 띄우지 않는다.**
             //
             // `events` 는 다른 관측 명령과 성질이 다르다: `--reconnect` 로 **오래 사는 고리**라,
@@ -16139,7 +16143,19 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
         let plist: Option<String> = None;
         println!("{}", boot_fleet_light_notice(fleet_src, plist.as_deref()));
     }
+    // TICKET=cysr1129-rust-1230 — 사용자가 닫은 자리(데몬 묘비)는 모자란 좌석이 아니다(팩 `javis_orchestra.closed_seats_respected` 와 같은 뜻).
+    //   기본 함대를 모두 닫은 뒤의 부트는 처음부터 여는 것이라 전처럼 다 연다. 묘비를 못 읽으면 전처럼 채운다. 다시 연 자리는 데몬이 묘비를 지운다.
+    let topology = || request("system.topology", json!({})).unwrap_or(Value::Null);
+    let at_start = topology();
+    let fresh_start = plan.iter().all(|(role, _, _)| role_closed_by_person(&at_start, role));
+    let mut closed_by_user: Vec<&str> = Vec::new();
     for (role, agent, mandatory) in plan {
+        // 앞 좌석을 여는 사이에도 닫을 수 있어 역할마다 다시 읽는다. 좌석이 남아 있으면(죽은 `worker-2` 포함) 닫힌 것이 아니다 → 아래 되살리기로 간다.
+        if !fresh_start && role_closed_by_person(&topology(), role) && try_fetch_surfaces().is_ok_and(|rows| boot_seat_row(&rows, role).is_none()) {
+            println!("· {agent}: 역할 '{role}' 은 사용자가 닫은 자리 — 열지 않음 · 다시 열려면 `cys launch-agent --role {role} --agent {agent}`");
+            closed_by_user.push(role);
+            continue;
+        }
         // 침묵 창 상쇄(B9 방향 ③) — 진행 하트비트는 stderr(stdout 기계 계약 무오염).
         if last_hb.elapsed().as_secs() >= BUDGET_HEARTBEAT_INTERVAL_SECS {
             eprintln!(
@@ -16598,6 +16614,14 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
                                  "install_hint": install_hint(agent)}));
         }
     }
+    // 처음부터 여는 부트에서 못 연 자리는 닫힌 자리가 아니다 — 묘비를 그대로 두면 다음 부트가 「사용자가 닫음」 으로 보아 끝내 안 연다(codex 1R). 연 자리는 데몬이 이미 지웠다.
+    //   먼저 지우지 않는 까닭: 묘비가 없으면 위 기동이 사용자가 닫은 옛 대화를 이어 연다.
+    if fresh_start && !plan.is_empty() {
+        let now = topology();
+        for (role, _, _) in plan.iter().filter(|(role, _, _)| role_closed_by_person(&now, role)) {
+            let _ = request("tombstone.set", json!({"role": role, "remove": true}));
+        }
+    }
     // ★(M3) 집계는 **전부 typed outcome 에서 파생**한다(손 계상 0 — 위 선언부 주석 참조).
     let summary = boot_summary_buckets(&outcomes);
     let b = |k: &str| summary.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
@@ -16620,6 +16644,8 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
         fatal_failed,
     );
     if as_json {
+        let mut summary = summary;
+        summary.insert("closed_by_user".into(), json!(closed_by_user)); // 버킷이 아니다 — 닫은 자리는 `roles` 에 줄이 없다
         println!(
             "{}",
             json!({"roles": outcomes, "summary": summary})
@@ -23703,6 +23729,7 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                     //   ★codex 1R blocking: 질의 실패 ≠ 작업 없음(query_task_xml) · RunLevel 은 요소로 읽고 모르는 값이면 덮지 않는다.
                     use cys::update::win_task as wt;
                     let (kept_level, elevated) = (wt::kept_run_level_path(), cys::process_token_elevated());
+                    wt::restore_after_reinstall(&kept_level, &wt::HklmSeal, wt::now_unix());
                     let sealed = wt::sealed(&wt::HklmSeal, wt::now_unix());
                     let existing = cys::update::win_task::query_task_xml(TASK)?;
                     let now_level = match existing.as_deref() {
@@ -23747,9 +23774,15 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                 }
                 DaemonAction::Uninstall => {
                     require_base_daemon()?;
-                    // 사람이 부른 해제 — 업데이트가 적어 둔 권한도 지운다.
+                    // 사람이 부른 해제 — 업데이트가 적어 둔 권한도 지운다. 설치기의 다시 깔기가 부른 것이면 곧 다시 등록하므로 권한을 적어 둔다.
                     use cys::update::win_task as wt;
-                    wt::forget_run_level(&wt::kept_run_level_path(), &wt::HklmSeal);
+                    if uninstall_is_for_reinstall(std::env::var("JARVIS_ENTRY").ok().as_deref(), std::env::var_os(ENV_SURFACE_ID).is_some()) {
+                        if let Err(e) = wt::keep_run_level_for_reinstall(&wt::kept_run_level_path(), &wt::HklmSeal, wt::now_unix(), &wt::query_task_xml(TASK)) {
+                            eprintln!("작업 권한을 적어 두지 못함 — 다시 등록하면 보통 권한이 된다: {e}");
+                        }
+                    } else {
+                        wt::forget_run_level(&wt::kept_run_level_path(), &wt::HklmSeal);
+                    }
                     wt::delete_cysd_task()?;
                     println!("작업 스케줄러 등록 해제 완료");
                     Ok(())
@@ -23788,6 +23821,13 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
             1
         }
     }
+}
+
+/// `cys daemon uninstall` 을 설치기의 「삭제하고 재설치하기」 가 불렀는가(윈도우 · 순수 · TICKET=cysr1129-rust-1230). 설치기의 reinstall.ps1 이 `JARVIS_ENTRY=reinstall` 을
+/// 자식에게 물려준다(완전 삭제와 사람이 친 명령에는 없다). 설치기가 끝에 띄운 앱의 좌석도 그 값을 물려받을 수 있어, 좌석 안에서 부른 것은 사람이 부른 것으로 친다.
+#[cfg(any(windows, test))]
+fn uninstall_is_for_reinstall(entry: Option<&str>, in_seat: bool) -> bool {
+    entry == Some("reinstall") && !in_seat
 }
 
 fn fmt_secs(s: u64) -> String {
@@ -35684,6 +35724,22 @@ mod tests {
         let unreadable = std::ffi::OsStr::from_bytes(b"\xff");
         assert!(require_base_daemon_at(&base, Some(unreadable), false).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// TICKET=cysr1129-rust-1230 — 윈도우 갈래는 여기서 안 돌아 배선은 글자로 잰다(권한이 남는 것 = win_task 의 `winpriv_a_reinstall_keeps_the_level`).
+    #[test]
+    fn a_reinstall_keeps_the_task_level_and_a_person_does_not() {
+        assert!(uninstall_is_for_reinstall(Some("reinstall"), false));
+        for (entry, in_seat) in [(None, false), (Some(""), false), (Some("purge"), false), (Some("reinstall"), true)] {
+            assert!(!uninstall_is_for_reinstall(entry, in_seat), "{entry:?} · 좌석 안 {in_seat}");
+        }
+        let win = item_body(include_str!("cys.rs"), "\nfn run_daemon_cmd(").split_once("#[cfg(windows)]").unwrap().1;
+        let arm = win.split_once("DaemonAction::Uninstall => {").unwrap().1.split("DaemonAction::").next().unwrap();
+        let order: Vec<usize> = ["uninstall_is_for_reinstall(", "wt::keep_run_level_for_reinstall(", "} else {", "wt::forget_run_level(", "wt::delete_cysd_task()?;"]
+            .iter().map(|w| arm.find(w).unwrap_or_else(|| panic!("{w} 없음"))).collect();
+        assert!(order.windows(2).all(|p| p[0] < p[1]), "적거나 지운 뒤에 작업을 지운다: {order:?}");
+        let install = win.split_once("DaemonAction::Install { takeover: _ } => {").unwrap().1;
+        assert!(install.find("wt::restore_after_reinstall(").unwrap() < install.find("wt::pick_run_level(").unwrap());
     }
 
     // 종전에는 맥 설치만 검사했고 --socket 이 원래 자리를 덮었다. 권한 기록을 지우기 전부터 막아야 한다.
@@ -64485,15 +64541,141 @@ mod b360_tests {
         }
     }
 
-    /// 대조군: 핀이 없거나 묘비면 거둔 좌석이 있어도 boot 는 지금처럼 새 좌석을 띄운다. 첫 설치도 같다.
+    /// TICKET=cysr1129-rust-1230 — 사용자가 닫은 일꾼(묘비)은 `cys boot` 가 다시 열지 않는다(팩 865a9442b 와 같은 뜻).
+    /// 닫은 좌석은 실패로도 가동으로도 세지 않고 `summary.closed_by_user` 에만 적는다 · CLI 가 없어도 「미설치」 로 세지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn boot_leaves_a_seat_the_person_closed_closed() {
+        let w = P1World::new();
+        let topo = |tombs: Value| r2c_ok(json!({"saved": [w.pin()], "live": [], "tombstones": tombs}));
+        for released in [None, Some(("worker", false))] {
+            let (rc, report, text, calls) = p1_boot(&w, topo(json!(["worker"])), released);
+            assert_eq!(r2c_count(&calls, "surface.create"), 0, "{released:?}: 닫은 창을 다시 열었다\n{text}");
+            assert_eq!(r2c_count(&calls, "role.restore_released"), 0, "{released:?}: 역할을 되돌렸다\n{text}");
+            assert!(report["roles"].as_array().unwrap().iter().all(|r| r["role"] != "worker"), "{released:?}: {report}");
+            assert_eq!(report["summary"]["closed_by_user"], json!(["worker"]), "{released:?}: {report}");
+            assert!(text.contains("cys launch-agent --role worker --agent claude"), "{released:?}: 다시 여는 길이 없다\n{text}");
+            assert_eq!(rc, 0, "{released:?}: {text}");
+        }
+        // 대조군: 기본 함대를 모두 닫은 뒤의 부트는 처음부터 여는 것 · 다른 이름을 닫은 것은 일꾼을 닫은 것이 아니다 → 전처럼 연다.
+        for tombs in [json!(["cso", "worker"]), json!(["worker-2", "reviewer-codex"]), json!([])] {
+            let (rc, report, text, calls) = p1_boot(&w, topo(tombs.clone()), None);
+            assert_eq!(r2c_role(&report, "worker")["outcome"], "launched", "{tombs}: {text}");
+            assert_eq!(r2c_count(&calls, "surface.create"), 1, "{tombs}: {text}");
+            assert_eq!(report["summary"]["closed_by_user"], json!([]), "{tombs}: {report}");
+            assert_eq!(rc, 0, "{tombs}: {text}");
+        }
+    }
+
+    /// 묘비가 있어도 그 역할의 좌석이 남아 있으면(죽은 worker-2 도 `worker` 자리로 셈) 닫힌 것이 아니다 — 전처럼 되살린다.
+    #[cfg(unix)]
+    #[test]
+    fn boot_still_revives_a_dead_seat_next_to_a_closed_one() {
+        let pack = R2cPack::new();
+        let old = (chrono::Local::now().timestamp() - 3600) as f64;
+        let daemon = R2cDaemon::start(move |method, _| match method {
+            "system.topology" => r2c_ok(json!({"saved": [], "live": [], "tombstones": ["worker"]})),
+            "surface.list" => r2c_ok(json!({"surfaces": [
+                {"surface_id": 3, "surface_ref": "surface:3", "role": "cso", "agent": "claude", "exited": false,
+                 "awakened_at": 1.0, "agent_alive": true, "seat": "occupied"},
+                {"surface_id": 7, "surface_ref": "surface:7", "role": "worker-2", "agent": "claude", "exited": false,
+                 "agent_alive": false, "seat": "empty", "created_at": old, "line_count": 40}]})),
+            _ => r2c_ok(json!({})),
+        });
+        let mut envs = pack.envs();
+        let mut path = std::ffi::OsString::from(pack.dir.join("bin"));
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        envs.push(("PATH", path));
+        envs.push((R2B_RECOVER_RC, "0".into()));
+        let (rc, out, err) = r2c_child("boot", &daemon, &envs);
+        let report = r2b_report(&out, &err);
+        assert_eq!(r2c_role(&report, "worker")["outcome"], "recovered", "{out}\n{err}");
+        assert_eq!(rc, 0, "{out}\n{err}");
+    }
+
+    /// 모두 닫고 처음부터 연 부트에서 일꾼을 못 열었으면(여기서는 좌석 만들기 거절) 그 묘비를 걷는다 — 다음 부트가 「사용자가 닫음」 으로 보아 끝내 안 열지 않게. 한 자리만 닫은 부트는 묘비를 안 건드린다.
+    #[cfg(unix)]
+    #[test]
+    fn a_fresh_boot_that_could_not_open_a_seat_does_not_leave_it_closed() {
+        for (tombs, want) in [(json!(["cso", "worker"]), vec!["cso", "worker"]), (json!(["worker"]), vec![])] {
+            let pack = R2cPack::new();
+            let told = tombs.clone();
+            let daemon = R2cDaemon::start(move |method, _| match method {
+                "system.topology" => r2c_ok(json!({"saved": [], "live": [], "tombstones": told.clone()})),
+                "surface.list" => r2c_ok(json!({"surfaces": [
+                    {"surface_id": 3, "surface_ref": "surface:3", "role": "cso", "agent": "claude", "exited": false,
+                     "awakened_at": 1.0, "agent_alive": true, "seat": "occupied"}]})),
+                "surface.create" => r2c_reply("b360_no_spawn: this fake daemon makes no new surface"),
+                _ => r2c_ok(json!({})),
+            });
+            let mut envs = pack.envs();
+            let mut path = std::ffi::OsString::from(pack.dir.join("bin"));
+            path.push(":");
+            path.push(std::env::var_os("PATH").unwrap_or_default());
+            envs.push(("PATH", path));
+            let (_, out, err) = r2c_child("boot", &daemon, &envs);
+            let cleared: Vec<String> = daemon.calls().iter().filter(|(m, p)| m == "tombstone.set" && p["remove"] == true)
+                .map(|(_, p)| p["role"].as_str().unwrap_or("").to_string()).collect();
+            assert_eq!(cleared, want, "{tombs}: {out}\n{err}");
+        }
+    }
+
+    /// 좌석 목록을 못 읽은 것은 「좌석이 없다」 가 아니다 — 닫힌 자리로 적지 않는다(옆의 죽은 좌석을 못 본 채 되살리기를 건너뛰지 않게).
+    #[cfg(unix)]
+    #[test]
+    fn boot_does_not_call_a_seat_closed_when_the_list_was_not_read() {
+        let pack = R2cPack::new();
+        let daemon = R2cDaemon::start(move |method, _| match method {
+            "system.topology" => r2c_ok(json!({"saved": [], "live": [], "tombstones": ["worker"]})),
+            "surface.list" => r2c_reply("list_failed: the fake daemon does not answer the list"),
+            "surface.create" => r2c_reply("b360_no_spawn: this fake daemon makes no new surface"),
+            _ => r2c_ok(json!({})),
+        });
+        let mut envs = pack.envs();
+        let mut path = std::ffi::OsString::from(pack.dir.join("bin"));
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        envs.push(("PATH", path));
+        let (_, out, err) = r2c_child("boot", &daemon, &envs);
+        assert_eq!(r2b_report(&out, &err)["summary"]["closed_by_user"], json!([]), "{out}\n{err}");
+    }
+
+    /// 앞 좌석을 여는 사이 닫은 창도 열지 않는다 — 묘비는 역할마다 다시 읽는다.
+    #[cfg(unix)]
+    #[test]
+    fn boot_sees_a_seat_closed_while_it_was_running() {
+        let pack = R2cPack::new();
+        let mut reads = 0;
+        let daemon = R2cDaemon::start(move |method, _| match method {
+            "system.topology" => {
+                reads += 1;
+                r2c_ok(json!({"saved": [], "live": [], "tombstones": if reads > 1 { json!(["worker"]) } else { json!([]) }}))
+            }
+            "surface.list" => r2c_ok(json!({"surfaces": [
+                {"surface_id": 3, "surface_ref": "surface:3", "role": "cso", "agent": "claude", "exited": false,
+                 "awakened_at": 1.0, "agent_alive": true, "seat": "occupied"}]})),
+            "surface.create" => r2c_reply("b360_no_spawn: this fake daemon makes no new surface"),
+            _ => r2c_ok(json!({})),
+        });
+        let mut envs = pack.envs();
+        let mut path = std::ffi::OsString::from(pack.dir.join("bin"));
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        envs.push(("PATH", path));
+        let (rc, out, err) = r2c_child("boot", &daemon, &envs);
+        assert_eq!(r2c_count(&daemon.calls(), "surface.create"), 0, "{out}\n{err}");
+        assert_eq!(r2b_report(&out, &err)["summary"]["closed_by_user"], json!(["worker"]), "{out}\n{err}");
+        assert_eq!(rc, 0, "{out}\n{err}");
+    }
+
+    /// 대조군: 핀이 없으면 거둔 좌석이 있어도 boot 는 지금처럼 새 좌석을 띄운다. 첫 설치도 같다(묘비 = 위 `boot_leaves_a_seat_…`).
     #[cfg(unix)]
     #[test]
     fn p1_boot_without_a_pin_launches_as_before() {
         let w = P1World::new();
-        let tombstoned = r2c_ok(json!({"saved": [w.pin()], "live": [], "tombstones": ["worker"]}));
         for (name, topology, released) in [
             ("거둔 좌석 · 핀 없음", w.topology(json!([])), Some(("worker", false))),
-            ("거둔 좌석 · 묘비", tombstoned, Some(("worker", false))),
             ("첫 설치", w.topology(json!([])), None),
         ] {
             let (rc, report, text, calls) = p1_boot(&w, topology, released);
@@ -64543,6 +64725,63 @@ mod b360_tests {
         // 대조군: 일반 명령은 같은 조건에서 자동 기동을 시도한다.
         let (_, text) = run(json!(["cys", "list"]));
         assert!(text.contains("autostarting") || marker.exists(), "감지기가 자동 기동을 못 본다:\n{text}");
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    /// TICKET=cysr1129-rust-1230 — 꺼 둔 데몬을 훅(도구 사용 · 끝남)과 상태줄이 되살리지 않는다: rc 0 · 화면 글 0 · 데몬 기동 0. `--surface #N` 처럼 번호를 풀러 데몬에 묻는 길도 같다.
+    /// 대조군 = 같은 조건의 `cys list` 는 자동 기동을 시도한다(감지기 확인).
+    #[cfg(unix)]
+    #[test]
+    fn usage_hooks_never_start_a_daemon_that_was_turned_off() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let w = P1World::new();
+        let dir = w.pack.dir.join("u");
+        std::fs::create_dir_all(&dir).unwrap();
+        // current_exe 는 심링크를 풀지 않으므로 「옆의 cysd」 는 이 폴더의 가짜 스크립트다(진짜 데몬은 뜰 수 없다).
+        let exe = dir.join("cys-under-test");
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &exe).unwrap();
+        let marker = dir.join("started");
+        let fake = dir.join("cysd");
+        std::fs::write(&fake, format!("#!/bin/sh\n: > '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sock = format!("/tmp/uhook-{}.s", std::process::id());
+        let run = |argv: Value, input: &str| {
+            let _guard = super::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut child = std::process::Command::new(&exe)
+                .args(["b360_tests::b360_r2c_child", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
+                .env(R2C_CHILD, "cli")
+                .env(cys::ENV_SOCKET, &sock)
+                .env(ENV_SURFACE_ID, "7")
+                .env_remove("CYS_NO_AUTOSTART")
+                .env_remove("JAVIS_NO_AUTOSTART")
+                .env_remove("AITERM_NO_AUTOSTART")
+                .env_remove("CYS_HOOK_AT")
+                .envs(w.pack.envs())
+                .env("CYS_B360_CLI_ARGS", argv.to_string())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn");
+            let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+            let out = child.wait_with_output().expect("wait");
+            (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+        let hook = r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"},"session_id":"s"}"#;
+        let line = r#"{"context_window":{"used_percentage":12.0,"context_window_size":200000}}"#;
+        for (argv, input) in [
+            (json!(["cys", "usage-event-stdin"]), hook),
+            (json!(["cys", "usage-event-stdin", "--surface", "#7"]), hook),
+            (json!(["cys", "usage-report-stdin", "--quiet"]), line),
+            (json!(["cys", "usage-report-stdin", "--quiet", "--surface", "#7"]), line),
+        ] {
+            let (rc, err) = run(argv.clone(), input);
+            assert_eq!(rc, 0, "{argv}: 훅이 실패로 끝났다\n{err}");
+            assert!(!err.contains("cysd") && !marker.exists(), "{argv}: 꺼 둔 데몬을 되살렸다\n{err}");
+        }
+        let (_, err) = run(json!(["cys", "list"]), "");
+        assert!(err.contains("autostarting") || marker.exists(), "감지기가 자동 기동을 못 본다:\n{err}");
         let _ = std::fs::remove_file(&sock);
     }
 

@@ -27,6 +27,6 @@ export function queueExpiredNotice(item: QueueExpiredItem, n: number): { title: 
   const seat = item.role ? `${item.role}(${item.surfaceRef})` : item.surfaceRef;
   return {
     title: `전달하지 못한 메시지 ${n}건이 시간이 지나 대기열에서 빠졌습니다`,
-    detail: `${seat} 창이 그동안 입력을 받지 못했습니다. 내용은 보관돼 있어 'cys queue list --expired' 로 볼 수 있습니다`,
+    detail: `${seat} 창이 그동안 입력을 받지 못했습니다. 내용은 보관돼 있으니, 보시려면 마스터에게 만료된 메시지를 보여 달라고 말해 주세요`,
   };
 }

@@ -489,8 +489,6 @@ pub fn surface_exited_payload(sid: u64, role: Option<String>, agent: Option<Stri
 /// 부수 이득: 발신자에게 의미 있는 값은 애초에 「내 지시가 얼마나 오래 미배달인가」다.
 /// `enqueued_at` 은 이미 있고 WAL 로 영속되며 레거시 항목도 복원 시각으로 합성된다(0.0 금지 규약).
 pub const PARKED_QUEUE_TTL_SECS: f64 = 600.0;
-/// ★1.1.30(TICKET=cysr1130-vendcore-1230 N4 ㉯) 자리가 빈 역할의 글을 디스크 보존소에서 기다리게 하는 가장 긴 시간(넣은 때부터 하루).
-pub const PARKED_KEEP_MAX_SECS: f64 = 86_400.0;
 /// 역할당 주차 항목 수 상한(초과 시 **오래된 것부터** 버린다 — 최신 지시가 살아남는 쪽이 안전).
 pub const PARKED_QUEUE_MAX_ENTRIES: usize = 32;
 /// 역할당 주차 바이트 상한(같은 규칙 — 오래된 것부터).
@@ -4958,8 +4956,6 @@ pub struct Daemon {
     /// 넓힌 것은 「같은 데몬 안에서 좌석이 교체되는 창」이고, 그 창이 09-22 VM 사고의 창이다
     /// (357.7초 · 데몬 재기동 0회). 재기동을 넘겨야 한다면 별 과제다 — 여기서 그렇다고 말하지 않는다.
     pub parked_queues: Mutex<HashMap<String, ParkedQueue>>,
-    /// ★1.1.30(N4 ㉯) 기다리는 글 알림 — 역할 → (마지막으로 알린 때, 그 뒤 새로 생겼나). 메모리에만 있다(다시 뜨면 한 번 더 알린다). 말단 락.
-    pub late_told: Mutex<HashMap<String, (f64, bool)>>,
     /// ★T-0147-4: 생성자 원장 — 새 surface_id → (생성을 요청한 발신 surface_id, epoch초).
     /// `surface.create`가 pane 안에서 호출됐을 때(발신이 surface로 해석될 때)만 기록한다.
     ///
@@ -7456,7 +7452,6 @@ impl Daemon {
             create_idem: Mutex::new(HashMap::new()),
             permission_modes: Mutex::new(HashMap::new()),
             parked_queues: Mutex::new(HashMap::new()),
-            late_told: Mutex::new(HashMap::new()),
             create_owner: Mutex::new(HashMap::new()),
             created_by: Mutex::new(HashMap::new()),
             reclaim_cancelled: Mutex::new(HashMap::new()),
@@ -8047,7 +8042,9 @@ impl Daemon {
             for (role, pq) in self.parked_queues.lock().unwrap().iter() {
                 for e in &pq.entries {
                     if seen.insert(e.id.clone()) {
-                        entries.push(queue_entry_row(pq.from_surface, &Some(role.clone()), e));
+                        // 수명 = 주차와 같은 10분 — 다시 뜬 뒤에도 늦은 지시가 새 좌석에 들어가지 않고, 지나면 보낸 쪽에 만료를 알린다.
+                        let e = QueueEntry { ttl_secs: Some(PARKED_QUEUE_TTL_SECS as u64), ..e.clone() };
+                        entries.push(queue_entry_row(pq.from_surface, &Some(role.clone()), &e));
                     }
                 }
             }
@@ -9340,21 +9337,9 @@ impl Daemon {
                             park_queue_for_role(&daemon, role, surf.id, dropped);
                         // ★agy r1 ⑴: 게으른 만기 회수분을 **사유를 달아** 발행한다(종전엔 retain 이
                         //   조용히 지웠다 — 무음 유실). 락은 이미 해제된 뒤다.
-                        daemon.persist_queue_state(); // ★1.1.30(N4 ㉯) 주차분을 디스크에 확정
-                        for (ex_role, ex_from, ex_entries) in expired {
-                            let (ex_role, ex_from) = (&ex_role, &ex_from);
-                            let ex_entries = &crate::governance::keep_late_messages(&daemon, ex_role, *ex_from, ex_entries, now_epoch());
-                            if ex_entries.is_empty() {
-                                continue;
-                            }
-                            // ★(1.1.10 · cysr-1110-winqueue Q1-A ②) 주차 만기 원장 묘비(같은 서식 · 최선 노력).
-                            crate::governance::record_active_drain(&daemon, *ex_from, Some(ex_role), ex_entries, "parked_expired");
-                            daemon.bus.publish(
-                                "queue.dropped",
-                                "queue",
-                                Some(*ex_from),
-                                queue_parked_expired_payload(ex_role, *ex_from, ex_entries),
-                            );
+                        daemon.persist_queue_state(); // ★1.1.30(N4) 주차분을 디스크에 확정
+                        for (ex_role, ex_from, ex_entries) in &expired {
+                            crate::governance::drop_parked_expired(&daemon, ex_role, *ex_from, *ex_from, ex_entries);
                         }
                         if !evicted.is_empty() {
                             // 상한 초과분은 **조용히 사라지지 않는다** — 사유를 달고 폐기 발행.

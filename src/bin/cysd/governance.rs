@@ -7096,121 +7096,59 @@ pub(crate) fn sweep_parked_queues(daemon: &Arc<Daemon>) {
         crate::state::drain_expired_parked_locked(&mut map, now, &daemon.teams)
     };
     for (role, from, entries) in expired {
-        let entries = keep_late_messages(daemon, &role, from, entries, now);
-        if entries.is_empty() {
-            continue;
-        }
-        // ★(1.1.10 · cysr-1110-winqueue Q1-A ②) 주차 만기도 원장 묘비(같은 서식 · 본문 없이 sha256 · 최선 노력) — 종전엔 이벤트뿐이었다.
-        record_active_drain(daemon, from, Some(&role), &entries, "parked_expired");
-        daemon.bus.publish(
-            "queue.dropped",
-            "queue",
-            Some(from),
-            crate::state::queue_parked_expired_payload(&role, from, &entries),
-        );
+        drop_parked_expired(daemon, &role, from, from, &entries);
     }
-    tell_late_messages(daemon, now);
 }
 
-/// ★1.1.30(TICKET=cysr1130-vendcore-1230 N4 ㉯) 10분을 넘긴 주차 글을 지우는 대신 **디스크 보존소**(`restored_queue`)로 옮긴다. 돌려주는 것 = 그래도
-/// 지울 글. 옮긴 뒤는 이미 있는 길이 맡는다: 디스크에 남음 · 같은 역할의 다음 좌석으로 넘김(`rehome_restored_queue`) · `cys queue list` 에 보임 ·
-/// 수명(다른 기다리는 글과 같음 · 기본 6시간)이 다하면 보낸 좌석에 알림. 세 입구(15초 치우기 · 다른 좌석이 주차할 때 · 역할을 이어받을 때)가 이 함수를 지난다.
-///
-/// 지우는 것(종전 그대로 · 글은 `dropped_text` 가 남김) = 사람이 닫은 역할(묘비) · 하루가 지난 글 · 데몬이 스스로 만든 알림 · 빈 글(Return 하나)과
-/// `/` 로 시작하는 글 — 뒤의 둘은 **늦게 들어가면 해롭다**(엉뚱한 초안을 제출 · 새 좌석의 기억을 비움).
-/// 늦은 지시가 그대로 실행되지 않게 머리에 언제 온 글인지와 먼저 물어보라는 말을 붙인다(종전 규칙 「10분 전 지시가 새 좌석에서 실행되면 안 된다」 의 뜻).
-/// 락: `tombstones` → 놓음 → `restored_queue` → 놓음(주차 표를 쥐고 부르지 않는다).
-pub(crate) fn keep_late_messages(
-    daemon: &Arc<Daemon>,
-    role: &str,
-    from: u64,
-    entries: Vec<crate::state::QueueEntry>,
-    now: f64,
-) -> Vec<crate::state::QueueEntry> {
-    if daemon.tombstones.lock().unwrap().contains(role) {
-        return entries;
+/// ★1.1.30(TICKET=cysr1130-vendcore-1230 N4 ㉯ · master#c0c8fc6d) 10분 만기로 지우는 **한 자리** — 15초 치우기 · 다른 좌석이 주차할 때 · 역할을 이어받을 때가
+/// 모두 여기를 지난다: 글을 파일에 남김 → 원장 묘비(1.1.10 Q1-A ② · 최선 노력) → `queue.dropped` → **보낸 좌석에 한 줄**.
+/// 늦은 지시를 새 좌석에 넣지 않는 규칙(10분)은 그대로다 — 다시 보낼지는 보낸 쪽이 정한다. `event_seat` = 이벤트에 싣는 좌석(종전 값 그대로).
+pub(crate) fn drop_parked_expired(daemon: &Arc<Daemon>, role: &str, from: u64, event_seat: u64, entries: &[crate::state::QueueEntry]) {
+    if entries.is_empty() {
+        return;
     }
-    let own_notice = [QUEUE_NOTICE_ORIGIN, LATE_NOTICE_ORIGIN, crate::handlers::PARKED_EXPIRED_DIGEST_ORIGIN];
-    let (mut late, dead): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| {
-        let t = e.text.trim_start();
-        now - e.enqueued_at < crate::state::PARKED_KEEP_MAX_SECS
-            && !t.is_empty()
-            && !t.starts_with('/')
-            && e.origin != AGY_ORIGIN_LAUNCH // 좌석 기동 줄 — 새 좌석에는 옛 줄이다
-            && !own_notice.contains(&e.origin.as_str())
-    });
-    if late.is_empty() {
-        return dead;
+    let now = now_epoch();
+    let saved = crate::delivery::record_queue_tombstones_for(daemon, from, Some(role), entries, "parked_expired", now);
+    if !saved {
+        crate::delivery::record_queue_tombstone_rows(daemon, from, entries, "parked_expired", now);
     }
-    for e in late.iter_mut() {
-        if !e.text.starts_with(LATE_LABEL) {
-            e.text = format!("{LATE_LABEL} · {} 에 온 것 · 지금도 맞는 일인지 보낸 쪽에 먼저 물어보세요]\n{}", local_hm(e.enqueued_at), e.text);
-        }
-        e.paused_total_secs += daemon.teams.take_parked_credit(&e.id); // 팀이 멈춰 있던 만큼은 수명에서 뺀다(상속과 같은 셈)
-    }
-    {
-        let mut rq = daemon.restored_queue.lock().unwrap();
-        let role_opt = Some(role.to_string());
-        for e in &late {
-            if !rq.iter().any(|it| it["id"].as_str() == Some(e.id.as_str())) {
-                rq.push(crate::state::queue_entry_row(from, &role_opt, e));
-            }
-        }
-    }
-    daemon.late_told.lock().unwrap().entry(role.to_string()).or_insert((0.0, false)).1 = true;
-    publish_parked(daemon, from, role, "role_vacant", &late);
-    daemon.persist_queue_state();
-    dead
+    daemon.bus.publish("queue.dropped", "queue", Some(event_seat), crate::state::queue_parked_expired_payload(role, from, entries));
+    tell_undelivered(daemon, role, entries, saved);
 }
 
-/// 늦은 글 머리표의 앞부분 — 두 번 붙이지 않는 표이기도 하다(옮긴 글이 새 좌석에서도 못 가고 다시 주차될 수 있다).
-const LATE_LABEL: &str = "[늦게 전하는 글";
+/// 이 알림의 큐 항목 표지 — 이 알림이 다시 만기로 지워져도 또 알리지 않는다.
+pub(crate) const UNDELIVERED_NOTICE_ORIGIN: &str = "undelivered-notice";
 
-/// 이 알림의 큐 항목 표지 — 알림이 다시 기다리는 글이 되지 않게(위 `own_notice`).
-pub(crate) const LATE_NOTICE_ORIGIN: &str = "late-messages-notice";
-
-fn local_hm(ts: f64) -> String {
-    use chrono::TimeZone;
-    chrono::Local.timestamp_opt(ts as i64, 0).single().map(|t| t.format("%m-%d %H:%M").to_string()).unwrap_or_default()
-}
-
-/// ★1.1.30(N4 ㉯) 기다리는 글이 새로 생긴 역할마다 부서장에게 한 줄(역할마다 10분에 한 번 넘지 않게). 기다리는 역할이 부서장이거나 부서장 좌석이
-/// 못 받으면 아직 살아 있는 보낸 좌석에게. 아무도 못 받으면 다음 틱에 다시. 그 역할의 좌석이 다시 서면 알릴 것이 없다.
-fn tell_late_messages(daemon: &Arc<Daemon>, now: f64) {
-    let due: Vec<String> = {
-        let map = daemon.late_told.lock().unwrap();
-        map.iter().filter(|(_, (at, new))| *new && now - at >= crate::state::PARKED_QUEUE_TTL_SECS).map(|(r, _)| r.clone()).collect()
-    };
-    for role in due {
-        let rows: Vec<crate::state::QueueEntry> = {
-            let rq = daemon.restored_queue.lock().unwrap();
-            rq.iter().filter(|it| it["role"].as_str() == Some(role.as_str())).map(crate::state::queue_entry_from_row).collect()
-        };
-        let Some(oldest) = rows.iter().map(|e| e.enqueued_at).reduce(f64::min) else {
-            daemon.late_told.lock().unwrap().remove(&role); // 이미 넘어갔거나 치워졌다
-            continue;
+/// 못 전한 글을 보낸 좌석마다 한 줄(그 좌석이 없거나 못 받으면 부서장). 셋을 말한다: 누구에게 가던 글인지 · 글이 남은 자리와 다시 꺼내는 명령 ·
+/// 지금도 맞으면 새로 보내라. 데몬이 만든 알림과 빈 글(Return 하나)은 알릴 것이 없다. 받을 좌석이 하나도 없으면 이벤트와 파일만 남는다.
+fn tell_undelivered(daemon: &Arc<Daemon>, role: &str, entries: &[crate::state::QueueEntry], saved: bool) {
+    let own = [QUEUE_NOTICE_ORIGIN, UNDELIVERED_NOTICE_ORIGIN, crate::handlers::PARKED_EXPIRED_DIGEST_ORIGIN];
+    let mut by_sender: std::collections::BTreeMap<Option<u64>, Vec<&str>> = std::collections::BTreeMap::new();
+    for e in entries.iter().filter(|e| !e.text.trim().is_empty() && !own.contains(&e.origin.as_str())) {
+        by_sender.entry(crate::delivery::split_queue_from(e.from.as_deref()).0).or_default().push(&e.id);
+    }
+    let head = daemon.roles.lock().unwrap().get("master").copied().filter(|_| role != "master");
+    let path = crate::dropped_text::path(&daemon.socket_path, Some(role));
+    for (sender, ids) in by_sender {
+        let n = ids.len();
+        let place = if saved {
+            format!("글은 남겨 두었어요 — 다시 꺼내기: grep -E '{}' '{}'", ids[..n.min(5)].join("|"), path.display())
+        } else {
+            "글은 파일에 남기지 못했어요".to_string()
         };
         let text = format!(
-            "[기다리는 글] {role} 자리가 비어 있어 글 {}건이 기다리고 있어요(가장 오래된 것 {}분 전). 지우지 않았고, 그 자리가 다시 열리면 차례대로 들어가요. \
-             보기 = cys queue list · 그 자리 열기 = cys launch-agent --role {role} / {} message(s) are waiting for \"{role}\", which has no seat.",
-            rows.len(),
-            ((now - oldest) / 60.0).max(0.0) as u64,
-            rows.len()
+            "[전하지 못한 글] {role} 자리가 10분 넘게 비어 있어 그 자리로 가던 글 {n}건을 전하지 못했어요. {place} · 지금도 맞으면 새로 보내세요. / \
+             {n} message(s) for \"{role}\" were not delivered: the seat was empty for over 10 minutes. Send again if still needed."
         );
-        let put = |sid: u64, guard: Option<crate::alert_route::RoleGuard<'_>>| {
-            crate::alert_route::enqueue_into_seat(
-                daemon, sid, text.clone(), None, LATE_NOTICE_ORIGIN, 100, guard, crate::alert_route::FreezeGuard::Daemon, None,
-            )
-            .is_ok()
-        };
-        let head = daemon.roles.lock().unwrap().get("master").copied().filter(|_| role != "master");
-        let told = head.is_some_and(|sid| put(sid, Some(crate::alert_route::RoleGuard::Exact("master")))) || {
-            let from: std::collections::BTreeSet<u64> =
-                rows.iter().filter_map(|e| crate::delivery::split_queue_from(e.from.as_deref()).0).collect();
-            from.into_iter().filter(|sid| put(*sid, None)).count() > 0
-        };
-        if told {
-            daemon.late_told.lock().unwrap().insert(role, (now, false));
+        let told = [sender, head].into_iter().flatten().any(|sid| {
+            daemon.get_surface(sid).is_some_and(|s| crate::handlers::has_agent_prompt(&s))
+                && crate::alert_route::enqueue_into_seat(
+                    daemon, sid, text.clone(), None, UNDELIVERED_NOTICE_ORIGIN, 100, None, crate::alert_route::FreezeGuard::Daemon, None,
+                )
+                .is_ok()
+        });
+        if !told {
+            eprintln!("[cysd] {role} 앞으로 온 글 {n}건 만기 — 알릴 좌석 없음(글: {})", path.display());
         }
     }
 }
@@ -38098,7 +38036,7 @@ mod todo_decl_tests {
         let daemon = crate::state::Daemon::new(dir.join("cysd.sock"));
         let mut e = daemon.next_queue_entry("아무도 물려받지 않을 지시".into(), None, "test");
         // 만기 축 = 항목의 enqueued_at(미배달 경과) — 배치 시각이 아니다(r2 개정).
-        e.enqueued_at = crate::state::now_epoch() - crate::state::PARKED_KEEP_MAX_SECS - 1.0; // 1.1.30 N4 ㉯: 지우는 것은 하루 뒤
+        e.enqueued_at = crate::state::now_epoch() - crate::state::PARKED_QUEUE_TTL_SECS - 1.0;
         let eid = e.id.clone();
         daemon.parked_queues.lock().unwrap().insert(
             "reviewer-gemini".into(),

@@ -1270,18 +1270,8 @@ fn inherit_parked_queue(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>,
         .drain(..)
         // (조각 6b · codex 1R M5) 주차 중 팀 정지 크레딧을 뺀다(없으면 0 = 종전 식 그대로 · 스윕과 같은 함수).
         .partition(|e| crate::team::parked_alive(&daemon.teams, e, now));
-    // ★1.1.30(N4 ㉯) 치우기 틱보다 먼저 자리가 섰어도 같은 규칙 — 늦은 글은 보존소로 가고, 다음 배달 틱이 이 좌석에 넘긴다.
-    let gone = if gone.is_empty() { gone } else { governance::keep_late_messages(daemon, role, pq.from_surface, gone, now) };
-    if !gone.is_empty() {
-        // ★(1.1.10 · cysr-1110-winqueue Q1-A ②) 주차 만기 원장 묘비 — 출처 좌석 번호로(같은 서식 · 최선 노력).
-        crate::governance::record_active_drain(daemon, pq.from_surface, Some(role), &gone, "parked_expired");
-        daemon.bus.publish(
-            "queue.dropped",
-            "queue",
-            Some(next.id),
-            crate::state::queue_parked_expired_payload(role, pq.from_surface, &gone),
-        );
-    }
+    // ★1.1.30(N4 ㉯) 글 남기기 · 묘비 · `queue.dropped` · 보낸 좌석에 한 줄 — 치우기 틱과 같은 함수.
+    governance::drop_parked_expired(daemon, role, pq.from_surface, next.id, &gone);
     // ★(TICKET=cysr-1122-slowhooks F2) 만기 알림 1줄 — 상속 호출 1회당 **최대 1건**(만기 항목마다가 아니다).
     //   알림 항목끼리는 다시 알림을 낳지 않는다(목록에서 빠지고, 전부 알림이면 `None`) — 묘비·이벤트는 위에서 종전 그대로.
     let digest = parked_expired_digest_text(pq.from_surface, &gone);
@@ -33613,7 +33603,7 @@ mod tests {
         let mut ea = daemon.next_queue_entry("A 역할 만기 지시".into(), None, "test");
         ea.id.push_str("-wq-park-path"); // ★(1.1.10) 묘비 대조용 고유 id — 같은 초에 뜬 검체 데몬끼리 원장 갈래·id 가 겹친다
         // ★만기 축 = 항목의 enqueued_at(미배달 경과) — 배치 시각이 아니다(r2 개정).
-        ea.enqueued_at = crate::state::now_epoch() - crate::state::PARKED_KEEP_MAX_SECS - 1.0;
+        ea.enqueued_at = crate::state::now_epoch() - crate::state::PARKED_QUEUE_TTL_SECS - 1.0;
         let ea_id = ea.id.clone();
         daemon.parked_queues.lock().unwrap().insert(
             "cso".into(),
@@ -33704,7 +33694,7 @@ mod tests {
         {
             let mut map = daemon.parked_queues.lock().unwrap();
             let e = map.get_mut("master").unwrap();
-            e.entries[0].enqueued_at = crate::state::now_epoch() - crate::state::PARKED_KEEP_MAX_SECS - 1.0; // 옛 항목만 만기로(1.1.30 N4 ㉯ = 하루)
+            e.entries[0].enqueued_at = crate::state::now_epoch() - ttl - 1.0; // 옛 항목만 만기로
         }
         let next = make_surface(&daemon, None);
         let pid = 995_806_u32;
@@ -33757,7 +33747,7 @@ mod tests {
         let mut e = daemon.next_queue_entry("만기 예정 지시".into(), None, "test");
         e.id.push_str("-wq-inherit-path"); // ★(1.1.10) 묘비 대조용 고유 id(위와 같은 이유)
         // TTL 을 확실히 넘긴 미배달 경과 — 벽시계에 의존하지 않고 값으로 만든다(항목별 축).
-        e.enqueued_at = crate::state::now_epoch() - crate::state::PARKED_KEEP_MAX_SECS - 1.0;
+        e.enqueued_at = crate::state::now_epoch() - crate::state::PARKED_QUEUE_TTL_SECS - 1.0;
         let eid = e.id.clone();
         daemon.parked_queues.lock().unwrap().insert(
             "worker-ttl".into(),
@@ -33793,7 +33783,7 @@ mod tests {
         assert_eq!(
             q,
             vec![PARKED_EXPIRED_DIGEST_ORIGIN.to_string()],
-            "만기(하루) 주차분이 상속됐다 — 어제 지시가 새 좌석에서 실행된다"
+            "만기 주차분이 상속됐다 — 10분 전 지시가 새 좌석에서 실행된다"
         );
         let dropped = daemon
             .bus
@@ -33820,7 +33810,7 @@ mod tests {
     /// F2 픽스처 — 만기 항목(미배달 경과 = TTL + 1초).
     fn f2_expired(daemon: &Arc<Daemon>, text: &str) -> crate::state::QueueEntry {
         let mut e = daemon.next_queue_entry(text.into(), None, "test");
-        e.enqueued_at = crate::state::now_epoch() - crate::state::PARKED_KEEP_MAX_SECS - 1.0;
+        e.enqueued_at = crate::state::now_epoch() - crate::state::PARKED_QUEUE_TTL_SECS - 1.0;
         e
     }
 
@@ -34074,7 +34064,7 @@ mod tests {
             let pq = map.get_mut("master").expect("알림이 주차되지 않았다(전제 붕괴)");
             assert_eq!(pq.entries.len(), 1);
             assert_eq!(pq.entries[0].origin, super::PARKED_EXPIRED_DIGEST_ORIGIN, "주차가 origin 표식을 잃었다");
-            pq.entries[0].enqueued_at = crate::state::now_epoch() - crate::state::PARKED_KEEP_MAX_SECS - 1.0;
+            pq.entries[0].enqueued_at = crate::state::now_epoch() - crate::state::PARKED_QUEUE_TTL_SECS - 1.0;
         }
         let s3 = f2_claim(&daemon, "master", 995_966_u32);
         let q3 = f2_queue(&daemon, s3);
@@ -34089,7 +34079,7 @@ mod tests {
 
         // 섞인 경우: 옛 알림 + 진짜 지시 → 새 알림은 진짜 지시만 1건으로 센다(옛 알림을 감싸지 않는다).
         let mut old_digest = first[0].clone();
-        old_digest.enqueued_at = crate::state::now_epoch() - crate::state::PARKED_KEEP_MAX_SECS - 1.0;
+        old_digest.enqueued_at = crate::state::now_epoch() - crate::state::PARKED_QUEUE_TTL_SECS - 1.0;
         let real = f2_expired(&daemon, "진짜 버려진 지시");
         f2_park(&daemon, "worker-f2mix", 22, vec![old_digest, real]);
         let s4 = f2_claim(&daemon, "worker-f2mix", 995_967_u32);

@@ -172,62 +172,51 @@ fn park(d: &Arc<Daemon>, role: &str, texts: &[(&str, &str)], age: f64) -> Vec<St
     ids
 }
 
-/// N4 ㉯ 적색→녹색: 자리가 10분 넘게 빈 역할의 글은 지워지지 않고, 데몬이 다시 떠도 남아 있다가 다음 좌석에 머리표를 달고 들어간다.
-/// 늦게 들어가면 해로운 것(`/` 로 시작 · 빈 글 · 기동 줄)은 종전처럼 지우고 글을 남긴다.
+/// N4 ㉯ 적색→녹색: 10분 만기로 지운 글은 보낸 좌석이 바로 안다 — 누구에게 가던 글 · 다시 꺼내는 명령 · 새로 보내라. 보낸 좌석이 없으면 부서장이 안다.
+/// 15초 치우기 · 다른 좌석의 주차 · 역할 이어받기 세 길이 같다. 늦은 글 자체는 새 좌석에 들어가지 않는다(10분 규칙 그대로).
 #[test]
-fn vc1230_n4_a_message_for_an_empty_role_waits_and_reaches_the_next_seat() {
-    let (d, dir) = daemon("n4wait");
-    let ids = park(&d, "worker-4", &[("월요일 자료를 모아 주세요", "send"), ("/clear", "send"), ("", "send-key"), ("claude --x", crate::governance::AGY_ORIGIN_LAUNCH)], 700.0);
-    crate::governance::sweep_parked_queues(&d);
-    assert!(d.parked_queues.lock().unwrap().is_empty());
-    assert_eq!(crate::delivery::tombstone_ids_for_test(&d, "parked_expired").iter().filter(|i| ids[1..].contains(i)).count(), 3, "해로운 셋은 지운다");
-    assert!(kept_text(&d, "worker-4").contains("/clear"));
-    // 다시 뜬 데몬이 디스크에서 읽는다(손으로 저장을 부르지 않는다).
-    let sock = d.socket_path.clone();
-    drop(d);
-    let d = Daemon::new(sock);
-    let s = seat(&d, "worker-4", true);
-    d.rehome_restored_queue();
-    let got = waiting(&s);
-    assert_eq!(got.len(), 1, "{got:?}");
-    assert!(got[0].starts_with("[늦게 전하는 글 · ") && got[0].ends_with("\n월요일 자료를 모아 주세요"), "{got:?}");
-    let _ = std::fs::remove_dir_all(&dir);
+fn vc1230_n4_the_sender_is_told_when_a_message_expires() {
+    for way in ["sweep", "park", "inherit"] {
+        let (d, dir) = daemon(&format!("n4told-{way}"));
+        let head = seat(&d, "master", true);
+        d.roles.lock().unwrap().insert("master".into(), head.id);
+        let sender = seat(&d, "worker", true);
+        let ids = park(&d, "worker-4", &[("월요일 자료를 모아 주세요", "send"), ("보낸 좌석이 없는 글", "send"), ("", "send-key")], 700.0);
+        {
+            let mut map = d.parked_queues.lock().unwrap();
+            let v = &mut map.get_mut("worker-4").unwrap().entries;
+            v[0].from = Some(cys::surface_ref(sender.id));
+            v[1].from = Some("surface:999999".into());
+        }
+        let next = match way {
+            "sweep" => { crate::governance::sweep_parked_queues(&d); None }
+            "park" => {
+                let (_, _, expired) = crate::state::park_queue_for_role(&d, "worker-8", 5, vec![d.next_queue_entry("딴 자리 글".into(), None, "send")]);
+                for (r, f, e) in &expired { crate::governance::drop_parked_expired(&d, r, *f, *f, e); }
+                None
+            }
+            _ => {
+                let r = call(&d, "surface.create", json!({"cmd": "sleep 30", "role": "worker-4"}));
+                d.get_surface(r["result"]["surface_id"].as_u64().unwrap_or_else(|| panic!("{r}")))
+            }
+        };
+        let (a, b) = (waiting(&sender), waiting(&head));
+        assert_eq!((a.len(), b.len()), (1, 1), "{way}: {a:?} {b:?}");
+        assert!(a[0].starts_with("[전하지 못한 글] worker-4 ") && a[0].contains(&ids[0]) && !a[0].contains(&ids[1]) && b[0].contains(&ids[1]), "{way}: {a:?} {b:?}");
+        assert!(a[0].contains("grep -E") && a[0].contains("새로 보내세요") && a[0].contains("not delivered"), "{a:?}");
+        assert!(kept_text(&d, "worker-4").contains("월요일 자료를 모아 주세요"), "{way}: 알림이 가리키는 자리에 글이 없다");
+        if let Some(n) = next {
+            assert!(!waiting(&n).iter().any(|t| t.contains("월요일 자료를 모아 주세요")), "늦은 지시가 새 좌석에 들어갔다");
+        }
+        // 알림이 다시 만기가 돼도 또 알리지 않는다.
+        park(&d, "worker-4", &[("[전하지 못한 글] …", crate::governance::UNDELIVERED_NOTICE_ORIGIN)], 700.0);
+        crate::governance::sweep_parked_queues(&d);
+        assert_eq!((waiting(&sender).len(), waiting(&head).len()), (1, 1), "{way}: 알림이 알림을 낳았다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
-/// N4 ㉯: 부서장에게 한 줄 — 10분에 한 번 넘지 않게. 옮긴 글이 또 주차돼도 머리표는 하나.
-#[test]
-fn vc1230_n4_the_head_is_told_once() {
-    let (d, dir) = daemon("n4told");
-    let head = seat(&d, "master", true);
-    d.roles.lock().unwrap().insert("master".into(), head.id);
-    park(&d, "worker-4", &[("[늦게 전하는 글 · 12-30 01:00 에 온 것]\n일 하나", "send")], 700.0);
-    crate::governance::sweep_parked_queues(&d);
-    park(&d, "worker-4", &[("일 둘", "send")], 700.0);
-    crate::governance::sweep_parked_queues(&d);
-    let told: Vec<String> = waiting(&head).into_iter().filter(|t| t.starts_with("[기다리는 글]")).collect();
-    assert_eq!(told.len(), 1, "{told:?}");
-    assert!(told[0].contains("worker-4") && told[0].contains("waiting for"), "{told:?}");
-    let rows = d.restored_queue.lock().unwrap().clone();
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0]["text"].as_str().unwrap().matches("[늦게 전하는 글").count(), 1, "머리표가 두 번 붙었다");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// N4 ㉯ 대조: 사람이 닫은 역할의 글과 하루가 지난 글은 종전처럼 지운다(글은 파일에 남음).
-#[test]
-fn vc1230_n4_a_closed_role_and_a_day_old_message_are_still_dropped() {
-    let (d, dir) = daemon("n4closed");
-    d.tombstones.lock().unwrap().insert("worker-5".into());
-    park(&d, "worker-5", &[("닫은 자리의 글", "send")], 700.0);
-    crate::governance::sweep_parked_queues(&d);
-    park(&d, "worker-6", &[("어제의 글", "send")], crate::state::PARKED_KEEP_MAX_SECS + 1.0);
-    crate::governance::sweep_parked_queues(&d);
-    assert!(d.restored_queue.lock().unwrap().is_empty());
-    assert!(kept_text(&d, "worker-5").contains("닫은 자리의 글") && kept_text(&d, "worker-6").contains("어제의 글"));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// N4 ㉯ 적색→녹색: 주차 첫 10분 안에 데몬이 다시 떠도 글이 남는다(종전 = 메모리에만 있어 흔적 없이 사라짐).
+/// N4 적색→녹색: 주차 첫 10분 안에 데몬이 다시 떠도 글이 남는다(종전 = 메모리에만 있어 흔적 없이 사라짐). 수명은 그대로 10분이다.
 #[test]
 fn vc1230_n4_a_parked_message_survives_a_restart() {
     let (d, dir) = daemon("n4boot");
@@ -240,5 +229,6 @@ fn vc1230_n4_a_parked_message_survives_a_restart() {
     let s = seat(&d, "worker-4", true);
     d.rehome_restored_queue();
     assert_eq!(waiting(&s), ["방금 온 글"]);
+    assert_eq!(s.pending_queue.lock().unwrap()[0].ttl_secs, Some(600), "다시 뜨면 늦은 지시가 새 좌석에서 실행될 수 있다");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -68,11 +68,12 @@ describe("restartpill — 순수 판정", () => {
     expect(pillTakesRestore(a.pill, RESTART_PILL_WINDOW_MS + 1, 7).take).toBe(false);
     expect(pillTakesRestore(null, 0, 7).take).toBe(false);
   });
-  test("결과 문구·등급 = v1.1.21 restartResultToast 와 같다(까닭이 있는 부서 복원의 제목만 1.1.28 에서 바꿈 — 돌아오는 중인데 「실패」 라 했다)", () => {
-    expect(restartResultText(["a", "b"], false)).toEqual({ category: "health", name: "⚠ 일부 부서 재시작 실패", detail: "메인 데몬은 재시작됐으나 부서 교대가 실패했습니다: a, b — 상태를 점검하세요." });
+  test("결과 등급 = v1.1.21 restartResultToast 와 같고 문구는 쉬운 말(1.1.29 · 「데몬·노드·교대」 0) (까닭이 있는 부서 복원의 제목만 1.1.28 에서 바꿈 — 돌아오는 중인데 「실패」 라 했다)", () => {
+    expect(restartResultText(["a", "b"], false)).toEqual({ category: "health", name: "⚠ 일부 부서 재시작 실패", detail: "본부는 다시 시작됐지만 이 부서는 다시 시작하지 못했어요: a, b. 마스터에게 「a, b 부서를 다시 켜 줘」라고 적어 주세요." });
     expect(restartResultText([], true, ["n1", "n2"])).toEqual({ category: "health", name: "재시작 뒤 부서를 확인해 주세요", detail: "n1 n2" });
-    expect(restartResultText([], true)).toEqual({ category: "health", name: "⚠ 재시작 후 부서 복원 실패", detail: "데몬은 재시작됐으나 일부 부서 노드 복원이 실패했습니다 — 상태를 점검하세요." });
-    expect(restartResultText([], false)).toEqual({ category: "watchdog", name: "✅ 데몬 재시작 완료", detail: "데몬이 다시 시작됐습니다. 부서·노드 복원이 진행됩니다." });
+    expect(restartResultText([], true)).toEqual({ category: "health", name: "⚠ 재시작 후 부서 복원 실패", detail: "다시 시작은 됐지만 일부 부서의 창이 돌아오지 않았어요. 마스터에게 「돌아오지 않은 부서 창을 다시 열어 줘」라고 적어 주세요." });
+    expect(restartResultText([], false)).toEqual({ category: "watchdog", name: "✅ 다시 시작했어요", detail: "부서와 작업 창을 다시 불러오고 있어요. 잠시 기다려 주세요." });
+    for (const r of [restartResultText(["a"], false), restartResultText([], true), restartResultText([], false)]) expect(/데몬|노드|교대|점검/.test(r.name + r.detail)).toBe(false);
     expect(pillText("제목", "본문")).toBe("제목 — 본문");
     expect(pillText("제목", "")).toBe("제목");
   });
@@ -166,7 +167,7 @@ describe("main.ts 실제 본문 — 사건열 표(저장 → 재시작 → 복�
     const c = sticky.get(RESTART_PILL_ID) as Card;
     expect(c.detail.split("\n")).toEqual([
       "· ↻ 저장 검증 — 끝났습니다.",
-      "· ✅ 데몬 재시작 완료 — 데몬이 다시 시작됐습니다. 부서·노드 복원이 진행됩니다.",
+      "· ✅ 다시 시작했어요 — 부서와 작업 창을 다시 불러오고 있어요. 잠시 기다려 주세요.",
       "· ✅ 직원 복귀 완료 — 노드 세션 복원 완료 (부서 0).",
       "· ⚠ 안내가 전달되지 않은 창 — master 창의 입력칸에 …",
       "· 새 대화로 시작한 자리 — 57 master",
@@ -241,14 +242,14 @@ describe("main.ts 실제 본문 — 사건열 표(저장 → 재시작 → 복�
     expect(cards.map((c) => [c.kind, c.id ?? c.name])).toEqual([["sticky", RESTART_PILL_ID], ["sticky", "restore"], ["toast", "✅ 직원 복귀 완료"]]);
   });
 
-  test("⑤ 일부 실패: 부서 교대 실패 줄 = health · 장 제목 「확인할 것」 · 문구 = 종전 그대로", () => {
+  test("⑤ 일부 실패: 부서 교대 실패 줄 = health · 장 제목 「확인할 것」 · 문구 = 할 일 한마디까지", () => {
     const { f, sticky, clock } = setup();
     f.set(pillStart(clock.now));
     f.restartResultToast(["dept-1"], false, []);
     const c = sticky.get(RESTART_PILL_ID) as Card;
     expect(c.category).toBe("health");
     expect(c.name).toBe("⚠ ↻ 다시 시작 — 확인할 것이 있어요");
-    expect(c.detail).toBe("· ⚠ 일부 부서 재시작 실패 — 메인 데몬은 재시작됐으나 부서 교대가 실패했습니다: dept-1 — 상태를 점검하세요.");
+    expect(c.detail).toBe("· ⚠ 일부 부서 재시작 실패 — 본부는 다시 시작됐지만 이 부서는 다시 시작하지 못했어요: dept-1. 마스터에게 「dept-1 부서를 다시 켜 줘」라고 적어 주세요.");
   });
 
   test("⑤ 복원 실패(error): health 줄 · 「끝」 표시는 기다림이 다 와야", async () => {

@@ -96,8 +96,8 @@ describe("buildBriefCard — 초보자 문구 · 내부 용어 0", () => {
     for (const t of INTERNAL_TERMS) expect(all.toLowerCase().includes(t.toLowerCase())).toBe(false);
   });
   it("역할은 쉬운 이름으로, 살아난 역할은 '켜지는 중'에 다시 안 나온다", () => {
-    expect(card.lines[0].items[0]).toBe("총괄 · 운영 관리 · 작업 창이 다시 켜졌습니다.");
-    expect(card.lines[0].items[1]).toBe("검토 창은 아직 켜지는 중입니다. 잠시 뒤 저절로 붙습니다.");
+    expect(card.lines[1].items[0]).toBe("총괄 · 운영 관리 · 작업 창이 다시 켜졌습니다.");
+    expect(card.lines[1].items[1]).toBe("검토 창은 아직 켜지는 중입니다. 잠시 뒤 저절로 붙습니다.");
   });
   it("기록 시각을 밝히고, 그 뒤 일이 빠질 수 있다고 말한다", () => {
     expect(card.foot.includes("2026-09-18 10:42")).toBe(true);
@@ -278,7 +278,10 @@ describe("v115r5 T4 — 첫 기동·갱신·기록 없음·기록 늦음 진리�
   it("기록이 있으면 종전 카드 그대로(제목·3절·기준 시각)", () => {
     const c = buildBriefCard({ sections: parseBriefSections(SAMPLE), recordedAt: "2026-09-18 10:42", restoredRoles: ["master"], waitingRoles: [] });
     expect(c.title).toBe("다시 켜졌어요 — 하던 일을 복원했어요");
-    expect(c.lines.map((l) => l.head)).toEqual(["다시 켜진 창", "끝난 일", "하던 일", "정하셔야 할 일"]);
+    expect(c.lines.map((l) => l.head)).toEqual(["정하셔야 할 일", "다시 켜진 창", "하던 일", "끝난 일"]); // (1.1.29 · 12-17 사진) 사람이 할 일이 맨 위 · 끝난 일은 맨 뒤
+    expect(c.lines.map((l) => l.fold === true)).toEqual([false, false, false, true]); // 접는 것은 끝난 일뿐
+    const empty = buildBriefCard({ sections: { done: [], doing: [], decide: [] }, recordedAt: null, restoredRoles: ["master"], waitingRoles: [] });
+    expect(empty.lines.some((l) => l.fold)).toBe(false); // 적힌 것이 없으면 접을 것도 없다
     expect(c.foot.includes("2026-09-18 10:42")).toBe(true);
   });
   it("배선: 첫 기동 판정은 저장본 적재 시점에 떠 두고(render 가 저장본을 쓰기 전), 카드 판정이 그 값을 쓴다", () => {

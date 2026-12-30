@@ -281,7 +281,8 @@ export function unsubmittedSurfaces(jsonl: string, nowSec: number, windowSec = U
 
 export interface BriefCard {
   title: string;
-  lines: { head: string; items: string[] }[];
+  /** fold = 접어 두고 누르면 펼친다(끝난 일). */
+  lines: { head: string; items: string[]; fold?: boolean }[];
   foot: string;
   closeLabel: string;
 }
@@ -325,10 +326,12 @@ export function buildBriefCard(input: {
   if (input.sections) {
     const s = input.sections;
     const none = "적힌 것이 없습니다.";
-    if (input.newerElsewhere && input.recordedAt) lines.push({ head: "알려 드려요", items: [staleBriefLine(input.recordedAt)] }); // (TICKET=cysr-1118u-chat ④)
-    lines.push({ head: "끝난 일", items: s.done.length ? s.done : [none] });
+    // (1.1.29 · 박사님 12-17 사진) 사람이 할 일이 맨 위 — 종전에는 맨 아래라 스크롤해야 보였다. 끝난 일은 맨 뒤에 접는다.
+    //   요약이 낡았다는 알림(cysr-1118u-chat ④)은 바로 다음 줄 = 스크롤 없이 함께 읽힌다.
+    const stale = input.newerElsewhere && input.recordedAt ? [{ head: "알려 드려요", items: [staleBriefLine(input.recordedAt)] }] : [];
+    lines.unshift({ head: "정하셔야 할 일", items: s.decide.length ? s.decide : [none] }, ...stale);
     lines.push({ head: "하던 일", items: s.doing.length ? s.doing : [none] });
-    lines.push({ head: "정하셔야 할 일", items: s.decide.length ? s.decide : [none] });
+    lines.push(s.done.length ? { head: "끝난 일", items: s.done, fold: true } : { head: "끝난 일", items: [none] });
   }
   // (1.1.21 R · 윈 1.1.20 현장 「두 줄 중복」) 낡은 요약 알림(「알려 드려요」 · 요약 바로 앞 · 눈에 띄게 말하려고 만든 자리)이
   //   섰으면 같은 뜻의 맨 아래 기준 시각 줄은 싣지 않는다 — 한 카드에 한 번만. 알림이 없을 때는 종전대로 맨 아래 줄.

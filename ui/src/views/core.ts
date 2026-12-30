@@ -11,7 +11,7 @@
 
 import { composeOutbound } from "./judge/outbound";
 import { approvalSeatsOf, masterRowOf, noOtherHumanInputSince, sendGate, type GateVerdict, type MasterRow } from "./judge/gate";
-import { applyRecords, applyRefusedAtWrite, applyRefusedById, canRetry, confirmWritten, mergeOutcome, QUEUE_REMOVED, READ_AFTER_MS, rematchPending, SENDING_SILENT_MS, settleSteps, SLOW_MS, stepFromOutcome, TS_SKEW_MS, viewStep, type Msg, type PendingRec, type Rec, type Reply, type Step, type ViewStep } from "./judge/msgstep";
+import { outsideLine, applyRecords, applyRefusedAtWrite, applyRefusedById, canRetry, confirmWritten, mergeOutcome, QUEUE_REMOVED, READ_AFTER_MS, rematchPending, SENDING_SILENT_MS, settleSteps, SLOW_MS, stepFromOutcome, TS_SKEW_MS, viewStep, type Msg, type PendingRec, type Rec, type Reply, type Step, type ViewStep } from "./judge/msgstep";
 import { applyQueueEvent, autoHoldRemainingMs, queueEventOf, type AutoMsg } from "./judge/autostep";
 import { ConfirmBook } from "./confirm";
 import { ResultBook } from "./results"; // (s79 조각 7) 결과 받기 장부
@@ -285,6 +285,8 @@ export interface ChatState {
   confirms: number | null;
   msgs: Msg[];
   stray: Reply[];
+  /** (1.1.29 · ㉣) 대화 화면 밖에서 들어온 말(메모리만 · 보일지는 shownOutside) */
+  outside: Reply[];
   draft: string;
   /** (TICKET=cysr-1119-s11 · TC3) 입력칸에 끌어 놓은 파일 경로(칩) — 메모리만(저장 0 · 업로드 0) · 보낼 때 글 끝에 펼침 · 받아들인 뒤 빔 */
   files: readonly string[];
@@ -323,7 +325,7 @@ export function pendingFileSid(v: unknown): string | null {
 }
 
 export class ChatCore {
-  private s: ChatState = { master: undefined, health: "unknown", confirms: null, msgs: [], stray: [], draft: "", files: [], notice: null, pollFailed: false, autos: [], rev: 0 };
+  private s: ChatState = { master: undefined, health: "unknown", confirms: null, msgs: [], stray: [], outside: [], draft: "", files: [], notice: null, pollFailed: false, autos: [], rev: 0 };
   private listeners = new Set<Listener>();
   private seq = 0;
   /** 진행 중인 쓰기(원자 제출 1건) — 겹쳐 쓰지 않는다(클릭 1 → 호출 ≤ 1). */
@@ -353,6 +355,8 @@ export class ChatCore {
   private lastHumanSentAt: number | null = null;
   /** (조각 3 고침 · 검증 지적 C) 짝 못 찾은 사람 레코드(받은 시각 at) — 말이 짝 후보가 되면 다시 대어 본다 · 메모리만 · 세션이 바뀌면 비움 */
   private pendingUser: PendingRec[] = [];
+  /** (1.1.29 · ㉣) 도구 결과 기록 번호 — 바로 뒤의 글 있는 user 는 사람 말이 아니다(그림 안내·스킬 본문) */
+  private resultUuids: string[] = [];
   /** (codex 1R major) 세션 시작점 조회 세대 — 늦게 돌아온 옛 조회(시간 상한을 넘겼거나 뒤 조회가 이미 시작된 것)는 offset·세션을 바꾸지 못한다 */
   private initGen = 0;
   /** (TICKET=cysr-chat-held-win · ⓐ) 최근 끝난 조회 왕복(ms) — 관측 기반 상한의 재료. */
@@ -468,6 +472,11 @@ export class ChatCore {
       restoring: () => this.d.restoring?.() === true,
       accounts: () => this.d.accounts?.() ?? [],
     });
+  }
+
+  /** (1.1.29 · UI-1126 묶음 2 ㉢) 이 마스터의 대화 기록을 찾지 못했다 — 답이 와도 이 화면에는 안 보인다. */
+  get recordMissing(): boolean {
+    return this.offset === null && !!this.s.master && this.transcriptNone?.seat === this.s.master.surface_id;
   }
 
   get state(): ChatState {
@@ -1853,7 +1862,11 @@ export class ChatCore {
           // 「답함」은 여기서 칠하지 않는다(null) — 들고 있는 활동 값은 이 답보다 옛 관측일 수 있다. 다음 조회(poll)의 새 관측으로만.
           const known = new Set(this.s.stray.map((x) => x.uuid).filter((u): u is string => u !== null));
           const fresh = applied.stray.filter((x) => x.uuid === null || !known.has(x.uuid)).map((x) => (x.at === undefined ? { ...x, at: readAt } : x));
-          this.putMsgs(settleSteps(applied.msgs, this.d.now(), null), { stray: [...this.s.stray, ...fresh].slice(-LOG_MAX) });
+          for (const x of recs) if (x.role === "user" && x.text === null && x.uuid !== null) this.resultUuids.push(x.uuid);
+          if (this.resultUuids.length > LOG_MAX) this.resultUuids = this.resultUuids.slice(-LOG_MAX);
+          const had = new Set(this.s.outside.map((x) => x.uuid));
+          const out = applied.unmatched.filter((x) => !had.has(x.uuid)).map((x) => outsideLine(x, (u) => this.resultUuids.includes(u), readAt)).filter((x): x is Reply => x !== null);
+          this.putMsgs(settleSteps(applied.msgs, this.d.now(), null), { stray: [...this.s.stray, ...fresh].slice(-LOG_MAX), outside: [...this.s.outside, ...out].slice(-LOG_MAX) });
         }
         if (typeof r.size === "number" && r.next_offset >= r.size) this.lastFullRead = startedAt; // (kfix ①) 이 읽기가 파일 끝(그때 크기)까지 닿았다
         if (typeof r.size !== "number" || r.next_offset >= r.size) return;

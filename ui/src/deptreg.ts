@@ -21,6 +21,4 @@ export async function readDeptRegistry(
   return { depts: depts as Record<string, DeptEntry>, unreadable: null };
 }
 
-export function deptRegistryUnreadableNote(reason: string): string {
-  return `부서 목록(depts.json)을 읽을 수 없어 부서 데몬은 건드리지 않았습니다 — 파일을 확인하세요(${reason}).`;
-}
+export { deptRegistryUnreadableNote } from "./alertcopy"; // (1.1.29) 글은 alertcopy.ts 한 곳

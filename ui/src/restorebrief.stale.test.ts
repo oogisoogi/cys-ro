@@ -35,7 +35,7 @@ describe("④ 나옴 — 고른 요약보다 다른 파일이 더 늦다", () =>
     expect(text).toBe(DRAIN); // 고르기 계약 그대로(판정 B 후속 「반대 방향」)
     expect(note(c)).toEqual(["이 요약은 2026-11-22 11:04 기준이라 그 뒤 일은 빠졌을 수 있어요."]);
     const order = c.lines.map((l) => l.head);
-    expect(order.indexOf("알려 드려요")).toBe(order.indexOf("끝난 일") - 1); // 요약 바로 앞
+    expect(order.slice(0, 2)).toEqual(["정하셔야 할 일", "알려 드려요"]); // (1.1.29) 정할 일이 맨 위 · 낡음 알림은 바로 다음(스크롤 없이 함께 보임)
   });
   it("정본에 3절이 없어도(설치 골격 꼴) 더 늦은 손길이면 알림", () => {
     const { text, card: c } = card([{ path: "canon", text: CANON_NO_HEADS }, { path: "cwd", text: DRAIN }]);

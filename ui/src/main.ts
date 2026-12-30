@@ -26,7 +26,7 @@ import {
   type TransferRecord,
 } from "./transfer";
 import { planRestartInject, restartInvokeFailureReason } from "./restartplan";
-import { DEFAULT_BG, readableForeground, termTheme } from "./theme";
+import { DEFAULT_BG, isLightBg, readableForeground, termMinContrast, termTheme, WHITE_BG } from "./theme";
 import { termFontStack, snapCellsToDevicePixels, refreshGlyphWidths, loadBundledFont, remeasureCells } from "./termrender";
 import { reorderWorkspace, reorderGroup } from "./reorder";
 import {
@@ -308,6 +308,7 @@ import {
 import { paneTitleText, renameCommitTitle, ruleTitleOf } from "./panetitle";
 import { seatNo, visibleNo, approvalRequestCopy, approvalStalledCopy, contextThresholdCopy, paneIdleCopy, masterIdleCopy, agentExitedCopy, deadmanCopy, roleTakeoverCopy, seatFolderDeniedCopy } from "./alertcopy";
 import { parseBriefSections, recordedAt, localStamp, briefStatePaths, pickBriefText, briefNewerElsewhere, buildBriefCard, unsubmittedSurfaces, friendlyRole, briefTiming, isFirstLaunch, isMasterSeatSignal, BRIEF_RESTORE_GRACE_MS } from "./restorebrief";
+import { blockGhostClicks } from "./ghostclick";
 import { nextFollow, shouldShowFoldHint, FOLD_HINT_TITLE, FOLD_HINT_BODY } from "./scrollfollow";
 import { mountTermJump } from "./termjump"; // (ux-cards-1230) 작업 칸 「↓ 맨 아래로」
 import { shouldClosePlaceholder } from "./placeholderclose";
@@ -1956,7 +1957,13 @@ function applyBgColor(color: string | null): void {
   const fg = readableForeground(bg);
   document.documentElement.style.setProperty("--bg", bg);
   document.documentElement.style.setProperty("--canvas-text", fg);
-  for (const rt of panes.values()) rt.term.options.theme = termTheme(bg); // cmux 팔레트(theme.ts)
+  // (1.1.29 · UI-1126 묶음 4) 밝은 바탕을 고르면 대화 화면도 밝게(views.css 가 이 표지를 읽는다) · 아니면 종전대로 컴퓨터의 모양을 따른다
+  if (isLightBg(bg)) document.documentElement.dataset.theme = "light";
+  else delete document.documentElement.dataset.theme;
+  for (const rt of panes.values()) {
+    rt.term.options.theme = termTheme(bg); // cmux 팔레트(theme.ts)
+    rt.term.options.minimumContrastRatio = termMinContrast(bg);
+  }
   if (color === null) localStorage.removeItem("cys-bg-color");
   else localStorage.setItem("cys-bg-color", color);
 }
@@ -3195,6 +3202,7 @@ async function makePane(sid: number, title: string, socket?: string, opts?: Make
     fontWeight: (localStorage.getItem("cys-term-weight") || "normal") as any, // 본문 굵기 재시작 유지(오너 요청 2026-07-14)
     // 배경 테마: 하드코딩 리터럴 대신 현재 색 상태 참조 — 새 pane도 커스텀 색으로 생성된다.
     theme: termTheme(currentBg()), // cmux 팔레트·선택색(theme.ts)
+    minimumContrastRatio: termMinContrast(currentBg()), // (1.1.29) 밝은 바탕에서만 4.5
     scrollback: 5000,
     // ★복사 불가 수리(2026-08 현장 제보): Claude Code TUI가 마우스 트래킹을 켜면 xterm은
     // 선택(selection)을 끄고, mac에서 강제 선택의 유일한 통로가 Option+드래그 && 이 옵션이다
@@ -6676,6 +6684,7 @@ function openThemePopover(anchor: HTMLElement) {
     const pr = pop.getBoundingClientRect();
     if (pr.right > window.innerWidth - 4) pop.style.left = `${Math.max(4, window.innerWidth - pr.width - 4)}px`;
   };
+  const popGrow = new ResizeObserver(() => fitPop()); // (1.1.29) 연 뒤에 줄이 채워져 넓어지면 자리를 다시 잡는다 — 1280 폭에서 오른쪽 52px 가 잘려 단추가 안 보였다
   const close = () => {
     cancelTopbarDrag?.("close"); // 끄는 도중 닫히면 그 끌기는 버린다(놓아도 순서·저장 불변)
     cliMirror?.disconnect(); // (cysr-1119-s9) 셸 설치 줄의 비춤을 거둔다
@@ -6683,6 +6692,7 @@ function openThemePopover(anchor: HTMLElement) {
     window.removeEventListener("mousedown", dismiss, true);
     window.removeEventListener("keydown", onKey, true);
     window.removeEventListener("resize", fitPop);
+    popGrow.disconnect();
   };
   const dismiss = (e?: Event) => {
     if (e instanceof MouseEvent && pop.contains(e.target as globalThis.Node)) return;
@@ -6731,14 +6741,29 @@ function openThemePopover(anchor: HTMLElement) {
     return b;
   };
 
-  const row = document.createElement("label");
+  const row = document.createElement("div");
   row.className = "theme-pop-row";
   row.textContent = "배경색";
   const picker = document.createElement("input");
   picker.type = "color";
   picker.value = currentBg();
+  picker.setAttribute("aria-label", "배경색");
   picker.addEventListener("input", () => applyBgColor(picker.value));
-  row.appendChild(picker);
+  // (1.1.29 · 의견 LCYJVTEB ① 「하얀 배경에 검정글」) 색 네모만으로는 못 찾았다 → 한 번에 누르는 단추 둘
+  const bgCtl = document.createElement("span");
+  bgCtl.className = "sp-wsfont";
+  const mkBg = (label: string, color: string | null) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = label;
+    b.addEventListener("click", () => {
+      applyBgColor(color);
+      picker.value = currentBg();
+    });
+    return b;
+  };
+  bgCtl.append(mkBg("하얀 바탕", WHITE_BG), mkBg("처음 색", null), picker);
+  row.appendChild(bgCtl);
 
   // 폰트 선택(오너 요청 2026-07-12) — 선택지=appearance.ts FONT_CHOICES, 변경 즉시 전 pane 적용.
   const fontRow = document.createElement("label");
@@ -7008,6 +7033,7 @@ function openThemePopover(anchor: HTMLElement) {
   pop.append(look.sec, bar.sec, ...(autoRow ? [autoRow] : []), expert.sec, all.sec);
   document.body.appendChild(pop);
   fitPop();
+  popGrow.observe(pop);
 
   window.addEventListener("resize", fitPop);
   window.addEventListener("mousedown", dismiss, true);
@@ -11143,17 +11169,18 @@ async function showRestoreBrief(): Promise<void> {
     h.textContent = card.title;
     box.appendChild(h);
     for (const sec of card.lines) {
-      const sh = document.createElement("div");
+      const sh = document.createElement(sec.fold ? "summary" : "div"); // (1.1.29) 끝난 일은 접어 둔다
       sh.className = "rb-head";
-      sh.textContent = sec.head;
-      box.appendChild(sh);
+      sh.textContent = sec.fold ? `${sec.head} ${sec.items.length}가지 보기` : sec.head;
+      const into = sec.fold ? box.appendChild(document.createElement("details")) : box;
+      into.appendChild(sh);
       const ul = document.createElement("ul");
       for (const it of sec.items) {
         const li = document.createElement("li");
         li.textContent = it; // textContent — 파일 내용이 마크업으로 해석되지 않게
         ul.appendChild(li);
       }
-      box.appendChild(ul);
+      into.appendChild(ul);
     }
     // ★v115r5-T4: 꼬리말이 빈 카드(작업 기록 없음)는 빈 줄을 그리지 않는다.
     if (card.foot) {
@@ -11168,7 +11195,11 @@ async function showRestoreBrief(): Promise<void> {
     const close = document.createElement("button");
     close.className = "rb-close";
     close.textContent = card.closeLabel;
-    close.addEventListener("click", () => box.remove());
+    close.addEventListener("click", () => {
+      const at = box.getBoundingClientRect();
+      box.remove();
+      blockGhostClicks(at); // (1.1.29) 두 번 눌러도 밑에 있던 창의 × 에 닿지 않게
+    });
     row.append(close);
     box.appendChild(row);
     document.body.appendChild(box);

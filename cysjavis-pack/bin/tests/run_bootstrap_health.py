@@ -90,6 +90,8 @@ TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 BIN_DIR = os.path.dirname(TESTS_DIR)
 PACK_DIR = os.path.dirname(BIN_DIR)
 HOOKS_DIR = os.path.join(PACK_DIR, "hooks")
+sys.path.insert(0, TESTS_DIR)
+import sysroot_pack  # noqa: E402
 REPO_DIR = os.path.dirname(PACK_DIR)          # 레포 체크아웃일 때만 유효(배포 팩은 무의미)
 
 # ── Q8-TESTFENCE: real-folder environment isolation fence ─────────────────────
@@ -7343,11 +7345,12 @@ def _u15_sandbox(tmp, *, ostype="darwin24", clt_present=False, cys_role=None, pa
     # ★1.1.16(TICKET=cysr-1116-debt-d-1119 · master#6f7634b4 ③) 프리루드의 고정 설치 위치(`/Applications/cys(r).app` · 2순위)도 가짜 뿌리로 —
     #   종전엔 이 값이 없어 그 기계에 앱이 실제로 깔려 있으면 실설치 python 을 집어 H-CLT-1·2 가 붉었다(CI 러너엔 앱이 없어 초록). 빈 뿌리 =
     #   2순위 후보 0 · 셔임 판정의 `/usr/bin` 도 이 뿌리 밑으로 옮겨지지만 이 샌드박스 PATH 에는 `/usr/bin` 이 없다(셔임 = CYS_DEVTOOLS_SHIM_DIR).
-    env["CYS_TEST_SYSROOT"] = os.path.join(tmp, "sysroot")
-    os.makedirs(env["CYS_TEST_SYSROOT"], exist_ok=True)
+    #   뿌리 = 환경값이 아니라 훅 사본(sysroot_pack.py · 1.1.29 장부 417).
+    hooks = sysroot_pack.hooks_at(os.path.join(tmp, "sysroot"), os.path.join(tmp, "sysroot-pack"))
     env["PATH"] = os.pathsep.join(bins + [pydir])
     return {"env": env, "marker": marker, "shim": os.path.join(shimd, "python3"),
-            "bundled": bundled, "pydir": pydir, "binp": binp, "home": home, "tmp": tmp}
+            "bundled": bundled, "pydir": pydir, "binp": binp, "home": home, "tmp": tmp,
+            "hooks": hooks, "lib": os.path.join(hooks, "_lib.sh")}
 
 
 def _u15_shim_runs(sb):
@@ -7368,9 +7371,8 @@ def _u15_resolve(lib, env, preset=None):
     m = re.search(r"^CYS_PY=(.*)$", r.stderr, re.M)
     need(m, "해소값 회수 실패: %r" % r.stderr[-300:])
     # ★(master#6f7634b4 ③) 이 기계 실설치(샌드박스 밖 고정 위치)를 집었으면 격리 실패 — 결함 판정과 섞지 않고 그 사유로 실패한다.
-    sr = e.get("CYS_TEST_SYSROOT", "")
-    need(not (m.group(1).startswith(("/Applications/", os.path.expanduser("~/Applications/"))) and not (sr and m.group(1).startswith(sr))),
-         "격리 실패: 샌드박스 밖 실설치 python(%r)을 집었다 — CYS_TEST_SYSROOT 가 고정 설치 위치를 가리지 못했다" % m.group(1))
+    need(not m.group(1).startswith(("/Applications/", os.path.expanduser("~/Applications/"))),
+         "격리 실패: 샌드박스 밖 실설치 python(%r)을 집었다 — 훅 사본의 뿌리가 고정 설치 위치를 가리지 못했다" % m.group(1))
     return m.group(1)
 
 
@@ -7398,11 +7400,10 @@ def h_clt_1():
     최종 단언: 셔임 실행 기록 0줄. 계측 타당성: 구 트리(v0.14.40)의 프리루드+inject-context 는 같은
     조건에서 셔임을 실행해야 한다."""
     notes = []
-    lib = os.path.join(HOOKS_DIR, "_lib.sh")
     with tempfile.TemporaryDirectory() as tmp:
         pack = _u15_fixture_pack(tmp)
         sb = _u15_sandbox(tmp, pack=pack, cys_role="reviewer-codex")
-        env = sb["env"]
+        env, lib = sb["env"], sb["lib"]
         # ⓐ 해소 — 세 가지 사전설정.
         for label, preset in (("미설정", None), ("python3", "python3"), ("셔임 절대경로", sb["shim"])):
             got = _u15_resolve(lib, env, preset)
@@ -7445,7 +7446,7 @@ def h_clt_1():
         proj = os.path.join(tmp, "proj")
         _w(os.path.join(proj, "_round", "SESSION_STATE.md"), "# S\nU15-STATE-MARKER\n", 0o644)
         payload = json.dumps({"source": "clear", "cwd": proj, "hook_event_name": "PreCompact"})
-        r = _run([BASH, _hook("inject-context.sh")], input=payload, env=env)
+        r = _run([BASH, os.path.join(sb["hooks"], "inject-context.sh")], input=payload, env=env)
         need(r.returncode == 0, "inject-context exit=%d" % r.returncode)
         need("U15-STATE-MARKER" in r.stdout, "inject-context 가 작업기억을 주입하지 않았다: %r" % r.stdout[-300:])
         need("PREFLIGHT-STUB-OK" in r.stdout,
@@ -7453,20 +7454,20 @@ def h_clt_1():
              % r.stdout[-400:])
         notes.append("inject-context·체크리스트 정상")
         # ⓓ save-state · guard · actprobe.
-        r = _run([BASH, _hook("save-state.sh")], input=payload, env=env)
+        r = _run([BASH, os.path.join(sb["hooks"], "save-state.sh")], input=payload, env=env)
         need(r.returncode == 0, "save-state exit=%d" % r.returncode)
         need("PreCompact" in _read(os.path.join(proj, "_round", ".state_log")),
              "save-state 가 .state_log 를 남기지 않았다(파싱 실패 = 셔임?)")
         bash_ls = json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls -la"}})
         for hk in ("guard.sh", "actprobe-kill-gate.sh"):
-            r = _run([BASH, _hook(hk)], input=bash_ls, env=env)
+            r = _run([BASH, os.path.join(sb["hooks"], hk)], input=bash_ls, env=env)
             need(r.returncode == 0, "%s 가 무해 명령을 막았다(exit=%d): %r" % (hk, r.returncode, r.stderr[-200:]))
         notes.append("save-state·guard·actprobe 정상")
         # ⓔ reviewer 능력 게이트 — 변형 도구 차단이 살아 있다(fail-open 역전 없음).
         edit = json.dumps({"session_id": "s-u15", "tool_name": "Edit",
                            "tool_input": {"file_path": "/nonexistent-repo/a.rs"}})
         e2 = dict(env, CYS_SURFACE_ID="7")
-        r = _run([BASH, _hook("role-capability-gate.sh")], input=edit, env=e2)
+        r = _run([BASH, os.path.join(sb["hooks"], "role-capability-gate.sh")], input=edit, env=e2)
         try:
             decision = (json.loads(r.stdout or "{}").get("hookSpecificOutput") or {}).get("permissionDecision")
         except ValueError:
@@ -7490,7 +7491,7 @@ def h_clt_1():
         need("U15-RAN-OK" in r.stdout, "python 없는 맥에서 cys_timeout_run 이 감싼 명령을 실행하지 않았다(④ 직접 실행 갈래)")
         for hk, inp in (("inject-context.sh", payload), ("save-state.sh", payload),
                         ("guard.sh", bash_ls), ("actprobe-kill-gate.sh", bash_ls)):
-            r = _run([BASH, _hook(hk)], input=inp, env=e_nb)
+            r = _run([BASH, os.path.join(sb["hooks"], hk)], input=inp, env=e_nb)
             need(r.returncode == 0, "셔임뿐인 맥에서 %s exit=%d: %r" % (hk, r.returncode, r.stderr[-200:]))
         runs = _u15_shim_runs(sb)
         need(not runs, "셔임뿐인 맥에서 독립 해소기·명시 폴백이 셔임을 실행했다(M5):\n%s" % runs[:600])
@@ -7528,13 +7529,12 @@ def h_clt_2():
     notes = []
     lib = os.path.join(HOOKS_DIR, "_lib.sh")
     need(os.path.isfile(lib), "_lib.sh 부재")
-    libp = lib.replace("\\", "/")
     # ⓐ 실기
     env = _base_env(drop=("CYS_PY", "CYS_PY_ORIGIN", "CYS_DEVTOOLS_ROOTS", "CYS_DEVTOOLS_SHIM_DIR"))
     # ★1.1.16(TICKET=cysr-1116-debt-d-1119 · master#6f7634b4 ③) 실기 축도 고정 설치 위치(2순위 `/Applications/cys(r).app`)는 빈 뿌리로 가린다 —
     #   그 기계에 앱이 깔려 있으면 실설치 python 을 집어 「종전 규칙과 다르다」 로 붉었다(CI 러너엔 앱이 없어 초록).
     _clt2_root = tempfile.mkdtemp(prefix="clt2-sysroot-")
-    env["CYS_TEST_SYSROOT"] = _clt2_root
+    libp = sysroot_pack.lib_at(_clt2_root.replace("\\", "/"), os.path.join(_clt2_root, "_lib.sh")).replace("\\", "/")
     r = _run(["sh", "-c",
               '. "$1" || exit 4; printf "NEW=%s\\n" "${CYS_PY:-}"; '
               'printf "OLD=%s\\n" "$(command -v python3 2>/dev/null || command -v python 2>/dev/null '
@@ -7580,13 +7580,13 @@ def h_clt_2():
             for label, preset, want in (("미설정", None, sb["shim"]),
                                         ("python3", "python3", "python3"),
                                         ("동봉 절대경로", sb["bundled"], sb["bundled"])):
-                got = _u15_resolve(lib, sb["env"], preset)
+                got = _u15_resolve(sb["lib"], sb["env"], preset)
                 need(got == want,
                      "OSTYPE=%s·CLT=%s 에서 해소값이 종전과 다르다(사전설정 %s): got=%r want=%r"
                      % (ostype, clt, label, got, want))
             # 독립 해소기 필터(guard·actprobe)·폴백 제거 조건도 최악 조건에서 거짓이어야 종전과 같다.
             rr = _run(["sh", "-c", '. "$1" || exit 4; cys_py_is_shim "$2" && echo SHIM; '
-                       'cys_py_shim_risk && echo RISK; echo END', "_", lib, sb["shim"]], env=sb["env"])
+                       'cys_py_shim_risk && echo RISK; echo END', "_", sb["lib"], sb["shim"]], env=sb["env"])
             need(rr.stdout.strip() == "END",
                  "OSTYPE=%s·CLT=%s 에서 셔임 분류·폴백 제거 조건이 켜졌다(%r) — guard·actprobe 후보·"
                  "inject-context/save-state 폴백이 종전과 달라진다" % (ostype, clt, rr.stdout.strip()))
@@ -7609,7 +7609,7 @@ def h_clt_3():
     notes = []
     with tempfile.TemporaryDirectory() as tmp:
         sb = _u15_sandbox(tmp)
-        env = sb["env"]
+        env, lib = sb["env"], sb["lib"]
         r0 = os.path.join(tmp, "r")
         link, xcode, clt = (os.path.join(r0, n) for n in ("link", "Xcode", "CLT"))
         roots = ":".join((link, xcode, clt))

@@ -1104,6 +1104,9 @@ def gate_command_with_lane(command, state_dir):
     return '%s="%s" %s' % (GATE_STATE_ENV, state_dir, command)
 
 
+_CLT_ROOT = ""      # /usr/bin 의 뿌리 — 늘 빈 값(시험은 이 모듈 속성을 바꾼다 · 환경값으로는 안 바뀐다)
+
+
 def clt_stub(path):
     """macOS 개발자 도구(CLT) 스텁이면 True — **실행하지 않고** 판정한다(cysr-102-pack-c).
 
@@ -1112,11 +1115,10 @@ def clt_stub(path):
     끝난다(791 VM 실기: 설치 도중 실제 발생). 그래서 판별에 스텁을 부르지 않는다 —
     경로(<root>/usr/bin/<이름>) + `xcode-select -p` 실패로만 본다. 판별기(xcode-select)가
     없으면 스텁으로 본다(모르는 쪽을 실행하지 않는 방향 = 훅 프리루드 `cys_is_clt_stub` 과 동일 규약).
-    `CYS_TEST_SYSROOT` 는 시험 전용 접두다(운영에선 비어 있다 — 훅 프리루드와 같은 이름·같은 뜻).
     """
     if sys.platform != "darwin" or not path:
         return False
-    root = os.environ.get("CYS_TEST_SYSROOT", "")
+    root = _CLT_ROOT
     if os.path.dirname(path) != root + "/usr/bin":
         return False
     xs = root + "/usr/bin/xcode-select"

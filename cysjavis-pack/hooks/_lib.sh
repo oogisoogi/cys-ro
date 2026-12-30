@@ -149,8 +149,9 @@ cys_shquote() {
 #   조용히 실패했다. 맥 해소 순서 = ⓐ유효한 CYS_PY(스텁 제외) ⓑ앱 번들 파이썬 ⓒPATH 후보(스텁 제외)
 #   ⓓ빈 값. ★스텁 판별은 스텁을 **실행하지 않는다**(설치 창 유발) — 경로 + `xcode-select -p` 로만.
 #   비맥(리눅스·윈도 Git sh)의 해소 순서는 종전 그대로다(uname 이 Darwin 일 때만 새 갈래).
-# ★CYS_TEST_SYSROOT: 시험 전용 접두 — 고정 절대경로(/usr/bin·/Applications)를 가짜 트리로 옮긴다.
-#   운영에선 비어 있다(비어 있으면 실제 경로 그대로).
+# 고정 절대경로(/usr/bin·/Applications)의 뿌리 = 늘 빈 값. 환경값으로 바뀌지 않는다 — 시험은 이 줄을 바꾼 사본으로 잰다
+#   (bin/tests/sysroot_pack.py).
+_CYS_SYSROOT=""
 _cys_is_darwin() {
   [ "$(uname -s 2>/dev/null)" = "Darwin" ]
 }
@@ -158,7 +159,7 @@ _cys_is_darwin() {
 # $1 이 CLT 스텁이면 0(파이썬·git 공통). 실행 없는 판별: `<root>/usr/bin/<이름>` 이고 맥이며 `xcode-select -p` 가 실패.
 # 판별기(xcode-select) 자체가 없으면 스텁으로 본다 — 모르는 쪽을 실행하지 않는 방향이 안전측이다.
 cys_is_clt_stub() {
-  _cys_sr="${CYS_TEST_SYSROOT:-}"
+  _cys_sr="$_CYS_SYSROOT"
   # ★경로 정규화 선행(agy 1R 지적 1 · 2026-09-18): PATH 항목이 `/usr/bin/` 처럼 슬래시로 끝나면
   #   후보가 `/usr/bin//python3` 가 되고, 접두를 떼면 `/python3` 가 남아 「하위 디렉터리」로 읽혀
   #   스텁 판정이 통째로 비껴간다(실측 재현). 중복 슬래시를 접고 끝 슬래시를 떼고 본다.
@@ -209,7 +210,7 @@ _cys_bundle_py() {
       if [ -f "$_cys_c" ] && [ -x "$_cys_c" ]; then printf '%s' "$_cys_c"; return 0; fi
     done
   fi
-  _cys_sr="${CYS_TEST_SYSROOT:-}"
+  _cys_sr="$_CYS_SYSROOT"
   for _cys_a in "$_cys_sr/Applications/cysr.app" "$_cys_sr/Applications/cys.app" \
                 "${HOME:+$HOME/Applications/cysr.app}" "${HOME:+$HOME/Applications/cys.app}"; do
     [ -n "$_cys_a" ] || continue
@@ -345,7 +346,7 @@ cys_resolve_pybin() {
     return 0
   fi
   for _cys_c in /opt/homebrew/bin/python3 /usr/bin/python3 /usr/local/bin/python3; do
-    _cys_c="${CYS_TEST_SYSROOT:-}$_cys_c"
+    _cys_c="$_CYS_SYSROOT$_cys_c"
     [ -x "$_cys_c" ] || continue
     cys_is_clt_stub "$_cys_c" && continue
     CYS_PYBIN="$_cys_c"

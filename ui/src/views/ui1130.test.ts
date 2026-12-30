@@ -1,0 +1,41 @@
+// (TICKET=cysr1130-ui-1230) 1.1.30 화면 묶음 6 · 7 · 11 — 색은 views.css 의 실제 값에서 대비를 셈하고, 글과 자리는 소스에서 본다(눈으로 보는 확인 = 헤드리스 그림).
+import { describe, it, expect } from "bun:test";
+import { readFileSync } from "node:fs";
+
+const at = (p: string) => readFileSync(new URL(p, import.meta.url), "utf8");
+const CSS = at("./views.css");
+const MAIN = at("../main.ts");
+
+type Rgb = [number, number, number];
+const rgb = (h: string): Rgb => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16)) as Rgb;
+const lum = (c: Rgb) => {
+  const [r, g, b] = c.map((v) => v / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+const ratio = (a: Rgb, b: Rgb) => {
+  const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p);
+  return (x + 0.05) / (y + 0.05);
+};
+const over = (f: Rgb, b: Rgb, a: number): Rgb => f.map((v, i) => v * a + b[i] * (1 - a)) as Rgb;
+/** 토큰 표 — 밝은 모양 = 첫 :root · 어두운 모양 = 첫 어두운 블록 */
+const tokens = (dark: boolean) => {
+  const src = dark ? CSS.slice(CSS.indexOf("@media (prefers-color-scheme: dark)")) : CSS;
+  const block = src.slice(src.indexOf("{", src.indexOf(":root")) + 1);
+  return Object.fromEntries([...block.slice(0, block.indexOf("}")).matchAll(/--cv-([a-z-]+):\s*(#[0-9a-f]{6})/g)].map((m) => [m[1], rgb(m[2])]));
+};
+const rule = (sel: string) => {
+  const i = CSS.indexOf(`\n${sel} {`);
+  expect([sel, i >= 0]).toEqual([sel, true]);
+  return CSS.slice(i, CSS.indexOf("}", i));
+};
+const opacity = (sel: string) => Number(/opacity:\s*([\d.]+)/.exec(rule(sel))?.[1] ?? 1);
+
+describe("묶음 7 — 피드백 창이 누구에게 가는지", () => {
+  it("제목 바로 아래 한 줄 · 연락처 칸 안의 한 줄", () => {
+    const i = MAIN.indexOf("<h3>피드백 보내기</h3>");
+    const box = MAIN.slice(i, i + 1400);
+    expect(box.indexOf("만든 운영팀이 읽는 자리예요. 마스터에게 시킬 일은 이 창을 닫고 마스터에게 적어 주세요.")).toBeGreaterThan(0);
+    expect(box.indexOf("만든 운영팀이 읽는 자리예요")).toBeLessThan(box.indexOf("fb-title"));
+    expect(box).toMatch(/fb-contact"[^>]*placeholder="비워 두시면 답을 드릴 수 없어요"/);
+  });
+});

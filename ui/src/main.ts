@@ -12625,11 +12625,12 @@ async function openFeedbackModal() {
   ov.className = "modal-overlay";
   ov.innerHTML =
     `<div class="modal feedback-modal"><h3>피드백 보내기</h3>` +
+    `<p class="modal-label fb-who">만든 운영팀이 읽는 자리예요. 마스터에게 시킬 일은 이 창을 닫고 마스터에게 적어 주세요.</p>` + // (1.1.30 · 묶음 7)
     `<p class="modal-label">제목</p><input class="modal-input fb-title" type="text" />` +
     `<p class="modal-label">내용 — 아쉬운 점이나 문제를 적어 주세요</p>` +
     `<textarea class="modal-input fb-body" rows="6"></textarea>` +
     `<p class="modal-label">연락처(선택) — 답을 받고 싶으시면 적어 주세요</p>` +
-    `<input class="modal-input fb-contact" type="text" />` +
+    `<input class="modal-input fb-contact" type="text" placeholder="비워 두시면 답을 드릴 수 없어요" />` +
     `<label class="feedback-row fb-capture-row"><input type="checkbox" class="fb-capture" /> 지금 화면을 캡처해 함께 보내기</label>` +
     `<div class="feedback-row"><button type="button" class="fb-pick">사진·영상 붙이기</button>` +
     `<span class="fb-limit">사진 5장(한 장 5MB)·영상 1개(95MB)까지</span>` +

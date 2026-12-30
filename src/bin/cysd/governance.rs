@@ -2616,7 +2616,7 @@ fn check_approvals(
             );
         }
         if patterns.is_empty() && !observe_open {
-            s.question_open.store(false, Ordering::Relaxed);
+            s.question_seen_at.store(0, Ordering::Relaxed);
             continue;
         }
         let patterns = &patterns;
@@ -2762,7 +2762,8 @@ fn check_approvals(
                 debounce.insert(wake_key, now);
             }
         }
-        s.question_open.store(no_card_window, Ordering::Relaxed);
+        // 같은 화면에 카드가 서는 창도 맞았으면 카드가 알린다.
+        s.question_seen_at.store(if no_card_window && !any_match { now as u64 } else { 0 }, Ordering::Relaxed);
         // L3 stale-clear: 화면에서 승인 패턴이 전부 사라졌으면 이 surface의 pending 감지
         // 항목은 알림 수명 종료 — 자동 종결한다. 프롬프트가 (사람·master의 pane 응답으로)
         // 해소돼도 feed 항목이 영구 pending으로 남아 배지를 오염시키던 생명주기 부재를
@@ -12544,19 +12545,19 @@ pub(crate) fn cleared_draft_left(s: &crate::state::Surface, obs: &PromptObs, pla
     if cleared_at.elapsed().as_secs() < CLEAR_REPAINT_SECS {
         return true;
     }
-    // 어댑터의 안내 문구(좁은 창이 자른 것도)는 옅지 않아도 빈 칸의 표시다.
-    let clipped = clipped_layout_placeholder(obs, &obs.marker, placeholder);
-    let hint = clipped.as_deref().or(placeholder).map(cys::first_run_gates::flatten).filter(|h| !h.is_empty());
-    let nothing_after = after.trim().is_empty() || obs.after_cursor_dim == Some(true) || hint.is_some_and(|h| cys::first_run_gates::flatten(after) == h);
-    let empty = nothing_after && input_line_visibility(obs, placeholder).0 == Some(false);
-    if empty && obs.frame_consistent() {
-        let mut st = s.pending_input.lock().unwrap_or_else(|e| e.into_inner());
-        // 본 화면이 지금 화면이고 그 사이 다시 누르지 않았을 때만 내린다.
-        if st.clear_unproven == Some(cleared_at) && s.output_gen.load(Ordering::Acquire) == obs.output_gen {
-            st.clear_unproven = None;
-        }
+    // 커서 뒤의 글은 옅을 때만 제안이나 안내 문구다 — 글자가 안내 문구와 같아도 진하면 사람이 친 것일 수 있다(codex 6R).
+    let empty = (after.trim().is_empty() || obs.after_cursor_dim == Some(true)) && input_line_visibility(obs, placeholder).0 == Some(false);
+    if !empty || !obs.frame_consistent() {
+        return true;
     }
-    !empty
+    // 본 화면이 지금 화면이고 그 사이 다시 누르지 않았을 때만 증거다. 아니면 이번에는 막고 다음에 다시 본다.
+    // 누른 뒤 화면이 한 번도 안 바뀐 것은 증거로 친다: 정말 빈 칸에서 누르면 에이전트가 다시 그리지 않을 수 있고, 낡은 계수 되돌리기([`maybe_reset_stale_pending_input`])도 같은 화면을 믿는다.
+    let mut st = s.pending_input.lock().unwrap_or_else(|e| e.into_inner());
+    if st.clear_unproven != Some(cleared_at) || s.output_gen.load(Ordering::Acquire) != obs.output_gen {
+        return true;
+    }
+    st.clear_unproven = None;
+    false
 }
 
 /// Ctrl-U 뒤 에이전트가 입력칸을 다시 그릴 틈(초). 큐는 사람이 친 뒤 30초를 어차피 기다리므로, 이 틈이 늦추는 것은 다른 좌석이 바로 보낸 글뿐이다(큐로 간다).
@@ -20442,6 +20443,10 @@ mod tests {
             assert_eq!(after(screen), json!(open), "{what}");
         }
         assert_eq!(after(&ask), json!(true));
+        let seen = s.question_seen_at.swap(1, AtomicOrdering::Relaxed);
+        assert_eq!(row(), json!(false), "훑기가 멈춘 뒤 옛 참이 남았다");
+        s.question_seen_at.store(seen, AtomicOrdering::Relaxed);
+        assert_eq!(row(), json!(true));
         s.agent_exit_notified.store(true, AtomicOrdering::Relaxed);
         assert_eq!(row(), json!(false), "끝난 좌석");
         kill_pid(s.pid);
@@ -29493,10 +29498,12 @@ mod tests {
         let two = [RULE, "❯ ", "  둘째 줄에 남은 글", RULE, STATUS2];
         let one = [RULE, "❯ 커서 뒤에 남은 글", RULE, STATUS2];
         let faint = [RULE, "❯ \x1b[2m옅은 제안 글\x1b[0m", RULE, STATUS2];
+        let below = [RULE, "❯ \x1b[2m옅은 제안 글\x1b[0m", "  둘째 줄에 남은 글", RULE, STATUS2];
         let empty = [RULE, "❯ ", RULE, STATUS2];
         for (tag, screen, keys, goes) in [
             ("cu-two", &two[..], &b"\x15"[..], false),
             ("cu-one", &one[..], b"\x15", false),
+            ("cu-below", &below[..], b"\x15", false),
             ("cu-faint", &faint[..], b"\x15", true),
             ("cu-empty", &empty[..], b"\x15", true),
             ("cu-none", &one[..], b"\x03", true),

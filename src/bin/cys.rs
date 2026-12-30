@@ -7218,7 +7218,7 @@ fn run(command: Command) -> i32 {
                     Ok(())
                     };
                     match one() {
-                        Err(e) if multi && at.get() > 0 => missed.push((sid, format!("앞의 키 {}개는 이미 들어갔고 그 뒤가 거절됐다 · {e}", at.get()))),
+                        Err(e) if multi && at.get() > 0 => missed.push((sid, format!("앞의 키 {}개는 이미 처리됐고(넣음 · 큐) 그 뒤가 거절됐다 · {e}", at.get()))),
                         Err(e) if multi => missed.push((sid, e)),
                         r => r?,
                     }

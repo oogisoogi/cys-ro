@@ -366,8 +366,8 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   · ★1.1.29(TICKET=cysr1129-left23-1230 · M5 · 의식적 재핀) handlers.rs = `"surface.create" => {` 가 복원이 만드는 좌석(`restoring`)을 묘비 역할이면 거절함과 시험 하나 — 사람 쓰기 갈래 둘은 바로 위와 글자 같음.
   //   · ★1.1.29 합침(TICKET=cysr1129-join-1230 · 의식적 재핀) handlers.rs = 카드 거절 글 하나(「답을 정하는 키는 넣지 않았고」)와 시험 — 사람 쓰기 갈래 둘은 ec7d1e6ff 와 글자 같음. state.rs 그대로.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "6ab2bba7158ec4415f78518d61ba4dfff32a3f00270b86d976638dfca5b3e3cb",
-    "src/bin/cysd/state.rs": "85f251ba8624f685cc5f708b1d7c4e18239457e1422f6fabea091b64101faa9d",
+    "src/bin/cysd/handlers.rs": "3ba341f6a62e69b363a77fe7b4189a41a7625cb023a49ec273f1ce879049ba59",
+    "src/bin/cysd/state.rs": "1b629a7622bd3a513e3bca67699fd70c0349a0dc9a8c88e7354bc2f70ad4aa2a",
   };
   it("카드의 답을 못 넣은 까닭 — 화면이 가르는 데 쓰는 글이 데몬의 거절 글에 그대로 있다(TICKET=cysr1129-join-1230)", () => {
     for (const said of ["좌석에 답을 넣지 못했다({why})", "좌석에 답을 넣으려 했으나 들어간 것을 확인하지 못했다"]) expect(rs("src/bin/cysd/handlers.rs")).toContain(said);

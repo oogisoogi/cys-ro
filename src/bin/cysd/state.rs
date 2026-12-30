@@ -2538,8 +2538,9 @@ pub struct Surface {
     pub pending_queue: Mutex<std::collections::VecDeque<QueueEntry>>,
     /// T1-1 자기보고 상태 (`status.set` RPC)
     pub agent_status: Mutex<Option<AgentStatus>>,
-    /// 승인 카드가 안 서는 선택지 창(질문 · 계획 승인 · 자동 모드 확인)이 떠 있는가 — 15초 승인 훑기가 적는다(TICKET=chat-choice-signal-1129 · `org.status` 의 `question_open`).
-    pub question_open: AtomicBool,
+    /// 승인 카드가 안 서는 선택지 창(질문 · 계획 승인 · 자동 모드 확인)이 떠 있는가 — 15초 승인 훑기가 본 때(epoch 초 · 0 = 없음)를
+    /// 적는다(TICKET=chat-choice-signal-1129 · `org.status` 의 `question_open`). 때를 적는 까닭 = 훑기가 멈추면(팩을 못 읽음) 옛 참이 남지 않게.
+    pub question_seen_at: AtomicU64,
     /// ★(0.14.42 · R2NC-F3 · R3SH-4) quiescing 을 세운 호출자 `(peer pid, 그때의 updated_at, 그때의 데몬 단조 초)` — cycle-agent 가
     /// /clear~RESUME 창에서 죽으면(SIGTERM·Bash 도구 시한·SIGKILL) 해제 호출이 영영 오지 않는다. 데몬이 이 pid 의 사망을 보면 즉시 푼다
     /// (`governance::effective_quiescing_since`). 휘발 · pid 미상(peer pid 결측)이면 None = 종전 상한(600s)만.
@@ -8839,7 +8840,7 @@ impl Daemon {
             last_recall_line: Mutex::new(String::new()),
             pending_queue: Mutex::new(std::collections::VecDeque::new()),
             agent_status: Mutex::new(None),
-            question_open: AtomicBool::new(false),
+            question_seen_at: AtomicU64::new(0),
             quiesce_owner: Mutex::new(None),
             // ★SEAT-1: 신생 좌석은 Unknown(0)에서 출발한다 — 첫 watchdog 틱이 커널 사실로 확정한다.
             // Unknown의 소비 규약은 "현행 동작 유지"다(§소비처: 큐=배달·승계=거부) — 판정 미도달이

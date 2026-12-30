@@ -25,8 +25,9 @@
 #view-switch .vs-group button { padding: 4px calc(12px * var(--ui-chrome-scale, 1.25) / 1.25); font-size: calc(12px * var(--ui-chrome-scale, 1.25)); border: 0; background: transparent; color: var(--text); cursor: pointer; } /* (1.1.21 · master#3bbe6350) 글자 = 상단 바 기준(옆 #topbar button 과 같은 --text) — 종전 inherit 는 body 의 --canvas-text 를 물려받아 흰 배경을 고르면 어두운 바 위에 검은 글(대비 1.21) */
 #view-switch .vs-group button[aria-pressed="true"] { background: var(--cv-accent); color: var(--cv-on-accent); } /* (1.1.20 F6) 글자 = 토큰(종전 #fff 고정 — 다크에서 2.47:1) */
 #view-switch .vs-group button.vs-dim { opacity: 0.45; }
-#view-switch .vs-band { font-size: calc(13px * var(--ui-chrome-scale, 1.25) / 1.25); color: var(--cv-attn); max-width: 360px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#view-switch .vs-band { font-size: calc(13px * var(--ui-chrome-scale, 1.25) / 1.25); color: #ff9b6b; max-width: 360px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #view-switch .vs-band[hidden] { display: none; }
+body.view-chat #view-switch .vs-band { color: var(--cv-attn); } /* (1.1.29) 작업 화면의 상단바는 늘 어둡다 → 위 고정 밝은 주황 · 대화 화면의 상단바만 대화 바탕을 따른다 */
 
 /* 화면 자리 — 작업 화면(#body-row)과 같은 높이 */
 #view-host { height: calc(100% - var(--topbar-h)); background: var(--cv-bg); color: var(--cv-ink); overflow: hidden; }
@@ -177,9 +178,9 @@
 .cvr-pri { border-color: var(--cv-accent); font-weight: 700; }
 .cvr-btn[aria-disabled="true"] { opacity: 0.55; cursor: progress; }
 /* 작업 화면 위 관문 안내(§6-3) — 전환 자리 줄에 붙는다 */
-.vs-hint { display: flex; align-items: center; gap: 10px; font-size: 16px; padding: 4px 10px; border: 2px solid var(--cv-wait, #b26b00); border-radius: 8px; }
+.vs-hint { display: flex; align-items: center; gap: 10px; font-size: 16px; padding: 4px 10px; border: 2px solid #f0b25a; border-radius: 8px; color: var(--text); } /* (1.1.29) 작업 화면의 상단바(늘 어두움) 기준 글자 — 종전 물려받은 --canvas-text 는 흰 바탕을 고르면 검은 바 위 검은 글 */
 .vs-hint[hidden] { display: none; }
-.vs-hint button { min-height: 36px; padding: 0 12px; font-size: 16px; border-radius: 6px; cursor: pointer; }
+.vs-hint button { min-height: 36px; padding: 0 12px; font-size: 16px; border-radius: 6px; cursor: pointer; border: 1px solid var(--border); background: transparent; color: var(--text); }
 /* ★통합(cysr-1116-integ-1120): s79 결과 카드와 s6 메뉴바가 .cvr-card·.cvr-empty 이름을 같이 써서, s6 규칙을 .cv-rail 안으로 좁혔다(이름·시험 불변 · 결과 카드 모양 보존). */
 /* (cysr-1116-s6 · 조각 6) 왼쪽 메뉴바 — 시안 P2-mock .rail(320px · 옅은 바탕 · 오른쪽 줄) · 폭 600px 이하만 숨김(시안과 같은 선 · 윈 노트북 배율 125~150% 에서도 보이게)
    글자 18px 이상 · 누를 면 44px(§9-2) · 좌석 번호·CTX 0(FR-P1) */

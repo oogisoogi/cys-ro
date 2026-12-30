@@ -2,6 +2,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { blockGhostClicks, GHOST_CLICK_MS } from "./ghostclick";
+import { isLightBg, termMinContrast, WHITE_BG, DEFAULT_BG } from "./theme";
 import { NO_SENT_SINCE_OPEN } from "./views/chat/empty";
 
 type Veil = { style: { cssText: string }; on: Record<string, (e: unknown) => void> };
@@ -43,4 +44,9 @@ test("다시 켠 뒤의 빈 칸은 「보낸 말 없음」 이라 단정하지 �
   expect(src.includes("아직 보낸 말 없음")).toBe(false);
   expect(src.includes(": NO_SENT_SINCE_OPEN;")).toBe(true);
   expect(NO_SENT_SINCE_OPEN).toBe("앱을 켠 뒤 여기서 보낸 말이 아직 없어요");
+});
+
+test("하얀 바탕: 밝은 바탕에서만 글자 대비를 올린다 — 어두운 바탕의 색은 그대로", () => {
+  expect([termMinContrast(WHITE_BG), termMinContrast("#f0f0f0"), termMinContrast(DEFAULT_BG), termMinContrast("#000000")]).toEqual([4.5, 4.5, 1, 1]);
+  expect([isLightBg(WHITE_BG), isLightBg(DEFAULT_BG)]).toEqual([true, false]);
 });

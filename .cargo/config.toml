@@ -27,4 +27,7 @@ RUST_MIN_STACK = { value = "4194304", force = false }
 # UCRT(api-ms-win-crt-*)는 Windows 10+ OS 동봉이라 정적화 대상이 아니어도 안전하지만,
 # crt-static 은 vcruntime·UCRT 를 함께 정적화한다(tier-1 지원 경로).
 [target.'cfg(all(windows, target_env = "msvc"))']
-rustflags = ["-C", "target-feature=+crt-static"]
+# ★(1.1.30 N12 · TICKET=cysr1130-vendpack-1230) 주 스레드 스택 8MiB — 윈도우 기본은 1MiB 라 깊은 호출에서 프로그램이 통째로 죽는다
+# (0xC00000FD · 우리 디버그 cys.exe 가 러너에서 실제로 넘쳤다 · windows-health 37543489313). 위 RUST_MIN_STACK 은 새로 만드는 스레드에만 듣는다.
+# 예약일 뿐이라 쓰지 않은 만큼 메모리를 먹지 않는다. 실렸는지는 scripts/win_stack_reserve.py 가 산출물 머리에서 잰다(windows-build).
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/STACK:8388608"]

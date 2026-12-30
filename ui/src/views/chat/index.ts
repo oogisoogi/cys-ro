@@ -457,7 +457,7 @@ export const chatView: ViewModule<ChatState, ChatCore> = {
       const outside = shownOutside(s.msgs, s.outside); // (1.1.29 · ㉣)
       if (s.msgs.length === 0 && s.stray.length === 0 && outside.length === 0 && s.autos.length === 0) log.append(empty);
       // (조각 3 고침 · 검증 지적 B) 어느 말에도 안 묶인 마스터 글은 시각순으로 사람 말 사이에 끼운다(사람 말들 뒤에 몰리지 않게).
-      const order = logOrder(s.msgs, [...s.stray, ...outside]);
+      const order = logOrder(s.msgs, [...outside, ...s.stray]); // 같은 시각이면 들어온 말이 답보다 먼저(뒤로 가면 답의 빠른 답 단추가 사라진다)
       const lastItem = order[order.length - 1];
       const liveM = liveMsg(s.msgs); // (TICKET=cysr-1118-ui ①) 진행 줄을 살아 있게 다는 말(가장 최근 · 답 기다림)
       for (const id of [...openProg]) if (!s.msgs.some((m) => m.id === id)) openProg.delete(id); // (codex 1R minor) 밀려난 말의 펼침 상태는 버린다(보관량 = 지금 말 수 이하)

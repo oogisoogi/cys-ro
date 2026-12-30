@@ -67,6 +67,8 @@ export interface Reply {
   at?: number;
   /** (1.1.29 · UI-1126 묶음 2 ㉣) 마스터 글이 아니라 대화 화면 밖(작업 화면·휴대폰 등)에서 들어온 말 — 가운데 한 줄로만 보인다 */
   outside?: true;
+  /** (㉣ · codex 1R) 그 기록의 조각들 — 내 말과 훅 안내가 한 기록으로 합쳐졌을 때 내 말을 알아본다 */
+  parts?: string[] | null;
 }
 
 /** (1.1.29 · ㉣) 기계가 넣은 글의 머리 — 이런 글은 「밖에서 들어온 말」 로 보이지 않는다(대괄호 표지·꺾쇠 꼬리표·세션 중계·대화 요약). */
@@ -76,11 +78,11 @@ export function outsideLine(r: Rec, afterResult: (uuid: string) => boolean, read
   if (r.role !== "user" || r.uuid === null || r.text === null || !r.text.trim() || MACHINE_HEAD.test(r.text)) return null;
   if (r.parent !== null && afterResult(r.parent)) return null;
   const t = r.ts === null ? NaN : Date.parse(r.ts);
-  return { uuid: r.uuid, text: r.text, at: Number.isNaN(t) ? readAt : t, outside: true };
+  return { uuid: r.uuid, text: r.text, at: Number.isNaN(t) ? readAt : t, outside: true, ...(r.parts?.length ? { parts: r.parts } : {}) };
 }
 /** (1.1.29 · ㉣) 지금 보일 줄 — 뒤늦게 이 화면 말과 짝지어졌거나, 같은 글의 말이 아직 짝을 기다리면 보이지 않는다(내 말을 남의 말이라 하지 않게). */
 export function shownOutside(msgs: readonly Msg[], outside: readonly Reply[]): Reply[] {
-  return outside.filter((o) => !msgs.some((m) => m.userUuid === o.uuid || (!m.userUuid && m.sentAt !== null && recordTextIs(o.text, wireText(m)))));
+  return outside.filter((o) => !msgs.some((m) => m.userUuid === o.uuid || (!m.userUuid && m.sentAt !== null && [o.text, ...(o.parts ?? [])].some((t) => recordTextIs(t, wireText(m))))));
 }
 export const OUTSIDE_LABEL = "대화 화면 밖에서 들어온 말";
 export function outsideText(text: string, max = 60): string {

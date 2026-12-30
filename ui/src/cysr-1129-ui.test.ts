@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { blockGhostClicks, GHOST_CLICK_MS } from "./ghostclick";
 import { isLightBg, termMinContrast, WHITE_BG, DEFAULT_BG } from "./theme";
 import { NO_SENT_SINCE_OPEN } from "./views/chat/empty";
+import { logOrder } from "./views/core";
 import { outsideLine, outsideText, shownOutside, type Msg, type Rec } from "./views/judge/msgstep";
 
 type Veil = { style: { cssText: string }; on: Record<string, (e: unknown) => void> };
@@ -64,7 +65,18 @@ test("㉣ 이 화면에서 보낸 말은 밖에서 들어온 말로 보이지 �
   expect(shownOutside([], o).length).toBe(1);
   expect(shownOutside([m({})], o).length).toBe(0);
   expect(shownOutside([m({ userUuid: "u1", step: "delivered" })], o).length).toBe(0);
+  const hook = [outsideLine(rec({ text: "주보 정리해 줘\n훅 안내", parts: ["주보 정리해 줘", "훅 안내"] }), () => false, 0)!];
+  expect(shownOutside([m({ step: "queued_hold" as Msg["step"] })], hook).length).toBe(0); // 훅 안내와 합쳐진 기록이어도 내 말
+  expect(shownOutside([], hook).length).toBe(1);
   expect(shownOutside([m({ userUuid: "u0", step: "replied" })], o).length).toBe(1); // 앞서 끝난 같은 글과는 다른 말
+});
+
+test("㉣ 시각이 같으면 들어온 말이 답보다 먼저 — 답이 맨 끝이라 빠른 답 단추가 남는다", () => {
+  const src = readFileSync(new URL("./views/chat/index.ts", import.meta.url), "utf8");
+  expect(src.includes("logOrder(s.msgs, [...outside, ...s.stray]);")).toBe(true);
+  const o = outsideLine(rec({ ts: null }), () => false, 9)!;
+  const order = logOrder([], [o, { uuid: "a", text: "⟪팀 제안⟫", at: 9 }]);
+  expect(order.map((x) => x.kind === "stray" && x.r.uuid)).toEqual(["u1", "a"]);
 });
 
 test("하얀 바탕: 밝은 바탕에서만 글자 대비를 올린다 — 어두운 바탕의 색은 그대로", () => {

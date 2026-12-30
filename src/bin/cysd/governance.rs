@@ -5505,10 +5505,35 @@ pub(crate) const AGY_ORIGIN_HUMAN: &str = "send_human";
 /// 큐 항목 출처 — 좌석 기동 줄 표지(`agent_launch`)가 붙은 queued 적재(배달 때 기계 입구 낱말 재판정).
 pub(crate) const AGY_ORIGIN_LAUNCH: &str = "send_agent_launch";
 
+/// ★1.1.30(TICKET=cysr1130-vendcore-1230 N3) 배달 바로 앞의 재판정 — 관문이 없던 판에서 큐에 섰거나 정비 보류에서 되살아난 느낌표 글을 뺀다
+/// (묘비 · 글 남기기 · `queue.dropped` 까지). 사람이 친 것(`AGY_ORIGIN_HUMAN`)과 인계 중인 것은 그대로. 에이전트 없는 창은 대상이 아니다.
+fn drop_shell_sign(daemon: &Daemon, s: &crate::state::Surface) {
+    if !crate::handlers::has_agent_prompt(s) {
+        return;
+    }
+    let in_flight: Vec<String> =
+        s.inject_reservation.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.ids.clone()).unwrap_or_default();
+    let bad = |e: &crate::state::QueueEntry| e.origin != AGY_ORIGIN_HUMAN && !in_flight.contains(&e.id) && cys::shell_sign::runs(&e.text);
+    let role = s.role.lock().unwrap().clone();
+    let dropped: Vec<crate::state::QueueEntry> = {
+        let mut q = s.pending_queue.lock().unwrap();
+        if !q.iter().any(bad) {
+            return;
+        }
+        let (drop, keep): (Vec<_>, Vec<_>) = q.drain(..).partition(bad);
+        q.extend(keep);
+        drop
+    };
+    record_active_drain(daemon, s.id, role.as_deref(), &dropped, cys::shell_sign::CODE);
+    daemon.bus.publish("queue.dropped", "queue", Some(s.id), crate::state::queue_dropped_payload(cys::shell_sign::CODE, &dropped, None));
+    daemon.persist_queue_state();
+}
+
 /// ★agy 좌석 문(r6 2회차 · ChatGPT F1) — 배달 직전 재판정. 문이 닫혀 있으면 ⑴ 닫힌 문의 agy 좌석(메타·생성 때 종류)으로 가는 항목 중
 /// 사람 자판 출처가 아닌 것 ⑵ 어느 좌석이든 agy 를 가리키는 좌석 기동 줄 항목을 큐에서 빼고, 배달 원장에 묘비(사유 `agy_consumer_policy`)와
 /// `queue.dropped` 이벤트를 남긴다. 문이 열려 있으면 아무것도 하지 않는다(파일 상태 1회 확인).
 pub(crate) fn drop_agy_door_closed(daemon: &Daemon, s: &crate::state::Surface) -> usize {
+    drop_shell_sign(daemon, s);
     if cys::agy_door::door_open() {
         return 0;
     }
@@ -7089,7 +7114,7 @@ fn sweep_parked_queues(daemon: &Arc<Daemon>) {
 
 /// ★1.1.30(TICKET=cysr1130-vendcore-1230 N4 ㉯) 10분을 넘긴 주차 글을 지우는 대신 **디스크 보존소**(`restored_queue`)로 옮긴다. 돌려주는 것 = 그래도
 /// 지울 글. 옮긴 뒤는 이미 있는 길이 맡는다: 디스크에 남음 · 같은 역할의 다음 좌석으로 넘김(`rehome_restored_queue`) · `cys queue list` 에 보임 ·
-/// 수명(넣은 때부터 하루)이 다하면 보낸 좌석에 알림. 세 입구(15초 치우기 · 다른 좌석이 주차할 때 · 역할을 이어받을 때)가 이 함수를 지난다.
+/// 수명(다른 기다리는 글과 같음 · 기본 6시간)이 다하면 보낸 좌석에 알림. 세 입구(15초 치우기 · 다른 좌석이 주차할 때 · 역할을 이어받을 때)가 이 함수를 지난다.
 ///
 /// 지우는 것(종전 그대로 · 글은 `dropped_text` 가 남김) = 사람이 닫은 역할(묘비) · 하루가 지난 글 · 데몬이 스스로 만든 알림 · 빈 글(Return 하나)과
 /// `/` 로 시작하는 글 — 뒤의 둘은 **늦게 들어가면 해롭다**(엉뚱한 초안을 제출 · 새 좌석의 기억을 비움).
@@ -7111,14 +7136,17 @@ pub(crate) fn keep_late_messages(
         now - e.enqueued_at < crate::state::PARKED_KEEP_MAX_SECS
             && !t.is_empty()
             && !t.starts_with('/')
+            && e.origin != AGY_ORIGIN_LAUNCH // 좌석 기동 줄 — 새 좌석에는 옛 줄이다
             && !own_notice.contains(&e.origin.as_str())
     });
     if late.is_empty() {
         return dead;
     }
     for e in late.iter_mut() {
-        e.text = format!("[늦게 전하는 글 · {} 에 온 것 · 지금도 맞는 일인지 보낸 쪽에 먼저 물어보세요]\n{}", local_hm(e.enqueued_at), e.text);
-        e.ttl_secs = Some(crate::state::PARKED_KEEP_MAX_SECS as u64);
+        if !e.text.starts_with(LATE_LABEL) {
+            e.text = format!("{LATE_LABEL} · {} 에 온 것 · 지금도 맞는 일인지 보낸 쪽에 먼저 물어보세요]\n{}", local_hm(e.enqueued_at), e.text);
+        }
+        e.paused_total_secs += daemon.teams.take_parked_credit(&e.id); // 팀이 멈춰 있던 만큼은 수명에서 뺀다(상속과 같은 셈)
     }
     {
         let mut rq = daemon.restored_queue.lock().unwrap();
@@ -7134,6 +7162,9 @@ pub(crate) fn keep_late_messages(
     daemon.persist_queue_state();
     dead
 }
+
+/// 늦은 글 머리표의 앞부분 — 두 번 붙이지 않는 표이기도 하다(옮긴 글이 새 좌석에서도 못 가고 다시 주차될 수 있다).
+const LATE_LABEL: &str = "[늦게 전하는 글";
 
 /// 이 알림의 큐 항목 표지 — 알림이 다시 기다리는 글이 되지 않게(위 `own_notice`).
 pub(crate) const LATE_NOTICE_ORIGIN: &str = "late-messages-notice";
@@ -7160,7 +7191,7 @@ fn tell_late_messages(daemon: &Arc<Daemon>, now: f64) {
             continue;
         };
         let text = format!(
-            "[기다리는 글] {role} 자리가 비어 있어 글 {}건이 기다리고 있어요(가장 오래된 것 {}분 전). 지우지 않았고, 그 자리가 다시 열리면 차례대로 들어가요(하루까지). \
+            "[기다리는 글] {role} 자리가 비어 있어 글 {}건이 기다리고 있어요(가장 오래된 것 {}분 전). 지우지 않았고, 그 자리가 다시 열리면 차례대로 들어가요. \
              보기 = cys queue list · 그 자리 열기 = cys launch-agent --role {role} / {} message(s) are waiting for \"{role}\", which has no seat.",
             rows.len(),
             ((now - oldest) / 60.0).max(0.0) as u64,
@@ -15879,7 +15910,7 @@ pub(crate) fn drain_active_except_inflight(
 /// (종료) 운영자가 명시로 비운 것이라 항목을 보존할 자리가 없다. 그래서 기록은 **최선 노력**이고
 /// 실패는 `delivery.record_failed` 로 드러난다(침묵 금지). 배치라 fsync 는 한 번이다.
 pub(crate) fn record_active_drain(
-    daemon: &Arc<Daemon>,
+    daemon: &Daemon,
     surface_id: u64,
     role: Option<&str>,
     dropped: &[crate::state::QueueEntry],
@@ -15888,7 +15919,10 @@ pub(crate) fn record_active_drain(
     if dropped.is_empty() {
         return true;
     }
-    crate::delivery::record_queue_tombstones_for(daemon, surface_id, role, dropped, reason, now_epoch())
+    // ★1.1.30(N4 ㉮) 어차피 지우는 길이다 — 글을 못 남겼어도 묘비는 종전처럼 적는다.
+    let now = now_epoch();
+    crate::delivery::record_queue_tombstones_for(daemon, surface_id, role, dropped, reason, now)
+        || crate::delivery::record_queue_tombstone_rows(daemon, surface_id, dropped, reason, now)
 }
 
 /// ★(0.14.31 · WP-5 M) 만료 큐 drain — 원장 묘비(사유 `reason`)를 남긴 항목만 폐기한다. surface

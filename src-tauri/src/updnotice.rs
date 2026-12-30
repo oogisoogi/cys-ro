@@ -55,6 +55,9 @@ pub const TEXT_INSTALLED_REVOKED: &str = "안전을 위해 새 판으로 바꿔 
 /// 📌18 좌석 0 상태 — 토스트가 아니라 창 안 고정 안내 1줄(닫기 단추 없음 · 상태가 풀리면 사라짐).
 pub const TEXT_SEATS_BLOCKED: &str =
     "자비스가 잠깐 쉬고 있어요. 처음 설치할 때 쓴 링크 한 줄을 다시 붙여 넣으시면 바로 다시 쓸 수 있어요.";
+/// ★1.1.30(TICKET=cysr1130-vendcore-1230 N2 ㉯) 새 판이 있는데 고쳐 쓰는 파일과 겹쳐 못 받고 있음 — 무엇 때문인지와 마스터에게 할 말 한 줄.
+pub const TEXT_PACK_HOLD: &str = "새 판이 나왔는데 아직 못 받고 있어요. 고쳐 쓰시는 파일이 새 판의 것과 겹쳐서예요. 지금 판은 그대로 쓰시면 돼요. \
+마스터에게 「새 판 받게 정리해 줘」라고 말해 주세요. / A new version is waiting because it overlaps with files you changed. Tell your master: \"clear the way for the new version\".";
 /// 토스트 제목(짧은 이름표 — 같은 규칙).
 pub const TITLE_OK: &str = "자비스 새 판";
 pub const TITLE_ROLLBACK_OK: &str = "자비스 판 안내";
@@ -99,6 +102,9 @@ pub struct Ack {
     pub last_notified_result_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback_failed_last_shown_at: Option<i64>,
+    /// ★1.1.30(N2 ㉯) 「못 받고 있음」 을 알린 가장 높은 판 번호 — 판마다 한 번.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_hold_seq: Option<u64>,
 }
 
 /// 보여 줄 토스트 1개(화면은 이 값을 텍스트 노드로만 그린다).
@@ -178,9 +184,49 @@ fn toast_for(kind: Kind, result_id: &str, last: &Value) -> Toast {
     Toast { toast_id, result_id: result_id.to_string(), title, body }
 }
 
+/// ★1.1.30(N2 ㉯) 사용자가 고친 파일과 겹쳐 못 받고 있는 판의 번호(지금 판보다 새것 가운데 가장 높은 것). 읽는 칸 = `state.json.failures` —
+/// 열쇠 `부품/채널/대상/판 번호` · 갈래 `human_wait`(맥 · 새 판을 풀어 본 자리) 또는 까닭 글에 `pack_plan_human`(윈도우 · 설치했다가 되돌린 자리).
+/// `last_defer` 를 쓰지 않는 까닭 = 다음 틱의 다른 보류가 덮고, 성공해도 남는다.
+fn held_seq(state: &Value, current: u64) -> Option<u64> {
+    let reason = cys::update::errors::ErrCode::PackPlanHuman.word();
+    state.get("failures")?.as_object()?.iter().filter_map(|(key, f)| {
+        let ours = f.get("class").and_then(Value::as_str) == Some("human_wait")
+            || f.get("detail").and_then(Value::as_str).is_some_and(|d| d.contains(reason));
+        let seq = key.rsplit('/').next()?.parse::<u64>().ok()?;
+        (ours && seq > current).then_some(seq)
+    }).max()
+}
+
+/// 결과 알림 id 의 앞부분 — 이 알림은 `last_result` 의 장부를 건드리지 않는다([`close`]).
+const HOLD_ID: &str = "hold-";
+
+fn plan_hold(state: &Value, ack: &Ack, current: u64) -> Plan {
+    match held_seq(state, current) {
+        Some(seq) if ack.last_hold_seq.is_none_or(|s| s < seq) => {
+            let next = Ack { last_hold_seq: Some(seq), ..ack.clone() };
+            let toast = Toast { toast_id: TOAST_ID_RESULT, result_id: format!("{HOLD_ID}{seq}"), title: TITLE_INSTALLED_REVOKED, body: TEXT_PACK_HOLD.into() };
+            Plan::Show { ack: next, toast }
+        }
+        _ => Plan::Nothing,
+    }
+}
+
 /// ①② 판정(순수). `state` = `state.json` 전체(읽지 못했으면 호출부가 판정하지 않는다) · `ack` = 앱 장부 · `now` = 유닉스 초.
 pub fn plan(state: &Value, ack: &Ack, now: i64) -> Plan {
-    plan_for_release(state, ack, now, cys::update::buildinfo::release_seq())
+    plan_with_hold(state, ack, now, cys::update::buildinfo::release_seq())
+}
+
+/// 결과 알림이 먼저이고, 알릴 결과가 없으면 「못 받고 있음」. 되돌린 까닭이 바로 그것이면 창을 하나로 합친다.
+fn plan_with_hold(state: &Value, ack: &Ack, now: i64, current: u64) -> Plan {
+    match plan_for_release(state, ack, now, current) {
+        Plan::Nothing => plan_hold(state, ack, current),
+        Plan::Show { mut ack, mut toast } if toast.body == TEXT_ROLLBACK_OK && held_seq(state, current).is_some() => {
+            ack.last_hold_seq = held_seq(state, current);
+            toast.body = format!("{TEXT_ROLLBACK_OK} {TEXT_PACK_HOLD}");
+            Plan::Show { ack, toast }
+        }
+        p => p,
+    }
 }
 
 fn plan_for_release(state: &Value, ack: &Ack, now: i64, current: u64) -> Plan {
@@ -237,6 +283,9 @@ fn plan_for_release(state: &Value, ack: &Ack, now: i64, current: u64) -> Plan {
 /// ④ — 표시가 끝난 결과를 닫는다(순수). 그 결과의 대기 표지만 지운다(다른 결과의 표지는 둔다).
 pub fn close(ack: &Ack, result_id: &str) -> Ack {
     let mut next = ack.clone();
+    if result_id.starts_with(HOLD_ID) {
+        return next; // 판 번호는 보여 주기 전에 이미 적었다
+    }
     next.last_notified_result_id = Some(result_id.to_string());
     if next.pending_notification.as_ref().map(|p| p.result_id == result_id).unwrap_or(false) {
         next.pending_notification = None;
@@ -786,12 +835,33 @@ mod tests {
         assert!(matches!(plan(&rb, &Ack::default(), 0), Plan::Show { toast, .. } if toast.body == TEXT_ROLLBACK_OK));
     }
 
+    /// ★1.1.30 N2 ㉯ 적색→녹색: 고친 파일과 겹쳐 못 받는 판을 판마다 한 번 말한다(앞 판 = 아무 말 없음). 이미 그 판이거나 까닭이 다르면 조용하다.
+    #[test]
+    fn a_held_new_version_is_told_once_per_release() {
+        let st = |class: &str, detail: &str, seq: u64| json!({"failures": {(format!("cysr/stable/mac-arm64/{seq}")): {"class": class, "count": 1, "next_at": 5, "detail": detail}}});
+        let Plan::Show { ack, toast } = plan_with_hold(&st("human_wait", "S2: pack_plan_human", 9), &Ack::default(), 0, 8) else { panic!("말이 없다") };
+        assert_eq!((toast.body.as_str(), toast.result_id.as_str()), (TEXT_PACK_HOLD, "hold-9"));
+        assert!(valid_result_id(&toast.result_id) && toast.body.contains("마스터에게") && toast.body.chars().count() <= 600);
+        assert_eq!(plan_with_hold(&st("human_wait", "", 9), &ack, 0, 8), Plan::Nothing, "같은 판을 두 번 말했다");
+        assert!(matches!(plan_with_hold(&st("human_wait", "", 10), &ack, 0, 8), Plan::Show { .. }), "더 새 판은 다시 말한다");
+        assert_eq!(plan_with_hold(&st("human_wait", "", 9), &Ack::default(), 0, 9), Plan::Nothing, "이미 그 판이다");
+        assert_eq!(plan_with_hold(&st("transient", "S2: rotate_failed", 9), &Ack::default(), 0, 8), Plan::Nothing, "다른 까닭");
+        let before = Ack { last_notified_result_id: Some("r1".into()), ..Ack::default() };
+        assert_eq!(close(&before, "hold-9"), before, "결과 알림의 장부를 덮으면 옛 결과가 다시 뜬다");
+        // 윈도우: 설치했다가 되돌린 자리 — 두 말을 한 창으로.
+        let mut win = st("permanent", "S9b: pack_plan_human", 9);
+        win["last_result"] = json!({"result_id": "r9", "kind": "rollback_ok", "release_seq": 9});
+        let Plan::Show { ack, toast } = plan_with_hold(&win, &Ack::default(), 0, 8) else { panic!("되돌림 알림이 없다") };
+        assert!(toast.body.starts_with(TEXT_ROLLBACK_OK) && toast.body.ends_with(TEXT_PACK_HOLD) && ack.last_hold_seq == Some(9));
+        assert_eq!(plan_with_hold(&win, &close(&ack, "r9"), 0, 8), Plan::Nothing, "닫은 뒤 또 말했다");
+    }
+
     /// 문구 표 — 위협·공포 낱말 0 · 한 문장(줄바꿈 0) · 설계 §3-12 표와 글자 그대로.
     #[test]
     fn notice_texts_are_plain_and_match_the_design_table() {
         let all = [
             TEXT_OK_WITH_VERSION, TEXT_OK, TEXT_ROLLBACK_OK, TEXT_ROLLBACK_FAILED, TEXT_INSTALLED_REVOKED, TEXT_SEATS_BLOCKED,
-            TITLE_OK, TITLE_ROLLBACK_OK, TITLE_ROLLBACK_FAILED, TITLE_INSTALLED_REVOKED, NOTES_LEAD,
+            TITLE_OK, TITLE_ROLLBACK_OK, TITLE_ROLLBACK_FAILED, TITLE_INSTALLED_REVOKED, NOTES_LEAD, TEXT_PACK_HOLD,
         ];
         for t in all {
             for w in BANNED_WORDS {

@@ -474,6 +474,18 @@ pub fn record_queue_tombstones_for(
         );
         return false;
     }
+    record_queue_tombstone_rows(daemon, surface_id, entries, reason, at)
+}
+
+/// 묘비 줄만(글 남기기 없음) — 위 함수의 뒤 절반이고, 글을 못 남겼어도 어차피 지우는 길(`governance::record_active_drain`)이 따로 부른다.
+pub(crate) fn record_queue_tombstone_rows(
+    daemon: &crate::state::Daemon,
+    surface_id: u64,
+    entries: &[crate::state::QueueEntry],
+    reason: &str,
+    at: f64,
+) -> bool {
+    let p = ledger_path(&daemon.socket_path);
     let dir_sync_capable = p.parent().map(dir_sync_supported).unwrap_or(false);
     let recs: Vec<Value> = entries
         .iter()

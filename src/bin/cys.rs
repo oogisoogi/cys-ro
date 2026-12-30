@@ -27278,6 +27278,72 @@ fn cycle_save_verified(
     })
 }
 
+/// ★1.1.30(TICKET=cysr1130-vendcore-1230 N11) 저장 글이 반 넘게 줄었으면 기억을 비우지 않는다. 위 [`cycle_save_verified`] 는 「바뀌었는가」 만
+/// 보므로, 덮어쓰기나 반쯤 쓴 저장도 통과해 그 좌석의 작업 기억이 되돌릴 수 없이 사라졌다.
+///
+/// 앞 크기 = **이번 순환을 시작할 때**의 크기. 오래가는 기억은 두지 않는다 — 좌석 이름은 되쓰이고 할 일 글은 일감마다 새로 쓰여 정상으로 줄어든다.
+/// 거절했을 때만 그 앞 크기와 거절 수를 적어 두고(다음 시도가 잘린 크기를 기준으로 삼지 않게), 통과하거나 비우면 지운다.
+/// 갇히지 않게: 거절은 [`CYCLE_SHRANK_MAX`] 번까지. 그 뒤에는 저장 앞 사본의 자리를 부서장에게 알리고 비운다(사람 손 0).
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct CycleShort {
+    refusals: u32,
+    was: std::collections::BTreeMap<String, u64>,
+}
+
+const CYCLE_SHRANK_MAX: u32 = 2;
+/// 까닭 글의 표지 — 데몬의 접수 판정(`cycle_jobs::SAVE_SHRANK_TAG`)이 같은 글자로 「다시 맡겨도 됨」 을 안다.
+const CYCLE_SHRANK_TAG: &str = "save-shrank";
+/// 일부러 줄였다고 좌석이 파일에 적는 줄.
+const CYCLE_SHRANK_OK_LINE: &str = "<!-- 일부러 줄임 -->";
+
+/// 이 순환에서 크기를 볼 파일 = 그 좌석이 쓰는 것만(남의 파일이 줄어서 막히지 않게). `--save-file` 로 준 목록은 그대로.
+fn cycle_own_files(role: &str, role_todo: &str, files: &[String], given: bool) -> Vec<String> {
+    let name = |f: &String| std::path::Path::new(f).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    files.iter().filter(|f| given || name(f) == role_todo || (role == "master" && name(f) == "SESSION_STATE.md")).cloned().collect()
+}
+
+/// 저장 앞 크기(없는 파일 = 0). 앞선 거절의 기록이 있으면 큰 쪽.
+fn cycle_sizes_before(own: &[String], short: &CycleShort) -> std::collections::BTreeMap<String, u64> {
+    own.iter()
+        .map(|f| {
+            let now = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
+            (f.clone(), now.max(short.was.get(f).copied().unwrap_or(0)))
+        })
+        .collect()
+}
+
+/// 반 넘게 줄어든 첫 파일 — (경로, 앞 크기, 지금 크기). 작은 파일(1KB 안팎)의 오르내림은 보지 않는다.
+/// 줄어든 것이 아닌 경우 = 그 줄([`CYCLE_SHRANK_OK_LINE`])이 있음 · 옛 글을 곁이나 `archive/` 로 옮긴 사본이 `since` 뒤에 생김.
+fn cycle_save_shrank(before: &std::collections::BTreeMap<String, u64>, since: std::time::SystemTime) -> Option<(String, u64, u64)> {
+    before.iter().find_map(|(f, &was)| {
+        let path = std::path::Path::new(f);
+        let bytes = std::fs::read(path).unwrap_or_default();
+        let now = bytes.len() as u64;
+        if now * 2 + 1024 >= was || String::from_utf8_lossy(&bytes).contains(CYCLE_SHRANK_OK_LINE) {
+            return None;
+        }
+        let name = path.file_name()?.to_string_lossy().into_owned();
+        let stem = path.file_stem()?.to_string_lossy().into_owned();
+        let moved = |dir: &std::path::Path| {
+            std::fs::read_dir(dir).is_ok_and(|d| {
+                d.flatten().any(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    n != name
+                        && n.contains(&stem)
+                        && e.metadata().is_ok_and(|m| m.len() * 2 >= was && m.modified().is_ok_and(|t| t >= since))
+                })
+            })
+        };
+        let dir = path.parent()?;
+        (!moved(dir) && !moved(&dir.join("archive"))).then(|| (f.clone(), was, now))
+    })
+}
+
+/// 저장 앞 사본의 자리(역할마다 한 벌 · 다음 순환이 덮음).
+fn cycle_before_copy(state: &std::path::Path, role_todo: &str, i: usize) -> std::path::PathBuf {
+    state.join(format!("cycle-before.{}.{i}.md", role_todo.trim_end_matches(".md")))
+}
+
 /// cycle 2단계(저장 검증)의 진로 — `--force-no-verify` 의 실효 의미를 타입으로 고정한다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CycleVerifyPlan {
@@ -28337,7 +28403,8 @@ fn run_cycle_agent(
         //   ★(master#e39700e4) CYS_CYCLE_GATE=0 이면 역할 전용 목록도 쓰지 않는다(1.1.23 그대로) — cso 복원이 <cwd>/_round/SESSION_STATE.md 를 읽어서
         //   (아래 resume 줄 `let ss = if role.starts_with("cso") … cwd_round.join("SESSION_STATE.md")`) 깃발 0 에서 그 파일을 저장 검사에서 빼면 해가 없다고 할 수 없다.
         let role_files = role_save_files(&role_name, &pack_round, role_save_master_enabled()).filter(|_| cycle_gate_enabled_cli());
-        let files: Vec<String> = if !save_files.is_empty() {
+        let given = !save_files.is_empty();
+        let files: Vec<String> = if given {
             save_files
         } else if let Some(v) = role_files {
             v
@@ -28394,6 +28461,18 @@ fn run_cycle_agent(
             .iter()
             .map(|f| (f.clone(), sha256_file(f)))
             .collect();
+        // ★1.1.30(N11) 저장 앞 크기와 사본 — 앞선 거절이 있었으면 그때의 앞 크기와 사본을 그대로 쓴다(잘린 것으로 덮지 않음).
+        let state_dir = cys::pack::pack_dir().join("state");
+        let short_path = state_dir.join(format!("cycle-short.{role_todo}.json"));
+        let mut short: CycleShort = std::fs::read(&short_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let own = cycle_own_files(&role_name, &role_todo, &files, given);
+        let before = cycle_sizes_before(&own, &short);
+        if short.refusals == 0 {
+            let _ = std::fs::create_dir_all(&state_dir);
+            for (i, f) in own.iter().enumerate() {
+                let _ = std::fs::copy(f, cycle_before_copy(&state_dir, &role_todo, i)); // 없으면 만들 것도 없다
+            }
+        }
 
         // 0) [결재 6 ⓑ] 호출자==검증자 사전검사 — 저장 지시(첫 쓰기) 주입 **전**.
         if let Some(v) = &verifier {
@@ -28575,6 +28654,38 @@ fn run_cycle_agent(
             "clear 직전",
             true,
         )?;
+        // ★1.1.30(N11) 저장 턴까지 끝난 뒤 · 비우기 앞의 마지막 확인. `--force-no-verify` 는 이것도 건너뛴다(비상 탈출구의 뜻 그대로).
+        let shrank = if force_no_verify { None } else { cycle_save_shrank(&before, start_time) };
+        if let Some((f, was, now)) = shrank {
+            let copy = own.iter().position(|o| *o == f).map(|i| cycle_before_copy(&state_dir, &role_todo, i).display().to_string()).unwrap_or_default();
+            let tell_head = |text: String| {
+                let head = request("system.resolve_role", json!({"role": "master"})).ok().and_then(|r| r["surface_id"].as_u64());
+                if let Some(h) = head.filter(|h| *h != sid) {
+                    let _ = request("surface.send_text", json!({"surface_id": h, "text": text, "queued": true}));
+                }
+            };
+            short.refusals += 1;
+            if short.refusals <= CYCLE_SHRANK_MAX {
+                short.was = before;
+                if let Err(e) = cys::atomic_write_json(&short_path, &short) {
+                    eprintln!("[cycle] {} 기록 실패: {e}", short_path.display());
+                }
+                let what = format!("{role_name} 의 저장 글이 반 넘게 줄어({was} → {now}바이트) 기억을 비우지 않았어요: {f}");
+                let _ = inject_text_opts(
+                    sid,
+                    &format!(
+                        "[순환 멈춤] {what} · 빠진 내용을 다시 저장하세요(저장 앞의 사본 = {copy}). 일부러 줄인 것이면 그 파일에 {CYCLE_SHRANK_OK_LINE} 한 줄을 적으세요. / \
+                         The saved file lost more than half of its text, so nothing was cleared: save the missing part again."
+                    ),
+                    true,
+                );
+                tell_head(format!("[순환 멈춤] {what} · 그 좌석에 다시 저장하라고 알렸어요. 순환은 다시 맡기면 됩니다. / Not cleared: the save of {role_name} lost more than half of its text."));
+                return Err(format!("{CYCLE_TARGET_BUSY_TOKEN} {CYCLE_SHRANK_TAG}: {what} (clear 송신 0건 · 다시 저장된 뒤 재시도)"));
+            }
+            eprintln!("[cycle] ⚠ {CYCLE_SHRANK_TAG}: {f} {was} → {now} — 두 번 거절했으므로 비운다(사본 {copy})");
+            tell_head(format!("[순환] {role_name} 의 저장 글이 두 번 다 짧아서({was} → {now}바이트) 그대로 비웠어요. 저장 앞의 글은 여기 있어요: {copy} / Cleared after two short saves; the text before is kept there."));
+        }
+        let _ = std::fs::remove_file(&short_path);
         // 사용자 문안 또는 실경로 기본값을 clear 클로저 전에 한 번만 확정한다.
         let resume_text = resume_text.unwrap_or_else(|| {
             default_resume_text(&role_name, &cwd_round, &pack_round, &role_todo, &|p| p.exists())

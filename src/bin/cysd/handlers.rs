@@ -326,12 +326,21 @@ pub(crate) fn agy_door_blocks_auto_send(surface: &crate::state::Surface, params:
             && cys::agy_door::launch_refusal("", Some(text)).is_some())
 }
 
+/// 이 창에 에이전트의 입력칸이 있는가 — 등록된 에이전트 좌석이거나, 사람이 셸에서 직접 켠 에이전트가 관측된 창(등록은 없다).
+pub(crate) fn has_agent_prompt(surface: &crate::state::Surface) -> bool {
+    !surface.exited.load(Ordering::Relaxed)
+        && (surface.seat_agent_cache.load(Ordering::Relaxed)
+            || (surface.agent_meta.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                && !surface.agent_exit_notified.load(Ordering::Relaxed)
+                && governance::SeatState::from_u8(surface.seat_cache.load(Ordering::Relaxed)) != governance::SeatState::Empty))
+}
+
 /// ★1.1.30(TICKET=cysr1130-vendcore-1230 N3) 느낌표로 시작하는 글을 이 좌석에 넣지 말아야 하는가(글 모양은 부른 쪽이 이미 봄).
 /// 대상 = 에이전트가 앉은 좌석뿐(맨 셸에서는 `!` 가 그 셸의 글자다). 사람이 친 것은 그대로 둔다 = `human` 표시 ∧ (앱의 표 ∨ 좌석 밖에서
 /// 부름 ∨ 부른 쪽을 못 가리는 OS). 좌석이 `human` 을 스스로 실어도 좌석으로 판정되면 통하지 않는다.
 fn shell_sign_refused(daemon: &Daemon, surface: &Arc<crate::state::Surface>, params: &Value, caller_pid: Option<u32>) -> bool {
     use crate::caller_session::CallerClass;
-    if !crate::alert_route::seat_is_agent_backed(surface) {
+    if !has_agent_prompt(surface) {
         return false;
     }
     let human = params.get("human").and_then(|v| v.as_bool()).unwrap_or(false);

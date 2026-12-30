@@ -9337,7 +9337,6 @@ impl Daemon {
                             park_queue_for_role(&daemon, role, surf.id, dropped);
                         // ★agy r1 ⑴: 게으른 만기 회수분을 **사유를 달아** 발행한다(종전엔 retain 이
                         //   조용히 지웠다 — 무음 유실). 락은 이미 해제된 뒤다.
-                        daemon.persist_queue_state(); // ★1.1.30(N4) 주차분을 디스크에 확정
                         for (ex_role, ex_from, ex_entries) in &expired {
                             crate::governance::drop_parked_expired(&daemon, ex_role, *ex_from, *ex_from, ex_entries);
                         }
@@ -9356,6 +9355,7 @@ impl Daemon {
                                 queue_dropped_payload("parked_overflow", &evicted, None),
                             );
                         }
+                        daemon.persist_queue_state(); // ★1.1.30(N4) 주차분을 디스크에 확정 — 지우는 글을 파일에 남긴 **뒤**(앞이면 그 사이 꺼질 때 기록 없이 사라진다)
                         if !parked.is_empty() {
                             daemon.bus.publish(
                                 "queue.parked",

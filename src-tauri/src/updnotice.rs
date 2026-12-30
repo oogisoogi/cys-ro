@@ -218,10 +218,14 @@ pub fn plan(state: &Value, ack: &Ack, now: i64) -> Plan {
 
 /// 결과 알림이 먼저이고, 알릴 결과가 없으면 「못 받고 있음」. 되돌린 까닭이 바로 그것이면 창을 하나로 합친다.
 fn plan_with_hold(state: &Value, ack: &Ack, now: i64, current: u64) -> Plan {
+    // 되돌린 판이 바로 그 판이고 아직 안 알렸을 때만(그 창을 닫기 앞에 다시 보여 줄 때는 같은 글로).
+    let held = held_seq(state, current).filter(|s| {
+        state["last_result"]["release_seq"].as_u64() == Some(*s) && (ack.last_hold_seq.is_none_or(|l| l < *s) || ack.pending_notification.is_some())
+    });
     match plan_for_release(state, ack, now, current) {
         Plan::Nothing => plan_hold(state, ack, current),
-        Plan::Show { mut ack, mut toast } if toast.body == TEXT_ROLLBACK_OK && held_seq(state, current).is_some() => {
-            ack.last_hold_seq = held_seq(state, current);
+        Plan::Show { mut ack, mut toast } if toast.body == TEXT_ROLLBACK_OK && held.is_some() => {
+            ack.last_hold_seq = held;
             toast.body = format!("{TEXT_ROLLBACK_OK} {TEXT_PACK_HOLD}");
             Plan::Show { ack, toast }
         }
@@ -854,6 +858,9 @@ mod tests {
         let Plan::Show { ack, toast } = plan_with_hold(&win, &Ack::default(), 0, 8) else { panic!("되돌림 알림이 없다") };
         assert!(toast.body.starts_with(TEXT_ROLLBACK_OK) && toast.body.ends_with(TEXT_PACK_HOLD) && ack.last_hold_seq == Some(9));
         assert_eq!(plan_with_hold(&win, &close(&ack, "r9"), 0, 8), Plan::Nothing, "닫은 뒤 또 말했다");
+        // 다른 판(10)을 다른 까닭으로 되돌렸으면 9 의 까닭을 붙이지 않는다.
+        win["last_result"] = json!({"result_id": "r10", "kind": "rollback_ok", "release_seq": 10});
+        assert!(matches!(plan_with_hold(&win, &close(&ack, "r9"), 0, 8), Plan::Show { toast, .. } if toast.body == TEXT_ROLLBACK_OK), "딴 판의 까닭을 붙였다");
     }
 
     /// 문구 표 — 위협·공포 낱말 0 · 한 문장(줄바꿈 0) · 설계 §3-12 표와 글자 그대로.

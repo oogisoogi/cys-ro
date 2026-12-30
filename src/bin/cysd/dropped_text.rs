@@ -39,7 +39,8 @@ pub fn scrub(text: &str) -> String {
     let pats = PATS.get_or_init(|| {
         [
             r"-----BEGIN[A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END[A-Z ]*PRIVATE KEY-----|$)",
-            r"(?i)[a-z0-9_.-]*(api[_-]?key|secret|token|passwd|password|비밀번호|암호)[a-z0-9_]*[\x22']?\s*[:=]\s*\S+",
+            // 값이 따옴표로 묶였으면 닫는 따옴표까지(안 닫혔으면 줄 끝까지) — 빈칸이 든 비밀번호의 뒤쪽이 남지 않게. `\"` 는 글 속에 옮겨 적은 JSON.
+            r"(?i)[a-z0-9_.-]*(api[_-]?key|secret|token|passwd|password|비밀번호|암호)[a-z0-9_]*\\?[\x22']?\s*[:=]\s*(\\\x22[^\n]*?(\\\x22|\n|$)|\x22(\\.|[^\x22\\\n])*\x22?|'(\\.|[^'\\\n])*'?|“[^”\n]*”?|‘[^’\n]*’?|`[^`\n]*`?|\S+)",
             r"\bsk-[A-Za-z0-9_-]{8,}",
             r"\bgh[pousr]_[A-Za-z0-9]{16,}",
             r"\bgithub_pat_[A-Za-z0-9_]{16,}",

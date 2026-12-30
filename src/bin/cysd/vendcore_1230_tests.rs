@@ -157,6 +157,15 @@ fn vc1230_n4_secrets_are_hidden_and_plain_text_is_not() {
             assert!(!out.contains(part), "{s} → {out}");
         }
     }
+    // 빈칸이 든 비밀번호 — 뒤쪽 낱말도 남지 않고, 따옴표 밖의 글은 남는다.
+    for q in [("\"", "\""), ("'", "'"), ("“", "”"), ("`", "`"), ("\\\"", "\\\"")] {
+        let out = scrub(&format!("앞 {}{}correct horse battery{} 뒤", j("pass", "word: "), q.0, q.1));
+        assert!(!out.contains("horse") && !out.contains("battery") && out.starts_with("앞") && out.ends_with("뒤"), "{q:?} → {out}");
+    }
+    let out = scrub(&format!("{}\"correct horse battery\n다음 줄", j("비밀", "번호 = ")));
+    assert!(!out.contains("battery") && out.contains("다음 줄"), "안 닫힌 따옴표: {out}");
+    let out = scrub(&format!("{{\"{}\": \"correct horse\", \"n\": 1}}", j("pass", "word")));
+    assert!(!out.contains("horse") && out.contains("\"n\": 1"), "{out}");
     let plain = "~/axdev/a.md 를 읽고 19d4fa8d8c6ea32494 를 확인하세요. https://example.com/x?y=1 · 3:00 시작";
     assert_eq!(scrub(plain), plain);
 }
@@ -250,5 +259,39 @@ fn vc1230_n4_an_expired_message_leaves_the_disk_with_nobody_to_tell() {
     crate::governance::sweep_parked_queues(&d);
     assert!(!disk().contains(&ids[0]), "지운 글이 디스크에 남았다");
     assert!(kept_text(&d, "worker-4").contains("아무도 없는 곳의 글"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// N4(codex 1R 막음 1): 디스크에 적는 부름은 살아 있는 글을 옮긴 뒤 · 지우는 글을 남긴 뒤에 선다(가운데서 꺼지면 되살릴 수 없으므로 차례를 글자로 못박는다).
+#[test]
+fn vc1230_n4_the_disk_is_written_only_after_every_message_has_a_place() {
+    let body = |src: &'static str, head: &str| { let b = &src[src.find(head).expect("함수")..]; &b[..b.find("\n}\n").expect("끝")] };
+    let inherit = body(include_str!("handlers.rs"), "\nfn inherit_parked_queue(");
+    let moved = inherit.find("nq.push_back(entry);").expect("옮기는 자리");
+    let empty = inherit.find("if pq.entries.is_empty() {").expect("산 글 0 갈래");
+    let calls: Vec<usize> = inherit.match_indices("drop_parked_expired(").map(|(i, _)| i).collect();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0] > empty && inherit[empty..calls[0]].lines().count() <= 2, "산 글이 있는데 먼저 지운다");
+    assert!(calls[1] > moved, "산 글을 옮기기 앞에 디스크에 적는다");
+    let state = include_str!("state.rs");
+    let exit = &state[state.find("            let exiting_role = surf.role.lock().unwrap().clone();").expect("좌석이 꺼진 자리")..];
+    let exit = &exit[..exit.find("            crate::governance::discard_expired_queue(&daemon, &surf, \"expired\");").expect("다음 걸음")];
+    let at = |n: &str| exit.find(n).expect("부르는 자리");
+    assert!(at("daemon.persist_queue_state();") > at("drop_parked_expired(") && at("daemon.persist_queue_state();") > at("\"parked_overflow\");"), "글을 남기기 앞에 디스크에서 뺀다");
+}
+
+/// N4: 산 글과 만기 글이 섞인 주차분을 이어받으면 산 글만 새 좌석에 서고, 디스크에도 그 글이 있다.
+#[test]
+fn vc1230_n4_a_mixed_batch_keeps_the_living_message() {
+    let (d, dir) = daemon("n4mix");
+    let old = park(&d, "worker-4", &[("늙은 글", "send")], 700.0);
+    let fresh = d.next_queue_entry("방금 온 글".into(), None, "send");
+    d.parked_queues.lock().unwrap().get_mut("worker-4").unwrap().entries.push(fresh.clone());
+    let r = call(&d, "surface.create", json!({"cmd": "sleep 30", "role": "worker-4"}));
+    let n = d.get_surface(r["result"]["surface_id"].as_u64().unwrap_or_else(|| panic!("{r}"))).unwrap();
+    assert!(waiting(&n).contains(&"방금 온 글".to_string()) && !waiting(&n).contains(&"늙은 글".to_string()), "{:?}", waiting(&n));
+    let disk = std::fs::read_to_string(crate::state::state_dir(&d.socket_path).join("queue-state.json")).unwrap();
+    assert!(disk.contains(&fresh.id) && !disk.contains(&old[0]), "{disk}");
+    assert!(kept_text(&d, "worker-4").contains("늙은 글"));
     let _ = std::fs::remove_dir_all(&dir);
 }

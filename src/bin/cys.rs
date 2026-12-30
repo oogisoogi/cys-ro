@@ -27313,8 +27313,9 @@ fn cycle_sizes_before(own: &[String], short: &CycleShort) -> std::collections::B
 }
 
 /// 반 넘게 줄어든 첫 파일 — (경로, 앞 크기, 지금 크기). 작은 파일(1KB 안팎)의 오르내림은 보지 않는다.
-/// 줄어든 것이 아닌 경우 = 그 줄([`CYCLE_SHRANK_OK_LINE`])이 있음 · 옛 글을 곁이나 `archive/` 로 옮긴 사본이 `since` 뒤에 생김.
-fn cycle_save_shrank(before: &std::collections::BTreeMap<String, u64>, since: std::time::SystemTime) -> Option<(String, u64, u64)> {
+/// 줄어든 것이 아닌 경우 = 그 줄([`CYCLE_SHRANK_OK_LINE`])이 있음 · 옛 글이 곁이나 `archive/` 의 다른 파일에 있음(저장 앞 사본 `kept` 의 줄이 반 넘게 들어 있음).
+/// 시각이 아니라 내용으로 본다 — 이름만 옮긴 보관은 고친 때가 그대로이고, 이름이 비슷한 딴 일감의 파일은 방금 고쳐졌어도 사본이 아니다(codex 1R).
+fn cycle_save_shrank(before: &std::collections::BTreeMap<String, u64>, kept: &dyn Fn(&str) -> std::path::PathBuf) -> Option<(String, u64, u64)> {
     before.iter().find_map(|(f, &was)| {
         let path = std::path::Path::new(f);
         let bytes = std::fs::read(path).unwrap_or_default();
@@ -27324,19 +27325,35 @@ fn cycle_save_shrank(before: &std::collections::BTreeMap<String, u64>, since: st
         }
         let name = path.file_name()?.to_string_lossy().into_owned();
         let stem = path.file_stem()?.to_string_lossy().into_owned();
+        let old = std::fs::read(kept(f)).unwrap_or_default();
+        let old = String::from_utf8_lossy(&old).into_owned();
+        let lines: std::collections::HashSet<&str> = old.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let holds = |p: &std::path::Path| {
+            let b = std::fs::read(p).unwrap_or_default();
+            let t = String::from_utf8_lossy(&b).into_owned();
+            let has: std::collections::HashSet<&str> = t.lines().map(str::trim).collect();
+            !lines.is_empty() && lines.iter().filter(|l| has.contains(*l)).count() * 2 > lines.len()
+        };
         let moved = |dir: &std::path::Path| {
             std::fs::read_dir(dir).is_ok_and(|d| {
                 d.flatten().any(|e| {
                     let n = e.file_name().to_string_lossy().into_owned();
                     n != name
                         && n.contains(&stem)
-                        && e.metadata().is_ok_and(|m| m.len() * 2 >= was && m.modified().is_ok_and(|t| t >= since))
+                        && e.metadata().is_ok_and(|m| m.is_file() && m.len() * 2 >= was)
+                        && holds(&e.path())
                 })
             })
         };
         let dir = path.parent()?;
         (!moved(dir) && !moved(&dir.join("archive"))).then(|| (f.clone(), was, now))
     })
+}
+
+/// 줄어든 저장을 또 거절하는가 — 두 번까지. 저장 앞의 글을 담은 사본이 없으면 그 뒤에도 비우지 않는다(비우면 글이 어디에도 없다 · 좌석은 다시 저장하거나
+/// [`CYCLE_SHRANK_OK_LINE`] 을 적어 스스로 푼다).
+fn cycle_shrank_refuse(refusals: u32, copy: &std::path::Path, was: u64) -> bool {
+    refusals <= CYCLE_SHRANK_MAX || !std::fs::metadata(copy).is_ok_and(|m| m.len() * 2 >= was)
 }
 
 /// 저장 앞 사본의 자리(역할마다 한 벌 · 다음 순환이 덮음).
@@ -28470,7 +28487,9 @@ fn run_cycle_agent(
         if short.refusals == 0 {
             let _ = std::fs::create_dir_all(&state_dir);
             for (i, f) in own.iter().enumerate() {
-                let _ = std::fs::copy(f, cycle_before_copy(&state_dir, &role_todo, i)); // 없으면 만들 것도 없다
+                let to = cycle_before_copy(&state_dir, &role_todo, i);
+                let _ = std::fs::remove_file(&to); // 못 베꼈을 때 지난 순환의 사본을 이번 것으로 읽지 않게
+                let _ = std::fs::copy(f, &to); // 없으면 만들 것도 없다
             }
         }
 
@@ -28655,9 +28674,11 @@ fn run_cycle_agent(
             true,
         )?;
         // ★1.1.30(N11) 저장 턴까지 끝난 뒤 · 비우기 앞의 마지막 확인. `--force-no-verify` 는 이것도 건너뛴다(비상 탈출구의 뜻 그대로).
-        let shrank = if force_no_verify { None } else { cycle_save_shrank(&before, start_time) };
+        let kept = |f: &str| own.iter().position(|o| o == f).map(|i| cycle_before_copy(&state_dir, &role_todo, i)).unwrap_or_default();
+        let shrank = if force_no_verify { None } else { cycle_save_shrank(&before, &kept) };
         if let Some((f, was, now)) = shrank {
-            let copy = own.iter().position(|o| *o == f).map(|i| cycle_before_copy(&state_dir, &role_todo, i).display().to_string()).unwrap_or_default();
+            let copy_path = kept(&f);
+            let copy = if copy_path.is_file() { copy_path.display().to_string() } else { "만들지 못함".into() };
             let tell_head = |text: String| {
                 let head = request("system.resolve_role", json!({"role": "master"})).ok().and_then(|r| r["surface_id"].as_u64());
                 if let Some(h) = head.filter(|h| *h != sid) {
@@ -28665,7 +28686,7 @@ fn run_cycle_agent(
                 }
             };
             short.refusals += 1;
-            if short.refusals <= CYCLE_SHRANK_MAX {
+            if cycle_shrank_refuse(short.refusals, &copy_path, was) {
                 short.was = before;
                 if let Err(e) = cys::atomic_write_json(&short_path, &short) {
                     eprintln!("[cycle] {} 기록 실패: {e}", short_path.display());
@@ -50395,6 +50416,9 @@ Check the spelling of the name, or if a path was included, verify that the path 
         let path = f.to_string_lossy().into_owned();
         let long = "- [ ] 할 일 한 줄\n".repeat(600);
         let start = std::time::SystemTime::now() - std::time::Duration::from_secs(2);
+        let copy = dir.join("before.md");
+        std::fs::write(&copy, &long).unwrap();
+        let kept = |_: &str| copy.clone();
         let reset = || std::fs::write(&f, &long).unwrap();
         reset();
         let own = vec![path.clone()];
@@ -50402,30 +50426,43 @@ Check the spelling of the name, or if a path was included, verify that the path 
         let baseline = vec![(path.clone(), sha256_file(&path))];
         std::fs::write(&f, "- [ ] 반쯤 쓰다 끊긴 저장\n").unwrap();
         assert!(cycle_save_verified(&baseline, start), "앞 판의 관문은 이것을 통과시킨다(그래서 비워졌다)");
-        let (g, was, now) = cycle_save_shrank(&before, start).expect("반 넘게 줄었는데 비운다");
+        let (g, was, now) = cycle_save_shrank(&before, &kept).expect("반 넘게 줄었는데 비운다");
         assert!(g == path && was == long.len() as u64 && now < 100);
         // 거절을 적은 뒤의 다음 시도 = 잘린 크기가 아니라 앞 크기가 기준이다.
         let short = CycleShort { refusals: 1, was: before.clone() };
-        assert!(cycle_save_shrank(&cycle_sizes_before(&own, &short), start).is_some(), "두 번째 시도가 잘린 크기를 기준으로 삼았다");
+        assert!(cycle_save_shrank(&cycle_sizes_before(&own, &short), &kept).is_some(), "두 번째 시도가 잘린 크기를 기준으로 삼았다");
         // 지나가는 넷: 되돌려 저장 · 일부러 줄였다는 줄 · 옛 글을 곁이나 archive/ 로 옮김 · 조금 줄어듦.
         reset();
-        assert!(cycle_save_shrank(&before, start).is_none());
+        assert!(cycle_save_shrank(&before, &kept).is_none());
         std::fs::write(&f, format!("{CYCLE_SHRANK_OK_LINE}\n새 일감\n")).unwrap();
-        assert!(cycle_save_shrank(&before, start).is_none());
+        assert!(cycle_save_shrank(&before, &kept).is_none());
         for copy in [dir.join("archive_WORKER_TODO.md"), dir.join("archive/WORKER_TODO.1230.md")] {
             std::fs::write(&f, "새 일감\n").unwrap();
-            assert!(cycle_save_shrank(&before, start).is_some());
+            assert!(cycle_save_shrank(&before, &kept).is_some());
             std::fs::write(&copy, &long).unwrap();
-            assert!(cycle_save_shrank(&before, start).is_none(), "{copy:?}");
+            assert!(cycle_save_shrank(&before, &kept).is_none(), "{copy:?}");
             std::fs::remove_file(&copy).unwrap();
         }
+        // 이름만 옮긴 보관(고친 때가 옛날 그대로)도 지나가고, 이름이 비슷한 딴 일감의 큰 파일은 사본으로 치지 않는다.
+        let away = dir.join("archive/WORKER_TODO.old.md");
+        reset();
+        std::fs::File::options().write(true).open(&f).unwrap().set_modified(start - std::time::Duration::from_secs(86_400)).unwrap();
+        std::fs::rename(&f, &away).unwrap();
+        std::fs::write(&f, "새 일감\n").unwrap();
+        assert!(cycle_save_shrank(&before, &kept).is_none(), "이름만 옮긴 보관을 거절했다");
+        std::fs::write(&away, "딴 일감의 줄\n".repeat(900)).unwrap();
+        assert!(cycle_save_shrank(&before, &kept).is_some(), "딴 일감의 파일을 사본으로 쳤다");
+        std::fs::remove_file(&away).unwrap();
+        // 두 번 뒤에는 비우되, 저장 앞의 글을 담은 사본이 있을 때만.
+        assert!(cycle_shrank_refuse(2, &copy, was) && !cycle_shrank_refuse(3, &copy, was));
+        assert!(cycle_shrank_refuse(3, &dir.join("없음.md"), was), "사본이 없는데 비운다");
         std::fs::write(&f, "- [ ] 할 일 한 줄\n".repeat(360)).unwrap();
-        assert!(cycle_save_shrank(&before, start).is_none());
+        assert!(cycle_save_shrank(&before, &kept).is_none());
         // 작은 글의 오르내림은 보지 않는다(일감이 막 시작된 좌석).
         std::fs::write(&f, "짧은 글\n".repeat(60)).unwrap();
         let small = cycle_sizes_before(&own, &CycleShort::default());
         std::fs::write(&f, "끝\n").unwrap();
-        assert!(cycle_save_shrank(&small, start).is_none());
+        assert!(cycle_save_shrank(&small, &kept).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -50439,8 +50476,8 @@ Check the spelling of the name, or if a path was included, verify that the path 
         let src = include_str!("cys.rs");
         let body = &src[src.find("\nfn run_cycle_agent(").expect("run_cycle_agent")..];
         let (check, cap, quiesce) = (
-            body.find("cycle_save_shrank(&before, start_time)").expect("확인"),
-            body.find("short.refusals <= CYCLE_SHRANK_MAX").expect("두 번까지"),
+            body.find("cycle_save_shrank(&before, &kept)").expect("확인"),
+            body.find("cycle_shrank_refuse(short.refusals, &copy_path, was)").expect("두 번까지"),
             body.find("set_surface_quiescing(sid, true)?;").expect("비우기 앞 표지"),
         );
         assert!(check < cap && cap < quiesce, "비우기 뒤에 확인한다");

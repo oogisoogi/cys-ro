@@ -13,12 +13,12 @@ const TOLD_FILE: &str = "pack-kept-told.json";
 const NAMES_MAX: usize = 3;
 
 /// 이번 판이 바꿨고 사본이 남아 있는, 아직 안 알린 파일들 — (파일, 장부의 때).
-fn fresh(pending: &Map<String, Value>, version: &str, told: &Map<String, Value>) -> Vec<(String, Value)> {
+fn fresh(pack: &Path, pending: &Map<String, Value>, version: &str, told: &Map<String, Value>) -> Vec<(String, Value)> {
     pending
         .iter()
         .filter(|(rel, e)| {
             matches!(e["kind"].as_str(), Some("healed" | "conflicted"))
-                && e["side"].as_str().is_some_and(|s| s.ends_with(".user"))
+                && e["side"].as_str().is_some_and(|s| s.ends_with(".user") && pack.join(s).is_file())
                 && e["version"].as_str() == Some(version)
                 && told.get(rel.as_str()) != Some(&e["ts"])
         })
@@ -44,7 +44,7 @@ pub fn take(pack: &Path, version: &str) -> Option<String> {
     let told_path = pack.join("state").join(TOLD_FILE);
     let mut told: Map<String, Value> =
         std::fs::read(&told_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let files = fresh(&cys::pack::load_merge_pending(pack), version, &told);
+    let files = fresh(pack, &cys::pack::load_merge_pending(pack), version, &told);
     if files.is_empty() {
         return None;
     }
@@ -70,13 +70,20 @@ mod tests {
             "hooks/a.sh": {"kind": "healed", "side": "hooks/a.sh.user", "version": "9.9.9", "ts": 10},
             "bin/old.py": {"kind": "healed", "side": "bin/old.py.user", "version": "9.9.8", "ts": 1},
             "directives/W.md": {"kind": "new", "side": "directives/W.md.new", "version": "9.9.9", "ts": 10},
+            "bin/gone.py": {"kind": "healed", "side": "bin/gone.py.user", "version": "9.9.9", "ts": 10},
             "bin/lost.py": {"kind": "healed", "backup": "failed", "version": "9.9.9", "ts": 10},
         });
-        let put = |p: &Value| cys::pack::save_merge_pending(&pack, p.as_object().unwrap());
+        let put = |p: &Value| {
+            for s in p.as_object().unwrap().values().filter_map(|e| e["side"].as_str()).filter(|s| !s.contains("gone")) {
+                std::fs::create_dir_all(pack.join(s).parent().unwrap()).unwrap();
+                std::fs::write(pack.join(s), "고친 글").unwrap();
+            }
+            cys::pack::save_merge_pending(&pack, p.as_object().unwrap())
+        };
         put(&p);
         let m = take(&pack, "9.9.9").expect("말이 없다");
         assert!(m.contains("hooks/a.sh") && m.contains("1개") && m.contains(".user") && m.contains("마스터에게") && m.contains("kept next to"), "{m}");
-        assert!(!m.contains("old.py") && !m.contains("W.md") && !m.contains("lost.py"), "{m}");
+        assert!(!m.contains("old.py") && !m.contains("W.md") && !m.contains("lost.py") && !m.contains("gone.py"), "{m}");
         assert_eq!(take(&pack, "9.9.9"), None, "두 번 말했다");
         p["hooks/a.sh"]["ts"] = json!(20);
         for i in 0..4 {

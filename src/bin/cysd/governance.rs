@@ -2714,6 +2714,8 @@ fn check_approvals(
                 } else {
                     format!("{excerpt}\n— 명령 원문:\n{command}\n— 읽기 전용 판정(기계 추정 · 근거 아님): {readonly}")
                 };
+                let standing = merged_ready_marker(&agents, &embed_agents, &agent).is_some_and(|m| standing_allow_window(&rows, cursor_row, &m));
+                let body = if standing { format!("{STANDING_ALLOW_NOTE}\n{body}") } else { body };
                 daemon.push_feed_notification(
                     "approval",
                     &format!("{agent} 승인 대기 감지 ({})", cys::surface_ref(s.id)),
@@ -11320,6 +11322,21 @@ pub(crate) fn approval_actuation_bytes(
     }
 }
 
+/// 「허락하면 뒤의 동작은 다시 묻지 않는다」 고 적힌 창인가(순수 · TICKET=cysr1129-rust-1230) — 카드의 「허용」 은 도구 한 번 허락이라 그런 창은 대신 누르지 않는다.
+/// claude 2.1.358 실행 파일의 글: `An earlier request got no answer, so this one needs your approval. If you allow it, later actions won't need your approval for this reason.`
+/// 그 창의 실물은 아직 못 봤다(선택지가 `No`·`Yes` 두 줄인지 모름) → 창의 꼴이 아니라 그 글로 가른다. 좁은 창에서 접힌 줄과 상자 테두리는 펴서 본다.
+pub(crate) fn standing_allow_window(rows: &[String], cursor_row: usize, marker: &str) -> bool {
+    let Some(region) = approval_prompt_region(rows, cursor_row, marker) else {
+        return false;
+    };
+    let words: Vec<&str> = region.iter().flat_map(|r| r.split_whitespace()).filter(|w| *w != "│").collect();
+    let text = words.join(" ").replace('’', "'").to_lowercase();
+    ["later actions won't need", "won't need your approval"].iter().any(|w| text.contains(w))
+}
+
+/// 그 창의 카드에 붙는 한 줄. `feed.list` 는 이 줄이 있는 항목에 창 지문을 싣지 않는다 → 화면에 「허용」 단추가 안 선다(지문 칸 없음 = 직접 허락 미지원).
+pub(crate) const STANDING_ALLOW_NOTE: &str = "이 창은 허락하면 뒤의 동작도 다시 묻지 않습니다 — 카드에서는 허용할 수 없으니 그 창에서 직접 답해 주세요";
+
 /// 선택 표시를 한 칸 내리는 키.
 const FOCUS_DOWN: &[u8] = b"\x1b[B";
 
@@ -11385,7 +11402,7 @@ fn press_bare_yes(s: &Arc<crate::state::Surface>, marker: &str, fp: &str, at_yes
 
 /// D24ⓐ 집행 — 좌석 `sid` 의 어댑터 승인 창에 오퍼레이터 결정을 넣는다. `Ok(키 이름)` = 넣음 · `Err(사유)` = 키 0.
 /// 사유: `gone`(좌석·창 없음) · `agent_unknown` · `marker_unknown` · `selected_row_ambiguous` · `selected_not_yes` · `window_cut` ·
-/// `writer_closed`. 첫기동 관문 창은 판독에서 뺀다(관문 통과 = 부트 경로 소관).
+/// `fingerprint_required` · `standing_allow` · `writer_closed`. 첫기동 관문 창은 판독에서 뺀다(관문 통과 = 부트 경로 소관).
 pub(crate) fn actuate_screen_approval(
     daemon: &Arc<Daemon>,
     sid: u64,
@@ -11500,6 +11517,9 @@ pub(crate) fn actuate_screen_approval_checked(
         if approval_screen_fingerprint(&rows, cursor_row, &marker).as_deref() != Some(want) {
             return Err("fingerprint_mismatch");
         }
+    }
+    if allow && standing_allow_window(&rows, cursor_row, &marker) {
+        return Err("standing_allow");
     }
     let bytes = approval_actuation_bytes(&rows, &marker, allow)?;
     if allow && bare_permission_window(&rows, &marker).is_some() {

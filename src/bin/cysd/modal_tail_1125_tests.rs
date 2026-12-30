@@ -558,6 +558,33 @@ fn modaltail_bare_permission_allow_needs_the_fingerprint() {
     assert_eq!(answer(include_str!("testdata/claude_2_1_357_bash_120x40.txt"), true).0, Ok("return"), "번호 있는 창의 옛 호출이 막혔다");
 }
 
+/// TICKET=cysr1129-rust-1230 — 뒤의 동작까지 허락하는 창을 글로 가른다: 접힌 줄 · 상자 테두리 · 둥근 따옴표 · 번호 있는 꼴. 실물 견본 아홉과 창 위 대화에 인용된 글은 아니다.
+#[test]
+fn modaltail_standing_allow_is_read_from_the_window_text() {
+    let read = |text: &str| {
+        let rows: Vec<String> = text.lines().map(str::to_string).collect();
+        let cur = rows.iter().rposition(|r| r.trim_start().trim_start_matches("│ ").starts_with('❯')).unwrap_or(0);
+        crate::governance::standing_allow_window(&rows, cur, "❯")
+    };
+    let once = "Auto mode can't check actions in this session, so this one needs your approval";
+    let long = "An earlier request got no answer, so this one needs your approval. If you allow it, later actions won't need your approval for this reason.";
+    for (name, why) in [
+        ("one-line", long.to_string()),
+        ("wrapped", long.replace("later actions won't need ", "later actions\n won't need\n ")),
+        ("curly", long.replace('\'', "’")),
+        ("boxed", long.replace("actions won't", "actions │\n │ won't")),
+    ] {
+        let text = BARE_NO.replace(once, &why);
+        assert_ne!(text, BARE_NO);
+        assert!(read(&text), "{name}: 뒤의 동작까지 허락하는 창을 못 알아봤다");
+        assert!(read(&text.replace(" ❯ No\n   Yes\n", " ❯ 1. Yes\n   2. No\n")), "{name}: 번호 있는 꼴");
+    }
+    for w in WINDOWS.iter().filter(|w| w.0.contains("then_permission") || w.0.starts_with("bash") || w.0.starts_with("write")) {
+        assert!(!read(w.3), "{}: 한 번 허락하는 창이다", w.0);
+    }
+    assert!(!read(&format!("● {long}\n{BARE_NO}")), "창 위 대화에 인용된 글");
+}
+
 /// 「허용」 이 다른 선택지를 누르는 일이 없다 — `Yes` 를 확인하지 못하면 Return 은 0 이고 답은 거절이다.
 #[test]
 #[cfg_attr(not(unix), ignore = "좌석 명령이 POSIX 셸 문법")]

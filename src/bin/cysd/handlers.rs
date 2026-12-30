@@ -12363,6 +12363,13 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                                 ),
                             ));
                         }
+                        Err("standing_allow") => {
+                            return Reply::Single(err_response(
+                                &id,
+                                "approval_actuation_refused",
+                                "이 창은 허락하면 뒤의 동작도 다시 묻지 않는다 — 대신 누르지 않았고 항목은 대기 중이다 · 좌석 화면을 보고 그 창에서 직접 답하라(cys read-screen)",
+                            ));
+                        }
                         Err(why) => {
                             return Reply::Single(err_response(
                                 &id,
@@ -12475,7 +12482,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     });
                     // ★1.1.16(S4-4 ①) 가산 키 — 대기 중 데몬 감지 승인 항목 + 지금 창 지문이 있을 때만(없으면 칸 없음 = 직접 허락 미지원).
                     if i.status == "pending" && i.kind == "approval" && crate::state::is_daemon_issued(&i.request_id) {
-                        if let Some(fp) = fingerprints.get(&i.request_id) {
+                        // TICKET=cysr1129-rust-1230 — 뒤의 동작까지 허락하는 창의 카드에는 싣지 않는다(화면이 「허용」 을 안 낸다).
+                        if let Some(fp) = fingerprints.get(&i.request_id).filter(|_| !i.body.contains(crate::governance::STANDING_ALLOW_NOTE)) {
                             row["screen_fingerprint"] = json!(fp);
                         }
                     }
@@ -23769,6 +23777,44 @@ mod tests {
         assert_eq!(again["error"]["code"], json!("approval_fingerprint_mismatch"), "{again}");
         assert!(got.is_empty(), "바뀐 창에 키가 들어갔다: {got:02x?}");
         assert_eq!(st.as_deref(), Some("pending"));
+    }
+
+    /// TICKET=cysr1129-rust-1230 — 「허락하면 뒤의 동작은 다시 안 묻는다」 창: 카드는 서지만 허용은 안 낸다(목록에 지문 칸 0 = 화면에 「허용」 단추 0 · 지문을 실어 답해도 키 0).
+    /// 거부는 된다. 대조 = 같은 창의 보통 까닭 글이면 지문 칸이 있다.
+    #[test]
+    fn a_card_never_offers_allow_for_a_window_that_also_allows_later_actions() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, dir) = daemon_with_acl("bare-standing", r#"{"default":"allow","rules":[]}"#);
+        m24_agents(&dir);
+        let pid = 999_860;
+        let _master = v7_pane(&daemon, "master", pid);
+        let once = "Auto mode can't check actions in this session, so this one needs your approval";
+        let standing = BARE_NO_357.replace(once, "An earlier request got no answer, so this one needs your approval. If you allow it, later actions won't need\n your approval for this reason.");
+        assert_ne!(standing, BARE_NO_357);
+        let mut seen = Vec::new();
+        for (i, screen) in [BARE_NO_357, standing.as_str()].into_iter().enumerate() {
+            let (seat, sink) = d24_seat(&daemon, &dir, &format!("st-{i}"), pid + 1 + i as u32, false);
+            bare_show(&seat, screen);
+            crate::governance::scan_approvals_once(&daemon, &mut std::collections::HashMap::new());
+            let rid = daemon.pending_daemon_approvals(seat.id).pop().expect("카드가 안 섰다");
+            let list = d12_rpc(&daemon, pid, "feed.list", json!({"status": "pending"}));
+            let row = list["result"]["items"].as_array().unwrap().iter().find(|r| r["request_id"] == json!(rid)).cloned().expect("목록에 없다");
+            seen.push((seat, sink, rid, row));
+        }
+        let fp = daemon.approval_fps.lock().unwrap().get(&seen[1].2).cloned().expect("감지 때 지문");
+        let allow = d12_rpc(&daemon, pid, "feed.reply", json!({"request_id": seen[1].2, "decision": "allow", "screen_fingerprint": fp}));
+        let keys = d24_sink_bytes(&seen[1].1, false);
+        let deny = d12_rpc(&daemon, pid, "feed.reply", json!({"request_id": seen[1].2, "decision": "deny"}));
+        let esc = d24_sink_bytes(&seen[1].1, true);
+        d12_cleanup(&daemon, &dir);
+        assert!(seen[0].3["screen_fingerprint"].is_string(), "보통 창의 카드에서 허용이 사라졌다: {}", seen[0].3);
+        assert!(!seen[0].3["body"].as_str().unwrap().contains(crate::governance::STANDING_ALLOW_NOTE), "{}", seen[0].3);
+        assert_eq!(seen[1].3.get("screen_fingerprint"), None, "허용 단추가 선다: {}", seen[1].3);
+        assert!(seen[1].3["body"].as_str().unwrap().contains(crate::governance::STANDING_ALLOW_NOTE), "{}", seen[1].3);
+        assert_eq!(allow["error"]["code"], json!("approval_actuation_refused"), "{allow}");
+        assert!(allow["error"]["message"].as_str().unwrap_or("").contains("뒤의 동작도 다시 묻지 않는다"), "{allow}");
+        assert!(keys.is_empty(), "키가 들어갔다: {keys:02x?}");
+        assert_eq!((&deny["result"]["actuated"], esc.as_slice()), (&json!("escape"), &b"\x1b"[..]), "거부가 막혔다: {deny}");
     }
 
     /// 감지 주기는 팩의 agents.json 이 있어야 돈다 — 임베드 판을 그대로 둔다.

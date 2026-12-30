@@ -2419,8 +2419,15 @@ fn deliver_push_with(
     enqueue_schedule_push(daemon, job, sid, text, role_guard, SCHEDULE_QUEUE_CAP, None).map(|_| "queued")
 }
 
-/// ★(0.14.42 · 설계 H2) 스케줄 직접 push 가 보는 하드축. 사람 입력 창은 큐 배달 게이트와 같은 값
-/// (`CYS_QUEUE_HUMAN_QUIET_SECS` · 기본 30s). fresh 잡은 pause·모달만(갓 띄운 좌석 · 새 축 없음).
+/// ★1.1.30(TICKET=cysr1130-vendcore2-1230 · 안 B) 스케줄 글을 큐로 돌리는 「사람이 최근에 침」 창(초). 큐의 창(30초)으로는 사람이 여러 줄을 쓰다 잠깐 쉰 자리에
+/// 기계 글이 바로 들어가 함께 보내졌다(화면으로는 여러 줄 초안을 못 읽음). 큐는 쓰던 글 위에 넣지 않으므로 10분 안에는 큐로 보낸다. 10분이 넘으면 전과 같다(1.1.31 에서 고침).
+/// `CYS_SCHEDULE_HUMAN_QUIET_SECS=0` = 앞 판과 같음(큐의 값 그대로). 큐 · 채널 · 감독자의 창은 안 바꾼다.
+fn schedule_human_window(queue: u64, knob: Option<&str>) -> u64 {
+    let own = knob.and_then(|v| v.trim().parse().ok()).unwrap_or(600);
+    if queue == 0 { 0 } else { queue.max(own) }
+}
+
+/// ★(0.14.42 · 설계 H2) 스케줄 직접 push 가 보는 하드축. 사람 입력 창은 [`schedule_human_window`]. fresh 잡은 pause·모달만(갓 띄운 좌석 · 새 축 없음).
 fn schedule_hold_axes(fresh: bool) -> crate::governance::MachineHoldAxes {
     use crate::governance::MachineHoldAxes;
     if fresh {
@@ -2432,7 +2439,7 @@ fn schedule_hold_axes(fresh: bool) -> crate::governance::MachineHoldAxes {
         human: true,
         modal: true,
         draft: true,
-        human_window_secs: crate::governance::queue_human_quiet_secs(),
+        human_window_secs: schedule_human_window(crate::governance::queue_human_quiet_secs(), std::env::var("CYS_SCHEDULE_HUMAN_QUIET_SECS").ok().as_deref()),
         ..MachineHoldAxes::NONE
     }
 }
@@ -6817,12 +6824,36 @@ mod h2_schedule_hold_tests {
         assert_eq!(deliver_push(&d, &periodic("hb2", 5), s.id, "[heartbeat] b", None), Ok("queued(gate:quiescing)"));
         assert_eq!(h_ledger_count(&d, "schedule"), 0, "창 안 직접 주입 0");
         assert_eq!(queue(&s).len(), 2);
-        // 사람 흔적이 30s 를 넘겼고 quiescing 이 풀리면 종전 직접 주입.
+        // 사람 흔적이 10분을 넘겼고(1.1.30 안 B · 종전 30s) quiescing 이 풀리면 종전 직접 주입.
         *s.agent_status.lock().unwrap() = None;
-        *s.last_human_input.lock().unwrap() = Some(std::time::Instant::now() - std::time::Duration::from_secs(40));
+        *s.last_human_input.lock().unwrap() = Some(std::time::Instant::now() - std::time::Duration::from_secs(660));
         assert_eq!(deliver_push(&d, &j, s.id, "[heartbeat] c", None), Ok("pushed"));
         assert_eq!(h_ledger_count(&d, "schedule"), 1);
         done(&s);
+    }
+
+    /// ★1.1.30 안 B 적색→녹색: 사람이 두 줄을 쓰다 50초 쉰 자리에 하트비트가 바로 들어가지 않고 큐에 선다(앞 판 = "pushed" = 쓰던 글과 함께 보내짐).
+    /// 11분 뒤에는 전과 같이 바로 간다(영영 막히지 않는다).
+    #[test]
+    fn planb_a_two_line_draft_left_for_50s_is_not_joined_with_the_heartbeat() {
+        for (idle, want, direct) in [(50, "queued(gate:human)", 0), (660, "pushed", 1)] {
+            let (d, s) = rig(&format!("planb-{idle}"));
+            let rule = "─".repeat(78);
+            s.apply_pending_input("사람이 쓰던 첫 줄\n아직 덜 쓴 둘째 줄".as_bytes(), crate::governance::InputOrigin::Human);
+            h_paint(&s, &format!("● 앞 답\n{rule}\n❯ 사람이 쓰던 첫 줄\n  아직 덜 쓴 둘째 줄\n{rule}\n  ⏵⏵ auto mode on (shift+tab to cycle)\x1b[4;22H"));
+            *s.last_human_input.lock().unwrap() = Some(std::time::Instant::now() - std::time::Duration::from_secs(idle));
+            assert_eq!(deliver_push(&d, &periodic("hb-5m", 5), s.id, "[heartbeat] 5분 보고", None), Ok(want), "{idle}초 쉼");
+            assert_eq!((h_ledger_count(&d, "schedule"), queue(&s).len()), (direct, 1 - direct), "{idle}초 쉼");
+            done(&s);
+        }
+    }
+
+    /// 안 B: 끄는 값(0)이면 앞 판과 같은 창(큐의 값)이고, 큐의 창을 끈 사람에게는 새 창도 없다.
+    #[test]
+    fn planb_the_off_value_is_the_previous_window() {
+        for (queue, knob, want) in [(30, None, 600), (30, Some("0"), 30), (30, Some("120"), 120), (30, Some("x"), 600), (900, None, 900), (0, None, 0)] {
+            assert_eq!(super::schedule_human_window(queue, knob), want, "{queue} {knob:?}");
+        }
     }
 
     /// [H2 ⓒ] 틱(pause 확인)과 push 사이에 kill-switch 가 켜지면 Err(delivery_frozen) — 주입 0 · 큐 0.
@@ -6986,12 +7017,12 @@ mod h2_schedule_hold_tests {
         h_paint(&s, "● 작업 로그 한 줄\n────────────────────\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n  Esc to cancel");
         std::thread::sleep(std::time::Duration::from_millis(1400));
         assert_eq!(events(&d, "input.refused_at_write").len(), 1, "전제: Enter 가 거부됐다");
-        // 사람이 터미널에서 창에 답했다 → 창이 닫히고 입력줄에 사람 본문이 그대로 보인다(사람 입력 60초 전).
+        // 사람이 터미널에서 창에 답했다 → 창이 닫히고 입력줄에 사람 본문이 그대로 보인다(사람 입력 11분 전 — 화면 초안 축만 남긴다).
         h_paint(&s, &crate::governance::h_residue_screen("사람이 보낸 말"));
         {
             let mut g = s.last_human_input.lock().unwrap();
             if let Some(x) = *g {
-                *g = Some(x - std::time::Duration::from_secs(60));
+                *g = Some(x - std::time::Duration::from_secs(660));
             }
         }
         let out = deliver_push(&d, &periodic("hb-5m", 5), s.id, "[heartbeat] 5분 보고", None);
@@ -7040,7 +7071,7 @@ mod h2_schedule_hold_tests {
         );
         std::thread::sleep(std::time::Duration::from_millis(1600));
         // 음성 대조 — 같은 잔여에 사람 손이 닿았다(입력 시각이 기계 기록보다 뒤).
-        *s.last_human_input.lock().unwrap() = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+        *s.last_human_input.lock().unwrap() = Some(std::time::Instant::now() - std::time::Duration::from_secs(660));
         h_paint(&s, &crate::governance::h_residue_screen(body));
         assert_eq!(
             deliver_push(&d, &periodic("hb-other", 5), s.id, "[heartbeat] 5분 보고", None),
@@ -7108,7 +7139,7 @@ mod h2_schedule_hold_tests {
         // 음성 대조 — 사람이 친 초안(사람 바이트 > 0).
         s.clear_pending_input();
         s.apply_pending_input("오너가 쓰다 둔 초안".as_bytes(), crate::governance::InputOrigin::Human);
-        *s.last_human_input.lock().unwrap() = Some(std::time::Instant::now() - std::time::Duration::from_secs(120));
+        *s.last_human_input.lock().unwrap() = Some(std::time::Instant::now() - std::time::Duration::from_secs(660));
         h_paint(&s, H_DRAFT_SCREEN);
         let jh = periodic("hb-human", 1);
         for n in 0..5 {

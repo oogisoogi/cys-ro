@@ -50382,6 +50382,70 @@ Check the spelling of the name, or if a path was included, verify that the path 
                    "이미 실존해 탐지된 기대 경로가 두 번 실렸다");
     }
 
+    /// ★1.1.30 N11 적색→녹색: 저장이 「바뀌었다」 만으로는 통과하고(앞 판의 전부) 반 넘게 줄어든 것은 새 확인이 잡는다. 정상으로 줄어든 넷은 지나간다.
+    #[test]
+    fn n11_a_save_that_lost_most_of_its_text_is_not_cleared() {
+        let dir = std::env::temp_dir().join(format!("cys-n11-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("archive")).unwrap();
+        let f = dir.join("WORKER_TODO.md");
+        let path = f.to_string_lossy().into_owned();
+        let long = "- [ ] 할 일 한 줄\n".repeat(600);
+        let start = std::time::SystemTime::now() - std::time::Duration::from_secs(2);
+        let reset = || std::fs::write(&f, &long).unwrap();
+        reset();
+        let own = vec![path.clone()];
+        let before = cycle_sizes_before(&own, &CycleShort::default());
+        let baseline = vec![(path.clone(), sha256_file(&path))];
+        std::fs::write(&f, "- [ ] 반쯤 쓰다 끊긴 저장\n").unwrap();
+        assert!(cycle_save_verified(&baseline, start), "앞 판의 관문은 이것을 통과시킨다(그래서 비워졌다)");
+        let (g, was, now) = cycle_save_shrank(&before, start).expect("반 넘게 줄었는데 비운다");
+        assert!(g == path && was == long.len() as u64 && now < 100);
+        // 거절을 적은 뒤의 다음 시도 = 잘린 크기가 아니라 앞 크기가 기준이다.
+        let short = CycleShort { refusals: 1, was: before.clone() };
+        assert!(cycle_save_shrank(&cycle_sizes_before(&own, &short), start).is_some(), "두 번째 시도가 잘린 크기를 기준으로 삼았다");
+        // 지나가는 넷: 되돌려 저장 · 일부러 줄였다는 줄 · 옛 글을 곁이나 archive/ 로 옮김 · 조금 줄어듦.
+        reset();
+        assert!(cycle_save_shrank(&before, start).is_none());
+        std::fs::write(&f, format!("{CYCLE_SHRANK_OK_LINE}\n새 일감\n")).unwrap();
+        assert!(cycle_save_shrank(&before, start).is_none());
+        for copy in [dir.join("archive_WORKER_TODO.md"), dir.join("archive/WORKER_TODO.1230.md")] {
+            std::fs::write(&f, "새 일감\n").unwrap();
+            assert!(cycle_save_shrank(&before, start).is_some());
+            std::fs::write(&copy, &long).unwrap();
+            assert!(cycle_save_shrank(&before, start).is_none(), "{copy:?}");
+            std::fs::remove_file(&copy).unwrap();
+        }
+        std::fs::write(&f, "- [ ] 할 일 한 줄\n".repeat(360)).unwrap();
+        assert!(cycle_save_shrank(&before, start).is_none());
+        // 작은 글의 오르내림은 보지 않는다(일감이 막 시작된 좌석).
+        std::fs::write(&f, "짧은 글\n".repeat(60)).unwrap();
+        let small = cycle_sizes_before(&own, &CycleShort::default());
+        std::fs::write(&f, "끝\n").unwrap();
+        assert!(cycle_save_shrank(&small, start).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ★1.1.30 N11: 그 좌석이 쓰는 파일만 보고, 확인은 비우기 앞에 서며, 거절은 두 번까지다(영영 갇히지 않게). 데몬이 같은 표지를 안다.
+    #[test]
+    fn n11_only_own_files_are_measured_and_the_check_stands_before_the_clear() {
+        let files: Vec<String> = ["/r/WORKER_2_TODO.md", "/r/SESSION_STATE.md", "/r/CSO_TODO.md"].map(String::from).to_vec();
+        assert_eq!(cycle_own_files("worker-2", "WORKER_2_TODO.md", &files, false), files[..1]);
+        assert_eq!(cycle_own_files("master", "MASTER_TODO.md", &files, false), files[1..2]);
+        assert_eq!(cycle_own_files("worker-2", "WORKER_2_TODO.md", &files, true), files);
+        let src = include_str!("cys.rs");
+        let body = &src[src.find("\nfn run_cycle_agent(").expect("run_cycle_agent")..];
+        let (check, cap, quiesce) = (
+            body.find("cycle_save_shrank(&before, start_time)").expect("확인"),
+            body.find("short.refusals <= CYCLE_SHRANK_MAX").expect("두 번까지"),
+            body.find("set_surface_quiescing(sid, true)?;").expect("비우기 앞 표지"),
+        );
+        assert!(check < cap && cap < quiesce, "비우기 뒤에 확인한다");
+        assert_eq!(CYCLE_SHRANK_MAX, 2);
+        assert_eq!(cycle_agent_exit(&Err(format!("{CYCLE_TARGET_BUSY_TOKEN} {CYCLE_SHRANK_TAG}: x"))), EXIT_CYCLE_TARGET_BUSY);
+        assert!(include_str!("cysd/cycle_jobs.rs").contains(&format!("SAVE_SHRANK_TAG: &str = \"{CYCLE_SHRANK_TAG}\"")));
+    }
+
     /// ★C2 실측: **비존재 파일을 게이트에 넣어도 판정 로직을 바꿀 필요가 없다**는 계약.
     /// baseline이 `None`이므로 지시대로 새로 생성되면 mtime>start && Some != None 이 성립한다.
     /// 이게 깨지면 신설 노드는 지시에 순응해 저장하고도 검증 실패로 clear를 못 받는다.

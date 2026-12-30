@@ -7089,7 +7089,7 @@ pub(crate) fn exited_surface_due(has_role: bool, elapsed_secs: u64) -> bool {
 /// 에러 무시)하므로 신규 종료 로직 없이 '언제 부를지'만 추가한다.
 /// ★D7⑵ — 주차 만기 스윕(워치독 15초 틱). 걷이 규칙은 `state::drain_expired_parked_locked` 공유.
 /// **락을 쥔 채 publish 하지 않는다** — 걷어 낸 뒤 락을 놓고 발행한다(이 저장소 규약).
-fn sweep_parked_queues(daemon: &Arc<Daemon>) {
+pub(crate) fn sweep_parked_queues(daemon: &Arc<Daemon>) {
     let now = crate::state::now_epoch();
     let expired = {
         let mut map = daemon.parked_queues.lock().unwrap();
@@ -38098,7 +38098,7 @@ mod todo_decl_tests {
         let daemon = crate::state::Daemon::new(dir.join("cysd.sock"));
         let mut e = daemon.next_queue_entry("아무도 물려받지 않을 지시".into(), None, "test");
         // 만기 축 = 항목의 enqueued_at(미배달 경과) — 배치 시각이 아니다(r2 개정).
-        e.enqueued_at = crate::state::now_epoch() - crate::state::PARKED_QUEUE_TTL_SECS - 1.0;
+        e.enqueued_at = crate::state::now_epoch() - crate::state::PARKED_KEEP_MAX_SECS - 1.0; // 1.1.30 N4 ㉯: 지우는 것은 하루 뒤
         let eid = e.id.clone();
         daemon.parked_queues.lock().unwrap().insert(
             "reviewer-gemini".into(),

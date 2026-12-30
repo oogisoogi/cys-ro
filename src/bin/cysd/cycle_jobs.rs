@@ -847,6 +847,12 @@ mod tests {
             k.finish(Done { id, target: 32, requester: Origin::Seat(99), fire: Some("1:32:1".into()), rc, at: 10.0, secs: 10.0, summary: String::new(), delivered: true });
             let again = k.submit(spec(32, false, 1, None), 20.0);
             assert_eq!(matches!(again, Admit::Repeat { .. }), blocked, "rc {rc:?}: {again:?}");
+            // ★1.1.30 N11: 저장 글이 줄어 비우지 않은 84 는 좌석이 다시 저장한 뒤 같은 통보로 다시 맡길 수 있다(막으면 워커는 두 번째가 없다).
+            if rc == Some(84) {
+                k.recent.back_mut().unwrap().summary = format!("cycle-target-busy: {SAVE_SHRANK_TAG}: worker 의 저장 글");
+                assert!(matches!(CycleJobs { next_id: k.next_id, jobs: Vec::new(), recent: k.recent.clone() }.submit(spec(32, false, 1, None), 20.5), Admit::Accepted { .. }));
+                k.recent.back_mut().unwrap().summary = String::new();
+            }
             // 다른 요청 좌석(다른 집행자)은 막지 않는다 · 다른 통보도 막지 않는다.
             let mut other = spec(32, false, 1, None);
             other.requester = Origin::Seat(98);

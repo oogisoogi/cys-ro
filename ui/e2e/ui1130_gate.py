@@ -9,6 +9,7 @@ D 내 말풍선에서 고른 글이 조회 세 번(9초) 뒤에도 남음
 E 대화 화면에서 파일 목록이 보이고 닫힘 · 작업 화면에서는 제자리
 F 피드백 창: 두 줄이 보이고 폭 360 에서 가로 넘침 0
 G 윈도우 Ctrl+C: 복사되면 알림 한 장(연달아 복사해도 한 장)
+H 화면 설정: 첫 줄 = 배경색 · 둘째 줄 = 터미널 글자 크기(누르면 그 자리에서 바뀌고 저장) · 컨트롤 센터 열기 = 구획 끝
 환경: GATE_DIST=<번들> · GATE_SHOT=<그림 폴더> · GATE_PARTS=A,B,…
 실행: CHROME_PATH=<chrome-headless-shell> <playwright python3> ui/e2e/ui1130_gate.py
 """
@@ -28,7 +29,7 @@ from confirm_gate import CONFIRM_SHIM  # noqa: E402
 UI = Path(__file__).resolve().parent.parent
 DIST = Path(os.environ["GATE_DIST"]) if os.environ.get("GATE_DIST") else UI / "dist"
 SHOT = os.environ.get("GATE_SHOT")
-PARTS = set((os.environ.get("GATE_PARTS") or "A,B,C,D,E,F,G").split(","))
+PARTS = set((os.environ.get("GATE_PARTS") or "A,B,C,D,E,F,G,H").split(","))
 WIN_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36 Edg/140.0"
 failures: list[str] = []
 
@@ -246,6 +247,24 @@ def main() -> int:
             pg.clock.run_for(8_500)
             check("복사했어요" not in toasts(pg), "8초 뒤 사라짐")
             ctx.close()
+        if "H" in PARTS:
+            print("== H 화면 설정")
+            for w, hgt, chat in ((1280, 720, False), (360, 534, True)):
+                ctx, pg, errs = page(w, hgt, "dark" if chat else "light", chat=chat)
+                pg.evaluate("() => document.getElementById('btn-theme').click()")
+                pg.clock.run_for(300)
+                rows = pg.evaluate("() => [...document.querySelectorAll('#theme-pop .theme-pop-row')].filter((r) => r.offsetParent).map((r) => r.textContent.trim())")
+                look = next((i for i, r in enumerate(rows) if "컨트롤 센터 열기" in r), -1)
+                check(rows[0].startswith("배경색") and rows[1].startswith("터미널 글자 크기") and look > 5 and "왼쪽 목록 글자 크기" in rows[look - 1], f"{w}×{hgt} 줄 차례 {rows[:look + 1]}")
+                pg.click("#theme-pop button[aria-label='터미널 글자 확대']")
+                pg.click("#theme-pop button[aria-label='터미널 글자 확대']")
+                v = pg.evaluate("() => [localStorage.getItem('cys-font-size'), [...document.querySelectorAll('#theme-pop .theme-pop-row')].find((r) => r.textContent.startsWith('터미널 글자 크기')).querySelector('.sp-wsfont-pct').textContent]")
+                box = pg.evaluate("() => { const r = document.getElementById('theme-pop').getBoundingClientRect(); return [Math.round(r.left), Math.round(r.right), Math.round(r.bottom)]; }")
+                check(v == ["15", "15"], f"{w}×{hgt} A＋ 두 번 = 13 → 15 · 저장 {v}")
+                check(box[0] >= 0 and box[1] <= w and box[2] <= hgt, f"{w}×{hgt} 설정 창이 화면 안 {box}")
+                shot(pg, f"H-settings-{w}x{hgt}")
+                check(not errs, f"페이지 오류 0 {errs}")
+                ctx.close()
         br.close()
     httpd.shutdown()
     print(f"FAILURES: {len(failures)}")

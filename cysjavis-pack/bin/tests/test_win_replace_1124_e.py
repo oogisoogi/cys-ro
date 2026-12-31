@@ -25,6 +25,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import sealed_home; sealed_home.seal()  # noqa: E402,E702  javis_task 가 막음 없이 `cys identify` 를 부른다(집이 가짜면 데몬을 둘 세우고 진짜 launchd 를 부름)
+
 BIN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BIN not in sys.path:
     sys.path.insert(0, BIN)

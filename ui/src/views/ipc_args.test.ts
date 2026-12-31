@@ -369,8 +369,9 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   · ★1.1.30(TICKET=cysr1130-vendcore-1230 · 의식적 재핀) handlers.rs = 느낌표로 시작하는 글의 관문(`shell_sign_refused`)이 `surface.send_text` · `surface.send_key` 갈래의
   //     발신 확인 바로 뒤에 하나씩 · 주차 만기를 `governance::drop_parked_expired` 로 모음 · 시험. 앱의 사람 글쇠는 앱의 표(operator_token)를 실어 관문을 그대로 지나고 그 뒤의
   //     쓰는 바이트와 판정은 글자 같음(시험 = vendcore_1230_tests n3_other_messages…). state.rs = 주차분을 디스크에 함께 적음 · 만기 정리를 위 함수로.
+  //   · ★1.1.30 합침(TICKET=cysr1130-join-1231 · 의식적 재핀) handlers.rs = 바로 위 둘(1.1.29 의 시험 하나 + 1.1.30 러스트)이 한 파일에 든 것뿐 — 제품 줄은 c8b3bcec0 과 글자 같음. state.rs 그대로.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "c6e139386f38e3488cc1babbc7018cf485a69c84ff564504f0eb2fc45e0b7d73",
+    "src/bin/cysd/handlers.rs": "70feac1c38aab4a2d00a976fc3361a2f16eff77c9f851002fa13cc23eac946c7",
     "src/bin/cysd/state.rs": "38aafb90e73b7e3e94d5a351ac2f823e5ca04108b876238954a182bd5e095cc8",
   };
   it("카드의 답을 못 넣은 까닭 — 화면이 가르는 데 쓰는 글이 데몬의 거절 글에 그대로 있다(TICKET=cysr1129-join-1230)", () => {

@@ -216,8 +216,9 @@ fn vc1230_n4_the_sender_is_told_when_a_message_expires() {
         let next = match way {
             "sweep" => { crate::governance::sweep_parked_queues(&d); None }
             "park" => {
+                let disk = d.hold_queue_disk();
                 let (_, _, expired) = crate::state::park_queue_for_role(&d, "worker-8", 5, vec![d.next_queue_entry("딴 자리 글".into(), None, "send")]);
-                crate::governance::drop_parked_expired(&d, None, &expired);
+                crate::governance::drop_parked_expired(&d, None, &expired, disk);
                 None
             }
             _ => {

@@ -607,6 +607,11 @@ fn ledger_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(test)]
+pub(crate) fn hold_ledger_for_test() -> std::sync::MutexGuard<'static, ()> {
+    ledger_lock()
+}
+
 /// ★(0.14.31 · triage 2026-09-08 · codex) 디렉터리 내구화의 **3값** — `Ok(())` = Durable.
 ///
 /// 종전에는 `File::open` 실패를 전부 `Ok(())` 로 접었다(= 성공). 가용성 논거 자체는 타당하다

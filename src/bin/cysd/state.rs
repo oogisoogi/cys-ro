@@ -7969,6 +7969,12 @@ impl Daemon {
         }
     }
 
+    /// ★1.1.31(w20-cysr-31-1231) 큐에서 꺼내 다른 큐나 파일에 남길 때까지 스냅샷을 막는다.
+    /// 복원·좌석·큐 잠금보다 먼저 쥐고, 다시 저장하는 알림을 보내기 전에 놓는다.
+    pub(crate) fn hold_queue_disk(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.queue_persist_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// 큐 WAL 스냅샷을 원자적으로 영속(P7·§9.1-1). enqueue/pop/clear 뒤 호출한다.
     /// 라이브 surface 큐 + 아직 미소비 restored_queue를 합쳐 id(레거시=mid)로 dedup해 쓴다 —
     /// 미배달 `--queued` 메시지가 데몬 재기동을 생존한다(HARNESS 4-a VOLATILE 수리).
@@ -7983,8 +7989,7 @@ impl Daemon {
     pub fn persist_queue_state(&self) {
         // ★G1(W2-A): 전용 직렬화 락(feed_persist_lock 관례 동형) — watchdog 스레드·tokio
         // 핸들러 동시 호출 시 고정 tmp명(.queue-state.json.tmp) 공유로 인한 파손 차단.
-        // 이 락은 여기서만 잡히므로 pending_queue·surfaces 락과의 역순 획득자가 없다(데드락 무관).
-        let _guard = self.queue_persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.hold_queue_disk();
         let dir = state_dir(&self.socket_path);
         // ⑧ 못 읽은 원본을 보존하지 못한 실행 = 쓰기 금지(쓰기 금지는 이 한 곳 — 호출부 13곳 무접촉).
         if self.queue_wal_write_blocked.load(Ordering::SeqCst) {
@@ -9328,6 +9333,7 @@ impl Daemon {
             //   종료가 먼저 와서 이관될 자리가 없었다. 역할 이름으로 주차해 두면 같은 역할을
             //   새로 받는 좌석이 상속한다(`handlers::inherit_parked_queue`).
             //   역할 없는 스크래치 pane 은 종전대로 폐기다 — 물려받을 주체가 정의되지 않는다.
+            let disk = daemon.hold_queue_disk();
             let dropped: Vec<QueueEntry> = crate::governance::drain_active_except_inflight(&surf);
             let exiting_role = surf.role.lock().unwrap().clone();
             if !dropped.is_empty() {
@@ -9336,13 +9342,13 @@ impl Daemon {
                         let (parked, evicted, expired) =
                             park_queue_for_role(&daemon, role, surf.id, dropped);
                         // ★agy r1 ⑴: 게으른 만기 회수분을 **사유를 달아** 발행한다(종전엔 retain 이
-                        //   조용히 지웠다 — 무음 유실). 락은 이미 해제된 뒤다.
+                        //   조용히 지웠다 — 무음 유실). 주차 맵 잠금은 이미 풀렸다.
                         // 넘친 글도 알림(큐를 디스크에 적음)보다 먼저 남긴다.
                         // ★1.1.11(A4) 묘비 surface = 그 항목을 주차한 좌석(이벤트는 종전처럼 한 건 · 나가는 좌석).
                         for (from, ents) in &evicted {
                             crate::governance::record_active_drain(&daemon, *from, Some(role), ents, "parked_overflow");
                         }
-                        crate::governance::drop_parked_expired(&daemon, None, &expired);
+                        crate::governance::drop_parked_expired(&daemon, None, &expired, disk);
                         if !evicted.is_empty() {
                             // 상한 초과분은 **조용히 사라지지 않는다** — 사유를 달고 폐기 발행.
                             // ★(1.1.10 · cysr-1110-winqueue Q1-A ②) 원장 묘비도(같은 서식 · 최선 노력 · 위에서 적음).
@@ -9367,6 +9373,7 @@ impl Daemon {
                     _ => {
                         // ★(원작자 0.14.31 · 리뷰 R2) 원장 묘비 먼저(최선 노력 · 배치).
                         crate::governance::record_active_drain(&daemon, surf.id, None, &dropped, "process_exited");
+                        drop(disk);
                         daemon.bus.publish(
                             "queue.dropped",
                             "queue",
@@ -9375,6 +9382,8 @@ impl Daemon {
                         );
                     }
                 }
+            } else {
+                drop(disk);
             }
             // ★(0.14.31 · WP-5 M) 만료 큐 drain — "삭제 없음" 약속은 **원장 기록**으로 정의한다:
             //   항목마다 원장에 `expired` 사유 레코드를 남긴 뒤 폐기(queue.dropped reason "expired").

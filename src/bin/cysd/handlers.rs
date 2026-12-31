@@ -1257,6 +1257,7 @@ fn migrate_seat_queue(
 ///   r2: 머리글 = 본문 글자 수 절반과 20자 중 작은 쪽 · 늘 「…」 — 짧은 지시도 전문이 실리지 않는다).
 /// 상속할 것이 없으면 이벤트 0(발행은 사실의 파생이다).
 fn inherit_parked_queue(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>, role: &str) {
+    let disk = daemon.hold_queue_disk();
     let now = crate::state::now_epoch();
     let taken = daemon.parked_queues.lock().unwrap().remove(role);
     let Some(mut pq) = taken else {
@@ -1278,7 +1279,7 @@ fn inherit_parked_queue(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>,
     // ★1.1.30(N4 ㉯) 글 남기기 · 묘비 · `queue.dropped` · 보낸 좌석에 한 줄 — 치우기 틱과 같은 함수. 안에서 큐를 디스크에 적으므로 **살아 있는 글을 새 좌석에 옮긴 뒤**에
     //   부른다(앞에서 부르면 그 글이 어느 큐에도 없는 채로 적혀, 바로 뒤에 데몬이 꺼질 때 기록 없이 사라진다 · codex 1R).
     if pq.entries.is_empty() {
-        governance::drop_parked_expired(daemon, Some(next.id), &gone);
+        governance::drop_parked_expired(daemon, Some(next.id), &gone, disk);
         // 살아남은 상속분이 없어도 알림은 들어간다 — 이 경우가 바로 실사고 모양이다(전량 만기 → 후임 빈손).
         if let Some(text) = digest {
             push_parked_expired_digest(daemon, next, text);
@@ -1307,7 +1308,7 @@ fn inherit_parked_queue(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>,
     //   이고(위 루프), 알림은 이 호출에서 가장 늦게 생긴 항목이라 seq·enqueued_at 순서와도 맞는다. 앞에 끼우면
     //   상속분의 상대 순서는 그대로여도 신 좌석에 이미 있던 항목·상속분의 배달 순서가 밀린다(재정렬 0 원칙 위반).
     //   `queue.inherited` 페이로드는 상속분만 싣는다(알림 미포함 = 종전 바이트 그대로).
-    governance::drop_parked_expired(daemon, Some(next.id), &gone);
+    governance::drop_parked_expired(daemon, Some(next.id), &gone, disk);
     if let Some(text) = digest {
         push_parked_expired_digest(daemon, next, text);
     }
@@ -15447,6 +15448,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //  '누가 죽은 좌석의 큐를 비웠는지'가 남아 포렌식 가치 소실을 명시 행위로 기록한다.)
             // ★(0.14.31 · 리뷰 R2 · codex blocking) 인계 중 항목은 남긴다 — 그것을 여기서 비우면
             //   "폐기 통지 후 실제 주입" 이 된다(운영자가 비웠다고 믿는 문장이 pane 에 들어간다).
+            let disk = daemon.hold_queue_disk();
             let dropped: Vec<crate::state::QueueEntry> =
                 crate::governance::drain_active_except_inflight(&surface);
             // agy 2R #3(r3): 큐를 비웠으면 막힘 사유도 사실이 아니다 — 빈 큐는 틱이 건너뛰어(continue)
@@ -15456,6 +15458,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 // ★(0.14.31 · 리뷰 R2 · claude minor) 원장 묘비 먼저(최선 노력 · 배치) — 운영자가
                 //   명시로 비운 것이라 항목을 보존하지는 않지만, 원장에 흔적 없이 사라지지도 않는다.
                 crate::governance::record_active_drain(daemon, sid, crate::governance::seat_role(&surface).as_deref(), &dropped, "cleared");
+            }
+            drop(disk);
+            if !dropped.is_empty() {
                 daemon.bus.publish(
                     "queue.dropped",
                     "queue",

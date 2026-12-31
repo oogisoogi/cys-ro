@@ -5516,6 +5516,7 @@ fn drop_shell_sign(daemon: &Daemon, s: &crate::state::Surface) {
     if !crate::handlers::has_agent_prompt(s) {
         return;
     }
+    let disk = daemon.hold_queue_disk();
     let in_flight: Vec<String> =
         s.inject_reservation.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.ids.clone()).unwrap_or_default();
     let bad = |e: &crate::state::QueueEntry| e.origin != AGY_ORIGIN_HUMAN && !in_flight.contains(&e.id) && cys::shell_sign::runs(&e.text);
@@ -5530,6 +5531,7 @@ fn drop_shell_sign(daemon: &Daemon, s: &crate::state::Surface) {
         drop
     };
     record_active_drain(daemon, s.id, role.as_deref(), &dropped, cys::shell_sign::CODE);
+    drop(disk);
     daemon.bus.publish("queue.dropped", "queue", Some(s.id), crate::state::queue_dropped_payload(cys::shell_sign::CODE, &dropped, None));
     daemon.persist_queue_state();
 }
@@ -7095,6 +7097,7 @@ pub(crate) fn exited_surface_due(has_role: bool, elapsed_secs: u64) -> bool {
 /// ★D7⑵ — 주차 만기 스윕(워치독 15초 틱). 걷이 규칙은 `state::drain_expired_parked_locked` 공유.
 /// **락을 쥔 채 publish 하지 않는다** — 걷어 낸 뒤 락을 놓고 발행한다(이 저장소 규약).
 pub(crate) fn sweep_parked_queues(daemon: &Arc<Daemon>) {
+    let disk = daemon.hold_queue_disk();
     let now = crate::state::now_epoch();
     let expired = {
         let mut map = daemon.parked_queues.lock().unwrap();
@@ -7103,7 +7106,7 @@ pub(crate) fn sweep_parked_queues(daemon: &Arc<Daemon>) {
     if expired.is_empty() {
         return;
     }
-    drop_parked_expired(daemon, None, &expired);
+    drop_parked_expired(daemon, None, &expired, disk);
     daemon.persist_queue_state(); // 지운 글을 디스크의 주차분에서도 뺀다 — 안 빼면 다시 뜬 데몬이 같은 글을 되살려 또 알린다
 }
 
@@ -7111,7 +7114,12 @@ pub(crate) fn sweep_parked_queues(daemon: &Arc<Daemon>) {
 /// 모두 여기를 지난다: 글을 파일에 남김 → 원장 묘비(1.1.10 Q1-A ② · 최선 노력) → `queue.dropped` → **보낸 좌석에 한 줄**.
 /// 늦은 지시를 새 좌석에 넣지 않는 규칙(10분)은 그대로다 — 다시 보낼지는 보낸 쪽이 정한다. `batches` = (역할, 온 좌석, 글들) · `event_seat` = 이벤트에 싣는
 /// 좌석(없으면 온 좌석 · 종전 값 그대로). 글을 **모두** 남긴 뒤에 알린다 — 알림은 큐를 디스크에 적으므로, 하나씩 하면 뒤 역할의 글이 남겨지기 앞에 디스크에서 빠진다.
-pub(crate) fn drop_parked_expired(daemon: &Arc<Daemon>, event_seat: Option<u64>, batches: &[(String, u64, Vec<crate::state::QueueEntry>)]) {
+pub(crate) fn drop_parked_expired(
+    daemon: &Arc<Daemon>,
+    event_seat: Option<u64>,
+    batches: &[(String, u64, Vec<crate::state::QueueEntry>)],
+    disk: std::sync::MutexGuard<'_, ()>,
+) {
     let now = now_epoch();
     let batches: Vec<_> = batches.iter().filter(|(_, _, entries)| !entries.is_empty()).collect();
     let saved: Vec<bool> = batches
@@ -7123,6 +7131,7 @@ pub(crate) fn drop_parked_expired(daemon: &Arc<Daemon>, event_seat: Option<u64>,
             }
         })
         .collect();
+    drop(disk); // tell_undelivered → enqueue_into_seat → persist_queue_state
     for ((role, from, entries), saved) in batches.into_iter().zip(saved) {
         daemon.bus.publish("queue.dropped", "queue", Some(event_seat.unwrap_or(*from)), crate::state::queue_parked_expired_payload(role, *from, entries));
         tell_undelivered(daemon, role, entries, saved);
@@ -41981,3 +41990,7 @@ mod f3_screen_probe_tests {
 #[cfg(test)]
 #[path = "reap_due_tests.rs"]
 mod aid_s5_tests;
+
+#[cfg(test)]
+#[path = "queue_disk_tests.rs"]
+mod queue_disk_tests;

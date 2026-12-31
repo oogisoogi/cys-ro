@@ -370,9 +370,11 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     발신 확인 바로 뒤에 하나씩 · 주차 만기를 `governance::drop_parked_expired` 로 모음 · 시험. 앱의 사람 글쇠는 앱의 표(operator_token)를 실어 관문을 그대로 지나고 그 뒤의
   //     쓰는 바이트와 판정은 글자 같음(시험 = vendcore_1230_tests n3_other_messages…). state.rs = 주차분을 디스크에 함께 적음 · 만기 정리를 위 함수로.
   //   · ★1.1.30 합침(TICKET=cysr1130-join-1231 · 의식적 재핀) handlers.rs = 바로 위 둘(1.1.29 의 시험 하나 + 1.1.30 러스트)이 한 파일에 든 것뿐 — 제품 줄은 c8b3bcec0 과 글자 같음. state.rs 그대로.
+  //   · ★1.1.31(w20-cysr-31-1231 · 의식적 재핀) 주차 상속·queue.clear(handlers.rs)와 자력 종료·큐 저장(state.rs)이 같은 잠금을 쓴다.
+  //     surface.send_text·surface.send_key 두 갈래와 PTY 쓰기 코드는 1.1.30과 바이트가 같다.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "70feac1c38aab4a2d00a976fc3361a2f16eff77c9f851002fa13cc23eac946c7",
-    "src/bin/cysd/state.rs": "38aafb90e73b7e3e94d5a351ac2f823e5ca04108b876238954a182bd5e095cc8",
+    "src/bin/cysd/handlers.rs": "e6417b58aba8901518df2c03a0e23269887851eab0f60dcc128514387585d707",
+    "src/bin/cysd/state.rs": "76291ed2345fb7ae34633a4dba1dc1c28794ece5f6d48dd2d12114ea55290f9e",
   };
   it("카드의 답을 못 넣은 까닭 — 화면이 가르는 데 쓰는 글이 데몬의 거절 글에 그대로 있다(TICKET=cysr1129-join-1230)", () => {
     for (const said of ["좌석에 답을 넣지 못했다({why})", "좌석에 답을 넣으려 했으나 들어간 것을 확인하지 못했다"]) expect(rs("src/bin/cysd/handlers.rs")).toContain(said);

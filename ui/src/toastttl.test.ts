@@ -147,6 +147,12 @@ describe("★(1.1.8 U4) 자동 갱신 롤백 실패 안내(update-rollback-faile
     expect(toastTtl("volatile", "perm-x").ttlMs).toBe(VOLATILE_TTL_MS);
   });
 
+  it("(1.1.30 · vr-1130join G3 · master#9b9dca56) 고친 파일 알림(pack-kept)도 평생 한 번뿐이라 같은 길 — 10분 · 못 본 채 사라지면 배너 한 번 · 이름은 main.ts 가 쓰는 것", () => {
+    expect(readFileSync(new URL("./main.ts", import.meta.url), "utf-8")).toContain('kind === "pack-kept") stickyToast("pack-kept", ');
+    expect([toastTtl("sticky", "pack-kept").ttlMs, needsExpiryBanner("pack-kept")]).toEqual([GUIDE_TTL_MS, true]);
+    for (const id of ["pack-kept-x", "pack-apply"]) expect([toastTtl("sticky", id).ttlMs, needsExpiryBanner(id)]).toEqual([STICKY_TTL_MS, false]);
+  });
+
   it("needsExpiryBanner(update-rollback-failed) = true — 하루 1회만 나오는 안내라 만료 때 OS 배너로 한 번 더 알린다", () => {
     expect(needsExpiryBanner(ID)).toBe(true);
     expect(needsExpiryBanner("update-rollback-failed")).toBe(true);
@@ -179,8 +185,8 @@ describe("★(1.1.8 U4) 자동 갱신 롤백 실패 안내(update-rollback-faile
       expect({ 목록: name, 존재: m !== null }).toEqual({ 목록: name, 존재: true });
       return (m![1].match(/"([^"]*)"/g) ?? []).map((x) => x.slice(1, -1));
     };
-    expect(listOf("GUIDE_STICKY_IDS")).toEqual([ID]);
-    expect(listOf("BANNER_ON_EXPIRY_IDS")).toEqual([ID]);
+    expect(listOf("GUIDE_STICKY_IDS")).toEqual([ID, "pack-kept"]);
+    expect(listOf("BANNER_ON_EXPIRY_IDS")).toEqual([ID, "pack-kept"]);
     // 모듈 결합 금지 — toastttl.ts 는 updateresult.ts 를 import 하지 않는다(값만 같게 둔다)
     expect(/from\s+["']\.\/updateresult["']/.test(ttl)).toBe(false);
   });

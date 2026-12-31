@@ -193,6 +193,102 @@ fn cysr_1131_45_close_copy_before_snapshot() {
     });
 }
 
+fn expired_notice(d: &Arc<Daemon>) -> (String, String) {
+    let sender = seat(d, "worker");
+    let mut e = d.next_queue_entry("남긴 본문".into(), Some(cys::surface_ref(sender.0.id)), "send");
+    e.enqueued_at -= 700.0;
+    let id = e.id.clone();
+    d.parked_queues.lock().unwrap().insert("worker-4".into(), crate::state::ParkedQueue {
+        parked_at: e.enqueued_at, from_surface: 77, entries: vec![e],
+    });
+    sweep_parked_queues(d);
+    let q = sender.0.pending_queue.lock().unwrap();
+    assert_eq!(q.len(), 1);
+    assert_eq!(q[0].origin, UNDELIVERED_NOTICE_ORIGIN);
+    (id, q[0].text.clone())
+}
+
+/// 앞 판은 원장만 못 쓴 경우에도 이미 저장한 글을 못 남겼다고 알린다.
+#[test]
+fn cysr_1131_45_notice_ledger_failure() {
+    fixture(|d, _| {
+        std::fs::create_dir(crate::delivery::ledger_path(&d.socket_path)).unwrap();
+        let (id, notice) = expired_notice(d);
+        let path = crate::dropped_text::path(&d.socket_path, Some("worker-4"));
+        let row: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(row["queue_entry_id"], id);
+        assert_eq!(row["text"], "남긴 본문");
+        assert!(d.bus.tail(200).iter().any(|e| e["name"] == "delivery.record_failed"));
+        assert!(notice.contains("grep -E") && notice.contains(&id) && notice.contains(path.to_str().unwrap()), "{notice}");
+    });
+}
+
+/// 앞 판의 경로 안 따옴표는 셸의 따옴표를 먼저 닫아 복구 명령이 실패한다.
+#[cfg(unix)]
+#[test]
+fn cysr_1131_45_notice_quoted_path() {
+    fixture(|d, root| {
+        crate::delivery::tests::use_quoted_subdir(root);
+        let (id, notice) = expired_notice(d);
+        let cmd = notice.split_once("다시 꺼내기: ").unwrap().1.split_once(" · 지금도").unwrap().0;
+        let out = std::process::Command::new("/bin/sh").env_clear().env("PATH", "/usr/bin:/bin")
+            .args(["-c", cmd]).output().unwrap();
+        assert!(out.status.success(), "{notice}");
+        let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(row["queue_entry_id"], id);
+        assert_eq!(row["text"], "남긴 본문");
+    });
+}
+
+/// 앞 판은 마지막 중괄호가 없는 줄도 이미 남긴 글로 세어 읽히는 줄이 0건이다.
+#[test]
+fn cysr_1131_45_retry_torn_row() {
+    fixture(|d, root| {
+        let path = root.path().join("copy.jsonl");
+        let e = d.next_queue_entry("다시 적을 글".into(), None, "send");
+        let save = || crate::dropped_text::save_locked(&path, 1, None, std::slice::from_ref(&e), "dropped", 1.0).unwrap();
+        save();
+        let full = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, full.strip_suffix("}\n").unwrap()).unwrap();
+        save();
+        save();
+        let rows: Vec<Value> = std::fs::read_to_string(&path).unwrap().lines()
+            .filter_map(|line| serde_json::from_str(line).ok()).collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["queue_entry_id"], e.id);
+        assert_eq!(rows[0]["text"], e.text);
+    });
+}
+
+/// 앞 판은 큐 잠금 직전에 인계된 글까지 지우고 마지막 글을 지워도 막힘 표시가 남는다.
+#[test]
+fn cysr_1131_45_sign_reservation_and_blocked() {
+    fixture(|d, _| {
+        let target = seat(d, "worker");
+        let s = &target.0;
+        let e = d.next_queue_entry("!예전 글".into(), None, "send");
+        let id = e.id.clone();
+        s.pending_queue.lock().unwrap().push_back(e);
+        *s.queue_blocked.lock().unwrap() = Some(("보류".into(), now_epoch()));
+        let writer = s.clone();
+        before_lock(move || {
+            let _q = writer.pending_queue.lock().unwrap();
+            *writer.inject_reservation.lock().unwrap() = Some(crate::state::InjectReservation {
+                ids: vec![id],
+                guard: Arc::new(crate::state::InjectGuard::new(None, writer.output_gen.clone(), false, None)),
+            });
+        });
+        drop_shell_sign(d, s);
+        assert_eq!(s.pending_queue.lock().unwrap().len(), 1);
+        assert!(s.queue_blocked.lock().unwrap().is_some());
+        assert!(!d.bus.tail(200).iter().any(|e| e["name"] == "queue.dropped"));
+        *s.inject_reservation.lock().unwrap() = None;
+        drop_shell_sign(d, s);
+        assert!(s.pending_queue.lock().unwrap().is_empty());
+        assert!(s.queue_blocked.lock().unwrap().is_none());
+    });
+}
+
 /// 앞 판은 목록을 떠난 좌석에 보류 글을 넣고, 끝난 좌석의 만료분도 활성으로 옮긴다.
 #[test]
 fn cysr_1131_45_send_vacant_and_revive() {

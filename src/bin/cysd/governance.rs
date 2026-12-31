@@ -5535,17 +5535,22 @@ fn drop_shell_sign(daemon: &Daemon, s: &crate::state::Surface) {
         return;
     }
     let disk = daemon.hold_queue_disk();
-    let in_flight: Vec<String> =
-        s.inject_reservation.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.ids.clone()).unwrap_or_default();
-    let bad = |e: &crate::state::QueueEntry| e.origin != AGY_ORIGIN_HUMAN && !in_flight.contains(&e.id) && cys::shell_sign::runs(&e.text);
     let role = s.role.lock().unwrap().clone();
+    queue_lock_seam();
     let dropped: Vec<crate::state::QueueEntry> = {
         let mut q = s.pending_queue.lock().unwrap();
+        // 아래 agy 갈래와 같이 큐를 잡은 뒤에 인계 번호를 읽는다.
+        let in_flight: Vec<String> =
+            s.inject_reservation.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.ids.clone()).unwrap_or_default();
+        let bad = |e: &crate::state::QueueEntry| e.origin != AGY_ORIGIN_HUMAN && !in_flight.contains(&e.id) && cys::shell_sign::runs(&e.text);
         if !q.iter().any(bad) {
             return;
         }
         let (drop, keep): (Vec<_>, Vec<_>) = q.drain(..).partition(bad);
         q.extend(keep);
+        if q.is_empty() {
+            *s.queue_blocked.lock().unwrap() = None;
+        }
         drop
     };
     record_active_drain(daemon, s.id, role.as_deref(), &dropped, cys::shell_sign::CODE);
@@ -7143,10 +7148,11 @@ pub(crate) fn drop_parked_expired(
     let saved: Vec<bool> = batches
         .iter()
         .map(|(role, from, entries)| {
-            crate::delivery::record_queue_tombstones_for(daemon, *from, Some(role), entries, "parked_expired", now) || {
+            let (saved, recorded) = crate::delivery::record_queue_drop(daemon, *from, Some(role), entries, "parked_expired", now);
+            if !recorded {
                 crate::delivery::record_queue_tombstone_rows(daemon, *from, entries, "parked_expired", now);
-                false
             }
+            saved
         })
         .collect();
     drop(disk); // tell_undelivered → enqueue_into_seat → persist_queue_state
@@ -7169,10 +7175,19 @@ fn tell_undelivered(daemon: &Arc<Daemon>, role: &str, entries: &[crate::state::Q
     }
     let head = daemon.roles.lock().unwrap().get("master").copied().filter(|_| role != "master");
     let path = crate::dropped_text::path(&daemon.socket_path, Some(role));
+    // 평소에는 원래의 작은따옴표를 유지한다. 안에도 작은따옴표가 있으면 팩과 같은 셸 인용을 쓴다.
+    let word = if path.to_string_lossy().contains('\'') {
+        cys::pack::hook_path_word(&path).ok()
+    } else {
+        Some(format!("'{}'", path.display()))
+    };
     for (sender, ids) in by_sender {
         let n = ids.len();
         let place = if saved {
-            format!("글은 남겨 두었어요 — 다시 꺼내기: grep -E '\"queue_entry_id\":\"({})\"' '{}'", ids.join("|"), path.display())
+            match &word {
+                Some(word) => format!("글은 남겨 두었어요 — 다시 꺼내기: grep -E '\"queue_entry_id\":\"({})\"' {}", ids.join("|"), word),
+                None => format!("글은 남겨 두었어요 — 파일 위치: {:?} · 글 번호: {}", path, ids.join(", ")),
+            }
         } else {
             "글은 파일에 남기지 못했어요".to_string()
         };

@@ -443,8 +443,21 @@ pub fn record_queue_tombstones_for(
     reason: &str,
     at: f64,
 ) -> bool {
+    let (saved, recorded) = record_queue_drop(daemon, surface_id, role, entries, reason, at);
+    saved && recorded
+}
+
+/// (본문 보관, 묘비 기록). 보관이 실패하면 묘비는 시도하지 않는다. 만기 알림에는 첫 결과만 쓴다.
+pub(crate) fn record_queue_drop(
+    daemon: &crate::state::Daemon,
+    surface_id: u64,
+    role: Option<&str>,
+    entries: &[crate::state::QueueEntry],
+    reason: &str,
+    at: f64,
+) -> (bool, bool) {
     if entries.is_empty() {
-        return true;
+        return (true, true);
     }
     // ★(0.14.31 · triage 2026-09-08 · codex) 묘비 줄에 **디렉터리 내구화 능력**을 싣는다 —
     //   삭제 허가의 근거가 되는 줄이므로, 그 줄이 담긴 파일 이름 자체가 내구화되지 못하는
@@ -472,9 +485,9 @@ pub fn record_queue_tombstones_for(
             Some(surface_id),
             json!({"origin": Origin::QueueTombstone.as_str(), "path": text_file.display().to_string(), "error": why}),
         );
-        return false;
+        return (false, false);
     }
-    record_queue_tombstone_rows(daemon, surface_id, entries, reason, at)
+    (true, record_queue_tombstone_rows(daemon, surface_id, entries, reason, at))
 }
 
 /// 묘비 줄만(글 남기기 없음) — 위 함수의 뒤 절반이고, 글을 못 남겼어도 어차피 지우는 길(`governance::record_active_drain`)이 따로 부른다.
@@ -1514,6 +1527,13 @@ pub(crate) mod tests {
         let dir = new_isolated_dir(tag);
         let prev = THREAD_STATE_ROOT.with(|c| c.borrow_mut().replace(dir.clone()));
         StateDirGuard { dir, prev }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn use_quoted_subdir(root: &StateDirGuard) {
+        let dir = root.path().join("작업'보관 공용 자료");
+        std::fs::create_dir(&dir).unwrap();
+        THREAD_STATE_ROOT.with(|c| *c.borrow_mut() = Some(dir));
     }
 
     /// 가드를 돌려줄 자리가 없는 **공용 하네스**(`tmp_daemon`·`daemon_with_acl`)용 —

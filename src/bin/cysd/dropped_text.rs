@@ -119,12 +119,18 @@ pub fn save_locked(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(format!("{}: {e}", p.display())),
     };
-    let seen = String::from_utf8_lossy(&old);
+    // 끊긴 줄(UTF-8 중간 포함)은 중복의 근거가 아니다. 배치마다 한 번만 읽는다.
+    let seen: std::collections::HashSet<(String, String)> = old
+        .split(|b| *b == b'\n')
+        .filter_map(|line| {
+            let row: serde_json::Value = serde_json::from_slice(line).ok()?;
+            Some((row["queue_entry_id"].as_str()?.to_owned(), row["text"].as_str()?.to_owned()))
+        })
+        .collect();
     let mut add = String::new();
     for e in entries.iter().filter(|e| !e.text.trim().is_empty()) {
         let text = scrub(&e.text);
-        let (id_part, text_part) = (format!("\"queue_entry_id\":{}", json!(e.id)), format!("\"text\":{}", json!(text)));
-        if seen.lines().any(|l| l.contains(&id_part) && l.contains(&text_part)) {
+        if seen.contains(&(e.id.clone(), text.clone())) {
             continue;
         }
         let row = json!({

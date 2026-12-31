@@ -204,7 +204,7 @@ fn plan_hold(state: &Value, ack: &Ack, current: u64) -> Plan {
     match held_seq(state, current) {
         Some(seq) if ack.last_hold_seq.is_none_or(|s| s < seq) => {
             let next = Ack { last_hold_seq: Some(seq), ..ack.clone() };
-            let toast = Toast { toast_id: TOAST_ID_RESULT, result_id: format!("{HOLD_ID}{seq}"), title: TITLE_INSTALLED_REVOKED, body: TEXT_PACK_HOLD.into() };
+            let toast = Toast { toast_id: "update-hold", result_id: format!("{HOLD_ID}{seq}"), title: TITLE_INSTALLED_REVOKED, body: TEXT_PACK_HOLD.into() };
             Plan::Show { ack: next, toast }
         }
         _ => Plan::Nothing,

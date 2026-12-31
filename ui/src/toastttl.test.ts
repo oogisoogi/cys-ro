@@ -185,8 +185,8 @@ describe("★(1.1.8 U4) 자동 갱신 롤백 실패 안내(update-rollback-faile
       expect({ 목록: name, 존재: m !== null }).toEqual({ 목록: name, 존재: true });
       return (m![1].match(/"([^"]*)"/g) ?? []).map((x) => x.slice(1, -1));
     };
-    expect(listOf("GUIDE_STICKY_IDS")).toEqual([ID, "pack-kept"]);
-    expect(listOf("BANNER_ON_EXPIRY_IDS")).toEqual([ID, "pack-kept"]);
+    expect(listOf("GUIDE_STICKY_IDS")).toEqual([ID, "pack-kept", "update-hold"]);
+    expect(listOf("BANNER_ON_EXPIRY_IDS")).toEqual([ID, "pack-kept", "update-hold"]);
     // 모듈 결합 금지 — toastttl.ts 는 updateresult.ts 를 import 하지 않는다(값만 같게 둔다)
     expect(/from\s+["']\.\/updateresult["']/.test(ttl)).toBe(false);
   });

@@ -8,8 +8,23 @@
 import { describe, it, expect } from "bun:test";
 import { readFileSync } from "node:fs";
 import { latestOnly, parseResultNotice, seatsBlockedText, SEATS_NOTE_POLL_MS, UPDATE_RESULT_TOAST_ID, UPDATE_ROLLBACK_FAILED_TOAST_ID } from "./updateresult";
+import { GUIDE_TTL_MS, needsExpiryBanner, STICKY_TTL_MS, toastTtl } from "./toastttl";
 
 const ok = { toast_id: "update-result", result_id: "r-1", title: "자비스 새 판", body: "자비스가 새 판으로 바뀌었어요. 하던 일은 그대로 이어집니다." };
+
+describe("(1.1.30 · vr-1130join G3 · master#cfb3336a) 「새 판을 못 받고 있음」 알림은 제 이름으로 와서 10분 남는다", () => {
+  const rs = readFileSync(new URL("../../src-tauri/src/updnotice.rs", import.meta.url), "utf-8");
+  const id = /toast_id: "([a-z-]+)", result_id: format!\("\{HOLD_ID\}/.exec(rs)?.[1] ?? "";
+  it("보내는 이름을 화면이 받고 · 10분 + 배너 한 번 · 앞의 두 이름과 다르다", () => {
+    expect(parseResultNotice({ ...ok, toast_id: id })?.toastId).toBe(id);
+    expect([toastTtl("sticky", id).ttlMs, needsExpiryBanner(id)]).toEqual([GUIDE_TTL_MS, true]);
+    expect([UPDATE_RESULT_TOAST_ID, UPDATE_ROLLBACK_FAILED_TOAST_ID]).not.toContain(id);
+  });
+  it("결과 알림(update-result)은 종전대로 60초 · 배너 없음 · 모르는 이름은 버린다", () => {
+    expect([toastTtl("sticky", UPDATE_RESULT_TOAST_ID).ttlMs, needsExpiryBanner(UPDATE_RESULT_TOAST_ID)]).toEqual([STICKY_TTL_MS, false]);
+    for (const x of [`${id}-x`, "update", "pack-kept", ""]) expect(parseResultNotice({ ...ok, toast_id: x })).toBeNull();
+  });
+});
 
 describe("parseResultNotice — 응답 모양 의심", () => {
   it("정상 응답 → 알림 1건(필드 이름을 화면 쪽 이름으로)", () => {

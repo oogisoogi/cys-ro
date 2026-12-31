@@ -42,7 +42,7 @@ export const GUIDE_TTL_MS = 600_000;
 /** GUIDE_TTL_MS 를 받는 sticky id **접두**(폴더 접근 안내) — 접두가 우연히 겹치는 다른 id 는 연장하지 않는다(정확히 `perm-` 접두만). */
 const GUIDE_STICKY_PREFIXES = ["perm-"] as const;
 /** GUIDE_TTL_MS 를 받는 sticky id **정확 일치**(하루 1회만 나오는 안내 · `pack-kept` = 고친 파일마다 한 번뿐인 안내) — 접두 일치가 아니다(`update-rollback-failed-x` 는 연장하지 않는다). */
-const GUIDE_STICKY_IDS = ["update-rollback-failed", "pack-kept"] as const;
+const GUIDE_STICKY_IDS = ["update-rollback-failed", "pack-kept", "update-hold"] as const;
 
 /**
  * ★(TICKET=cysr-1122-ui-main · E#4 · 오르카 #51229) 토스트 칸 위에 마우스가 있는 동안 사라짐 타이머를 멈추고,
@@ -83,7 +83,7 @@ const BANNER_ON_EXPIRY_PREFIXES = ["purge-fail-"] as const;
  * TTL 만료 시 OS 네이티브 배너로 1회 보강할 sticky id **정확 일치** — ★(1.1.8 U4) 롤백 실패 안내는 하루 1회만 나오므로 10분 안에 못 본 채
  * 만료되면 사용자가 다시 설치해야 한다는 사실 자체를 모른다(값은 updateresult.ts 의 UPDATE_ROLLBACK_FAILED_TOAST_ID).
  */
-const BANNER_ON_EXPIRY_IDS = ["update-rollback-failed", "pack-kept"] as const;
+const BANNER_ON_EXPIRY_IDS = ["update-rollback-failed", "pack-kept", "update-hold"] as const;
 
 /** (1.1.30 · 11-1) 같은 자리를 갱신하되 짧게 두는 알림 — 창에서 글을 복사했다는 표시(여러 번 복사해도 한 장 · 8초). */
 const SHORT_STICKY_IDS = ["seat-copied"] as const;

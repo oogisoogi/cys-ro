@@ -3,7 +3,7 @@
 // 1.1.8 부터 앱에는 「업데이트」 단추·배지·확인 창이 없다(§5-1 — 사용자가 누르는 갱신 단추 0). 갱신은 데몬이 쉬는 시간에 알아서 하고,
 // 앱은 그 **결과**를 다음 창에서 토스트 1개로 알리기만 한다. 판정·장부 기록(①② 표시 전 기록 · ④ 닫기)은 백엔드
 // (`src-tauri/src/updnotice.rs`)가 하고, 이 모듈은 백엔드 응답의 모양을 의심해 화면에 올릴 값만 골라낸다.
-// ★응답은 신뢰하지 않는다 — 토스트 id 는 아래 두 값만 받고(다른 id 로 남의 토스트를 덮지 않게), 문자열은 제어문자가 있으면 통째로 버린다.
+// ★응답은 신뢰하지 않는다 — 토스트 id 는 아래 세 값만 받고(다른 id 로 남의 토스트를 덮지 않게), 문자열은 제어문자가 있으면 통째로 버린다.
 //   렌더는 main.ts 가 stickyToast(textContent) 로만 한다(HTML 삽입 없음).
 //
 // ★이 모듈의 불변식(updateresult.test.ts 가 핀으로 고정 — starvednotice.ts 와 같다):
@@ -42,7 +42,7 @@ export function parseResultNotice(v: unknown): ResultNotice | null {
   if (typeof v !== "object" || v === null) return null;
   const o = v as Record<string, unknown>;
   const toastId = o.toast_id;
-  if (toastId !== UPDATE_RESULT_TOAST_ID && toastId !== UPDATE_ROLLBACK_FAILED_TOAST_ID) return null;
+  if (toastId !== UPDATE_RESULT_TOAST_ID && toastId !== UPDATE_ROLLBACK_FAILED_TOAST_ID && toastId !== "update-hold") return null; // (1.1.30) update-hold = 「새 판을 못 받고 있음」(updnotice.rs plan_hold)
   const resultId = typeof o.result_id === "string" && /^[A-Za-z0-9._:-]{1,64}$/.test(o.result_id) ? o.result_id : null;
   const title = cleanText(o.title, false);
   const body = cleanText(o.body, false); // 알림 1줄(설계 §6-1 · 2판 codex 1R ⑥ — 노트도 같은 줄에 붙는다)

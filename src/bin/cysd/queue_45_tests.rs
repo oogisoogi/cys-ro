@@ -1,0 +1,153 @@
+//! w20-cysr-45-1231. 실제 처리기의 큐 잠금 바로 앞에서 한 번만 끼어든다.
+use super::{
+    deliver_queued, drop_shell_sign, hold_for_vacant_seat, now_epoch, revive_queue_entry,
+    sweep_parked_queues, Daemon, QueueOpDenied, ReapEnvGuard, PACK_ENV_LOCK, UNDELIVERED_NOTICE_ORIGIN,
+};
+use crate::state::Surface;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{atomic::Ordering, Arc};
+use std::time::{Duration, Instant};
+
+thread_local! {
+    static BEFORE_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
+
+pub(crate) fn queue_lock_seam() {
+    if let Some(step) = BEFORE_LOCK.with(|slot| slot.take()) {
+        step();
+    }
+}
+
+fn before_lock(step: impl FnOnce() + 'static) {
+    BEFORE_LOCK.with(|slot| assert!(slot.replace(Some(Box::new(step))).is_none()));
+}
+
+fn rpc(d: &Arc<Daemon>, method: &str, params: Value) -> Value {
+    let req = cys::Request { id: json!(1), method: method.into(), params };
+    let crate::handlers::Reply::Single(r) = crate::handlers::dispatch(d, req, None) else { panic!("단일 응답") };
+    r
+}
+
+pub(crate) fn fixture(run: impl FnOnce(&Arc<Daemon>, &crate::delivery::tests::StateDirGuard)) {
+    let _lock = PACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = crate::delivery::tests::isolate_state_dir("queue-45");
+    let home = root.path().to_str().unwrap();
+    #[cfg(unix)]
+    let shell = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.path().join("fixture-shell");
+        std::fs::write(&path, "#!/bin/sh\nread -r line\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+    #[cfg(windows)]
+    let shell = std::path::PathBuf::from("cmd.exe");
+    let _env = ReapEnvGuard::set(&[
+        ("HOME", home), ("USERPROFILE", home), ("CYS_PACK_DIR", home),
+        ("CYS_STATE_DIR", home), ("CYS_SHELL", shell.to_str().unwrap()),
+    ]);
+    run(&Daemon::new(root.path().join("cysd.sock")), &root);
+}
+
+pub(crate) struct Seat(pub(crate) Arc<Surface>);
+impl Drop for Seat {
+    fn drop(&mut self) {
+        crate::seat_proc::kill_and_reap(&self.0.child);
+    }
+}
+
+pub(crate) fn seat(d: &Arc<Daemon>, role: &str) -> Seat {
+    let cwd = crate::state::state_dir(&d.socket_path).to_string_lossy().into_owned();
+    #[cfg(unix)]
+    let cmd = "read -r line";
+    #[cfg(windows)]
+    let cmd = "set /p line=";
+    let s = crate::pty_test_support::retry_on_pty_exhaustion("queue-45", || {
+        d.create_surface(Some(cwd.clone()), Some(cmd.into()), None, Some(role.into()), 24, 80)
+    }).unwrap();
+    s.seat_agent_cache.store(true, Ordering::Relaxed);
+    Seat(s)
+}
+
+fn owner_close(d: &Arc<Daemon>, sid: u64) {
+    let r = rpc(d, "surface.close", json!({"surface_id": sid, "owner_token": d.operator_token}));
+    assert_eq!(r["ok"], true, "{r}");
+    let until = Instant::now() + Duration::from_secs(10);
+    while !d.bus.tail(200).iter().any(|e| e["name"] == "surface.exited" && e["surface_id"] == sid) {
+        assert!(Instant::now() < until, "종료 처리 미완료");
+        std::thread::yield_now();
+    }
+}
+
+/// 앞 판은 닫기와 EOF가 모두 끝난 뒤 본문·Return을 사라진 큐에 넣고 성공을 알린다.
+#[test]
+fn cysr_1131_45_send_after_close() {
+    fixture(|d, _| {
+        for method in ["surface.send_text", "surface.send_key"] {
+            let target = seat(d, "worker");
+            let sid = target.0.id;
+            let closer = d.clone();
+            before_lock(move || owner_close(&closer, sid));
+            let mut params = json!({"surface_id": sid, "queued": true});
+            if method == "surface.send_text" {
+                params["text"] = json!("보낼 글");
+            } else {
+                params["key"] = json!("Return");
+            }
+            let r = rpc(d, method, params);
+            assert!(d.get_surface(sid).is_none(), "삽입 직전까지 도달하지 않았다: {r}");
+            assert_eq!(r["error"]["code"], "not_found", "{r}");
+            assert!(r["result"].get("queued").is_none() && r["result"].get("durable").is_none());
+            assert!(target.0.pending_queue.lock().unwrap().is_empty());
+            assert!(!d.bus.tail(200).iter().any(|e| e["name"] == "queue.enqueued" && e["surface_id"] == sid));
+        }
+    });
+}
+
+/// 앞 판은 같은 번호의 다른 객체도, 목록에 남은 종료 좌석도 처음 찾은 좌석으로 친다.
+#[test]
+fn cysr_1131_45_send_replaced_or_exited() {
+    fixture(|d, _| {
+        let target = seat(d, "worker");
+        let other = seat(d, "worker-2");
+        let sid = target.0.id;
+        for replaced in [true, false] {
+            let (dd, s, other) = (d.clone(), target.0.clone(), other.0.clone());
+            before_lock(move || {
+                if replaced {
+                    dd.surfaces.lock().unwrap().insert(sid, other);
+                } else {
+                    s.exited.store(true, Ordering::Relaxed);
+                }
+            });
+            let r = rpc(d, "surface.send_text", json!({"surface_id": sid, "queued": true, "text":"한 건"}));
+            d.surfaces.lock().unwrap().insert(sid, target.0.clone());
+            target.0.exited.store(false, Ordering::Relaxed);
+            assert_eq!(r["error"]["code"], "not_found", "{r}");
+            assert!(!d.bus.tail(200).iter().any(|e| e["name"] == "queue.enqueued"));
+        }
+    });
+}
+
+/// 앞 판은 목록을 떠난 좌석에 보류 글을 넣고, 끝난 좌석의 만료분도 활성으로 옮긴다.
+#[test]
+fn cysr_1131_45_send_vacant_and_revive() {
+    fixture(|d, _| {
+        let target = seat(d, "worker");
+        let s = &target.0;
+        d.surfaces.lock().unwrap().remove(&s.id);
+        let held = hold_for_vacant_seat(d, s, "보류", None, Value::Null, "surface.send_text", None);
+        d.surfaces.lock().unwrap().insert(s.id, s.clone());
+        assert!(held.is_none());
+        let mut e = d.next_queue_entry("만료".into(), None, "send");
+        e.expired_at = Some(now_epoch());
+        s.expired_queue.lock().unwrap().push_back(e.clone());
+        s.exited.store(true, Ordering::Relaxed);
+        let result = revive_queue_entry(d, &e.id, Some(s.id), now_epoch());
+        s.exited.store(false, Ordering::Relaxed);
+        assert!(matches!(result, Err(QueueOpDenied::NotFound)));
+        assert!(s.pending_queue.lock().unwrap().is_empty());
+        assert_eq!(s.expired_queue.lock().unwrap().len(), 1);
+    });
+}

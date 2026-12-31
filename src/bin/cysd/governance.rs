@@ -3064,7 +3064,9 @@ fn enqueue_master_wakeup_replacing(daemon: &Arc<Daemon>, detected_sid: u64, what
     let mut suppressed = false;
     let mut replaced: Vec<crate::state::QueueEntry> = Vec::new();
     let enqueued = {
-        let mut q = s.pending_queue.lock().unwrap();
+        let Some((_surfaces, mut q)) = lock_live_queue(daemon, &s) else {
+            return MasterWoken::NoMaster;
+        };
         // 락 순서: pending_queue → APPROVAL_WAKEUP_RECENT. 이 static 은 여기서만 잡히므로
         // 역순 획득자가 존재할 수 없다(데드락 무관).
         let mut recent = approval_wakeup_recent()
@@ -5440,6 +5442,22 @@ pub fn agent_seat_vacant_now(s: &crate::state::Surface) -> bool {
     agent_seat_vacant_verdict(true, seat, root_is_shell, root_is_agent)
 }
 
+/// 삽입이 끝날 때까지 좌석 표와 큐를 함께 쥔다. 종료 처리가 큐를 먼저 비웠으면 그 뒤에 넣지 않는다.
+pub(crate) fn lock_live_queue<'a>(
+    daemon: &'a Daemon,
+    s: &'a crate::state::Surface,
+) -> Option<(
+    std::sync::MutexGuard<'a, HashMap<u64, Arc<crate::state::Surface>>>,
+    std::sync::MutexGuard<'a, std::collections::VecDeque<crate::state::QueueEntry>>,
+)> {
+    let surfaces = daemon.surfaces.lock().unwrap();
+    let q = s.pending_queue.lock().unwrap();
+    if !std::ptr::eq(surfaces.get(&s.id)?.as_ref(), s) || s.exited.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some((surfaces, q))
+}
+
 /// ★v115-restore(A3) — 빈 에이전트 좌석(`agent_seat_vacant_now`)에 온 기계 유래 본문을 **타이핑하지 않고
 /// 큐에 보류**하는 단일 정의처. `surface.send_text` 와 데몬 내부 직접 주입 생산자(채널 봉투·스케줄·
 /// 부트 감독 통보·CEO 자동 라우팅)가 전부 이 함수를 쓴다 — 보류 동작이 생산자마다 갈리면 어느 한
@@ -5457,7 +5475,7 @@ pub fn hold_for_vacant_seat(
 ) -> Option<String> {
     let sid = s.id;
     let queued = {
-        let mut q = s.pending_queue.lock().unwrap();
+        let (_surfaces, mut q) = lock_live_queue(daemon, s)?;
         if q.len() >= 100 {
             None
         } else {
@@ -16236,7 +16254,10 @@ pub(crate) fn queue_expiry_pass(daemon: &Arc<Daemon>) -> bool {
         //   id 를 만들어 "이미 큐에 있으면 넣지 않는다"(멱등)가 성립한다.
         let notice_id = expired_notice_id(sender_sid, &target_ref, &ids);
         let enqueued = {
-            let mut q = sender.pending_queue.lock().unwrap();
+            let Some((_surfaces, mut q)) = lock_live_queue(daemon, &sender) else {
+                notified_ids.extend(ids);
+                continue;
+            };
             if q.iter().any(|e| e.id == notice_id) {
                 true // 이미 이 통지가 큐에 있다(크래시 뒤 재시도) — 표식만 세우면 된다
             } else if q.len() >= 100 {
@@ -16589,8 +16610,8 @@ pub(crate) fn revive_queue_entry(
 ) -> Result<(crate::state::QueueEntry, usize, bool, Option<u64>), QueueOpDenied> {
     let home = locate_queue_entry(daemon, entry_id, surface_hint).ok_or(QueueOpDenied::NotFound)?;
     if let Some(s) = &home.surface {
-        // 한 임계영역(pending → expired)에서 재탐색·이동 — 만료 스윕·배달과의 경합 차단.
-        let mut q = s.pending_queue.lock().unwrap();
+        // 좌석 표 → pending → expired 한 임계영역에서 재탐색·이동.
+        let (_surfaces, mut q) = lock_live_queue(daemon, s).ok_or(QueueOpDenied::NotFound)?;
         if let Some(e) = q.iter().find(|e| e.id == entry_id) {
             return Ok((e.clone(), q.len(), true, Some(s.id)));
         }
@@ -41994,3 +42015,14 @@ mod aid_s5_tests;
 #[cfg(test)]
 #[path = "queue_disk_tests.rs"]
 mod queue_disk_tests;
+
+// handlers.rs의 소스 핀 경계를 지키기 위해 reclaim::race_seam과 같은 방식으로 둔다.
+#[cfg(not(test))]
+#[inline(always)]
+pub(crate) fn queue_lock_seam() {}
+
+#[cfg(test)]
+#[path = "queue_45_tests.rs"]
+pub(crate) mod queue_45_tests;
+#[cfg(test)]
+pub(crate) use queue_45_tests::queue_lock_seam;

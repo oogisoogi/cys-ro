@@ -1197,6 +1197,13 @@ pub fn glob_match(pattern: &str, value: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 승계 호출부는 disk → 좌석 표를 쥔 채 역할을 바꾸기 전에 받는 큐를 확인한다.
+/// 두 좌석 큐는 겹쳐 잠그지 않는다. 확인 뒤 시작된 EOF는 disk를 기다렸다 이관분까지 거둔다.
+fn migration_target_live(next: &crate::state::Surface) -> bool {
+    let _q = next.pending_queue.lock().unwrap();
+    !next.exited.load(Ordering::Relaxed)
+}
+
 /// ★SEAT 승계 시 큐 이관 — 보고 유실 0.
 /// 구 좌석의 pending_queue 에는 좌석이 비어 있는 동안 보류된 role 앞 메시지(리뷰어 verdict·워커
 /// 보고·wakeup)가 쌓여 있다. role 만 옮기고 큐를 두고 오면 그 보고는 **영영 배달되지 않는다**
@@ -1217,6 +1224,7 @@ fn migrate_seat_queue(
     prev: &Arc<crate::state::Surface>,
     next: &Arc<crate::state::Surface>,
     role: &str,
+    disk: std::sync::MutexGuard<'_, ()>,
 ) {
     // ★(0.14.31 · triage 2026-09-08 · codex blocking) 승계도 **예약 프로토콜에 참여**한다.
     //   종전에는 활성 큐를 무조건 `drain` 해서 결판 대기 중인(예약된) 항목까지 신 좌석으로
@@ -1236,6 +1244,7 @@ fn migrate_seat_queue(
             nq.push_back(entry);
         }
     }
+    drop(disk);
     daemon.bus.publish(
         "queue.migrated",
         "queue",
@@ -1259,6 +1268,7 @@ fn migrate_seat_queue(
 fn inherit_parked_queue(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>, role: &str) {
     let disk = daemon.hold_queue_disk();
     let now = crate::state::now_epoch();
+    let Some((surfaces, mut nq)) = governance::lock_live_queue(daemon, next) else { return };
     let taken = daemon.parked_queues.lock().unwrap().remove(role);
     let Some(mut pq) = taken else {
         return;
@@ -1278,6 +1288,16 @@ fn inherit_parked_queue(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>,
     pq.entries = alive;
     // ★1.1.30(N4 ㉯) 글 남기기 · 묘비 · `queue.dropped` · 보낸 좌석에 한 줄 — 치우기 틱과 같은 함수. 안에서 큐를 디스크에 적으므로 **살아 있는 글을 새 좌석에 옮긴 뒤**에
     //   부른다(앞에서 부르면 그 글이 어느 큐에도 없는 채로 적혀, 바로 뒤에 데몬이 꺼질 때 기록 없이 사라진다 · codex 1R).
+    // (조각 6b · codex 2R M5) 주차 중 받은 팀 정지 크레딧을 항목 `paused_total_secs` 로 옮긴다 — 활성 큐 TTL 은 그 값만 보므로,
+    //   안 옮기면 주차를 살아남은 항목이 승계 직후 다음 틱에 만료된다. 꺼내며 0 으로(다시 주차돼도 겹쳐 더하지 않음).
+    for e in pq.entries.iter_mut() {
+        e.paused_total_secs += daemon.teams.take_parked_credit(&e.id);
+    }
+    for entry in pq.entries.iter().cloned() {
+        nq.push_back(entry);
+    }
+    drop(nq);
+    drop(surfaces);
     if pq.entries.is_empty() {
         governance::drop_parked_expired(daemon, Some(next.id), &gone, disk);
         // 살아남은 상속분이 없어도 알림은 들어간다 — 이 경우가 바로 실사고 모양이다(전량 만기 → 후임 빈손).
@@ -1286,17 +1306,6 @@ fn inherit_parked_queue(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>,
         }
         daemon.persist_queue_state(); // 알림을 WAL 에 확정(재기동 생존 — 상속분과 같은 규약) · 1.1.30: 만기분을 디스크의 주차분에서도 뺀다
         return;
-    }
-    // (조각 6b · codex 2R M5) 주차 중 받은 팀 정지 크레딧을 항목 `paused_total_secs` 로 옮긴다 — 활성 큐 TTL 은 그 값만 보므로,
-    //   안 옮기면 주차를 살아남은 항목이 승계 직후 다음 틱에 만료된다. 꺼내며 0 으로(다시 주차돼도 겹쳐 더하지 않음).
-    for e in pq.entries.iter_mut() {
-        e.paused_total_secs += daemon.teams.take_parked_credit(&e.id);
-    }
-    {
-        let mut nq = next.pending_queue.lock().unwrap();
-        for entry in pq.entries.iter().cloned() {
-            nq.push_back(entry);
-        }
     }
     daemon.bus.publish(
         "queue.inherited",
@@ -1385,7 +1394,7 @@ fn parked_expired_digest_text(from_surface: u64, gone: &[crate::state::QueueEntr
 fn push_parked_expired_digest(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>, text: String) {
     let entry = daemon.next_queue_entry(text, None, PARKED_EXPIRED_DIGEST_ORIGIN);
     let depth = {
-        let mut q = next.pending_queue.lock().unwrap();
+        let Some((_surfaces, mut q)) = governance::lock_live_queue(daemon, next) else { return };
         q.push_back(entry.clone());
         q.len()
     };
@@ -1722,11 +1731,12 @@ fn reclaim_commit(
     let master_before;
     let master_after;
     {
+        let disk = daemon.hold_queue_disk();
         let surfaces = daemon.surfaces.lock().unwrap();
         let Some(caller) = surfaces.get(&caller_sid).cloned() else {
             return Err("caller_gone");
         };
-        if caller.exited.load(Ordering::Relaxed) {
+        if !migration_target_live(&caller) {
             return Err("caller_exited");
         }
         let Some(prev) = surfaces.get(&from_surface).cloned() else {
@@ -1790,7 +1800,7 @@ fn reclaim_commit(
         *caller.caps.lock().unwrap() = crate::caps::Caps::for_role(Some(role));
         *prev.role.lock().unwrap() = None;
         *prev.caps.lock().unwrap() = crate::caps::Caps::for_role(None);
-        migrate_seat_queue(daemon, &prev, &caller, role);
+        migrate_seat_queue(daemon, &prev, &caller, role, disk);
         master_after = roles.get("master").copied();
         // ★소유권과 쿨다운은 **한 전이**다(적대검증 R1 major). 종전에는 roles 락을 놓은 뒤에
         //   `master_claimed_at` 을 갱신해서, 그 틈에 `approval.sign` 이 "소유자는 새 master ·
@@ -5485,7 +5495,10 @@ fn enqueue_bound_body(
     let team_plan = crate::team::plan_for(daemon, surface, verified_from, params.get("kind").and_then(|v| v.as_str()), &body.text);
     let mut team_full = false;
     let pushed = {
-        let mut q = surface.pending_queue.lock().unwrap();
+        let Some((_surfaces, mut q)) = governance::lock_live_queue(daemon, surface) else {
+            dispose_held_bodies(daemon, sid, vec![body], "seat_closed", None, std::time::Instant::now());
+            return err_response(id, "not_found", &format!("surface {sid} not found"));
+        };
         if q.len() >= 100 {
             None
         } else if team_plan.as_ref().is_some_and(|p| crate::team::share_over(&daemon.teams, &q, p)) {
@@ -8403,13 +8416,17 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     // ★SEAT 승계 마무리(create 경로) — create_surface_with_env 가 roles 맵을 새 surface 로
                     // 덮은 뒤이므로, 구 좌석의 role·caps 를 내리고 보류 큐를 새 좌석으로 옮긴다.
                     // claim_role 경로와 동일 규약(§migrate_seat_queue) — 두 경로가 갈라지면 한쪽만
-                    // 고쳐지는 결함이 재발한다. 락 순서: surfaces 만 잡는다(roles 는 이미 반영됨).
+                    // 고쳐지는 결함이 재발한다. 락 순서: disk → surfaces(roles 는 이미 반영됨).
                     if let Some(prev) = seat_takeover_from {
-                        let prev_s = daemon.surfaces.lock().unwrap().get(&prev).cloned();
-                        if let Some(prev_s) = prev_s {
+                        let disk = daemon.hold_queue_disk();
+                        let surfaces = daemon.surfaces.lock().unwrap();
+                        // 새 좌석이 그사이 닫히거나 끝났으면 글을 옮기지 않고 구 좌석에 그대로 둔다(사라진 큐에 넣지 않게).
+                        let live = surfaces.get(&s.id).is_some_and(|x| Arc::ptr_eq(x, &s)) && migration_target_live(&s);
+                        if let Some(prev_s) = surfaces.get(&prev).filter(|_| live) {
                             *prev_s.role.lock().unwrap() = None;
                             *prev_s.caps.lock().unwrap() = crate::caps::Caps::for_role(None);
-                            migrate_seat_queue(daemon, &prev_s, &s, &role_for_announce);
+                            migrate_seat_queue(daemon, prev_s, &s, &role_for_announce, disk);
+                            drop(surfaces);
                             daemon.persist_queue_state(); // 이관 결과를 WAL 에 확정(재기동 생존)
                             crate::governance::persist_topology(daemon);
                             // ★(W2 · G13/G14) announce 는 전이 확정 후 — spawn_failed 로 끝난 시도가
@@ -8897,8 +8914,11 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 });
                 // (조각 6b ⑦·⑩) 마스터 좌석 큐 = 팀별 몫 · 꼬리표(`kind:"progress"`) — 계획은 잠금 밖 · 몫 판정은 같은 큐 잠금 안.
                 let team_plan = crate::team::plan_for(daemon, &surface, verified_from, params.get("kind").and_then(|v| v.as_str()), &text);
+                governance::queue_lock_seam();
                 let (entry, depth) = {
-                    let mut q = surface.pending_queue.lock().unwrap();
+                    let Some((surfaces, mut q)) = governance::lock_live_queue(daemon, &surface) else {
+                        return Reply::Single(err_response(&id, "not_found", &format!("surface {sid} not found")));
+                    };
                     if q.len() >= 100 {
                         return Reply::Single(err_response(
                             &id,
@@ -8908,6 +8928,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     }
                     if let Some(p) = team_plan.as_ref().filter(|p| crate::team::share_over(&daemon.teams, &q, p)) {
                         drop(q);
+                        drop(surfaces);
                         return Reply::Single(crate::team::queue_full_team_response(daemon, &id, sid, p));
                     }
                     // ★agy 좌석 문(r6 2회차 · ChatGPT F1): 배달 시점 재판정이 갈래를 알 수 있게 출처를 적는다 —
@@ -9054,7 +9075,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     });
                     // ★v115-restore(A3): 보류 본체(큐 적재 · queue.enqueued · inject.skipped_no_agent · 로그)는
                     //   데몬 내부 직접 주입 생산자들과 **한 함수**를 쓴다(governance::hold_for_vacant_seat).
-                    crate::governance::hold_for_vacant_seat(
+                    let held = crate::governance::hold_for_vacant_seat(
                         daemon,
                         &surface,
                         &text,
@@ -9063,6 +9084,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         "surface.send_text",
                         caller_pid,
                     );
+                    if held.is_none() && governance::lock_live_queue(daemon, &surface).is_none() {
+                        return Reply::Single(err_response(&id, "not_found", &format!("surface {sid} not found")));
+                    }
                     return Reply::Single(err_response(
                         &id,
                         ERR_NO_AGENT,
@@ -9974,8 +9998,11 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 let entry_from = verified_from.map(cys::surface_ref).or_else(|| {
                     params.get("from").and_then(|v| v.as_str()).map(str::to_string)
                 });
+                governance::queue_lock_seam();
                 let (entry, depth) = {
-                    let mut q = surface.pending_queue.lock().unwrap();
+                    let Some((_surfaces, mut q)) = governance::lock_live_queue(daemon, &surface) else {
+                        return Reply::Single(err_response(&id, "not_found", &format!("surface {sid} not found")));
+                    };
                     if q.len() >= 100 {
                         return Reply::Single(err_response(
                             &id,
@@ -11452,6 +11479,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             let mut takeover_committed: Option<u64> = None;
             let mut takeover_cancelled: Option<&'static str> = None;
             {
+                let disk = seat_takeover_ok.map(|_| daemon.hold_queue_disk());
                 let surfaces = daemon.surfaces.lock().unwrap();
                 let Some(surface) = surfaces.get(&sid) else {
                     return Reply::Single(err_response(
@@ -11489,6 +11517,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                                 .map(|h| !h.exited.load(Ordering::Relaxed))
                                 .unwrap_or(false);
                         if !holder_live && effective_takeover == Some(holder) {
+                            if !migration_target_live(surface) {
+                                return Reply::Single(err_response(&id, "not_found", &format!("surface {sid} not found")));
+                            }
                             takeover_committed = Some(holder);
                         }
                         if holder_live {
@@ -11590,10 +11621,10 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 //   종전엔 락 밖 프로브 결과(seat_takeover_ok)를 그대로 소비해, 재검증에서 취소된
                 //   좌석의 role 까지 내릴 수 있었다(취소했는데 피해는 발생 — 부분 적용).
                 if let Some(prev) = takeover_committed {
-                    if let Some(prev_s) = surfaces.get(&prev) {
+                    if let (Some(prev_s), Some(disk)) = (surfaces.get(&prev), disk) {
                         *prev_s.role.lock().unwrap() = None;
                         *prev_s.caps.lock().unwrap() = crate::caps::Caps::for_role(None);
-                        migrate_seat_queue(daemon, prev_s, surface, &final_role);
+                        migrate_seat_queue(daemon, prev_s, surface, &final_role, disk);
                     }
                 }
                 // 전이 관찰: insert/remove 반영 후의 master 보유자.
@@ -34730,7 +34761,7 @@ mod tests {
             ids: vec![inflight.id.clone()],
             guard: g,
         });
-        migrate_seat_queue(&daemon, &prev_s, &next_s, "master");
+        migrate_seat_queue(&daemon, &prev_s, &next_s, "master", daemon.hold_queue_disk());
         let moved: Vec<String> = next_s
             .pending_queue
             .lock()
@@ -34771,7 +34802,7 @@ mod tests {
             pq.push_back(held1.clone());
             pq.push_back(held2.clone());
         }
-        migrate_seat_queue(&daemon, &prev_s, &next_s, "master");
+        migrate_seat_queue(&daemon, &prev_s, &next_s, "master", daemon.hold_queue_disk());
         assert!(prev_s.pending_queue.lock().unwrap().is_empty(), "구 좌석 큐는 전량 drain");
         {
             let q = next_s.pending_queue.lock().unwrap();
@@ -34804,7 +34835,7 @@ mod tests {
             "entry_ids 키명은 W-id 에코 전용 — 재사용 금지(성찰 BLOCKER)"
         );
         // drain 0건(이미 비운 구 좌석) 재호출 — 추가 발행 없음.
-        migrate_seat_queue(&daemon, &prev_s, &next_s, "master");
+        migrate_seat_queue(&daemon, &prev_s, &next_s, "master", daemon.hold_queue_disk());
         let after: usize = daemon
             .bus
             .replay_after(0)
@@ -42111,5 +42142,47 @@ mod ui_caller_tests {
             assert_eq!(ancestry_end_with(shell.0, parent_pid_of), AncestryEnd::Clean, "사람 셸 {:?} (root login 경유) 사슬이 끝까지 읽혀야 한다", shell);
             assert_eq!(ui_caller_verdict(Some(shell.0), |_| true, |_| None, |_| false, parent_pid_of), Ok(()), "사람 터미널 = 좌석 밖 통과");
         }
+    }
+}
+
+#[cfg(test)]
+mod queue_45_seat_tests {
+    use super::*;
+
+    /// 앞 판은 종료된 후임에게 주차분과 만기 안내를 넣고 주차분을 비운다.
+    #[test]
+    fn cysr_1131_45_send_transfer_to_exited() {
+        use crate::governance::queue_45_tests::{fixture, seat};
+        fixture(|d, _| {
+            let next = seat(d, "worker-2");
+            d.parked_queues.lock().unwrap().insert("worker-2".into(), crate::state::ParkedQueue {
+                parked_at: crate::state::now_epoch(), from_surface: 77,
+                entries: vec![d.next_queue_entry("상속".into(), None, "send")],
+            });
+            next.0.exited.store(true, Ordering::Relaxed);
+            inherit_parked_queue(d, &next.0, "worker-2");
+            push_parked_expired_digest(d, &next.0, "만기 안내".into());
+            next.0.exited.store(false, Ordering::Relaxed);
+            assert!(next.0.pending_queue.lock().unwrap().is_empty());
+            assert!(d.parked_queues.lock().unwrap().contains_key("worker-2"));
+        });
+    }
+
+    /// 앞 판은 닫는 동안 꺼내 둔 보류 본문에 Return이 오면 사라진 큐에 넣고 성공으로 답한다.
+    #[test]
+    fn cysr_1131_45_send_bound_body() {
+        use crate::governance::queue_45_tests::{fixture, seat};
+        fixture(|d, _| {
+            let target = seat(d, "worker");
+            let body = crate::submit_assoc::HeldBody::new(
+                "held".into(), crate::submit_assoc::CallerKey::Surface(77), 0,
+                std::time::Instant::now(), "보류 본문".into(), false,
+            );
+            d.surfaces.lock().unwrap().remove(&target.0.id);
+            let r = enqueue_bound_body(d, &target.0, &json!(1), "Return", body, "token", None, &json!({}));
+            assert_eq!(r["error"]["code"], "not_found", "{r}");
+            assert!(target.0.pending_queue.lock().unwrap().is_empty());
+            assert!(d.bus.tail(200).iter().any(|e| e["name"] == "surface.submit_undelivered" && e["payload"]["reason"] == "seat_closed"));
+        });
     }
 }

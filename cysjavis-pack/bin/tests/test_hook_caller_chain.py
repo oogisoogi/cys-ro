@@ -125,7 +125,7 @@ def make_cys(binp):
         o.write(f.read() + b'#!"' + sys.executable.encode("utf-8") + b'"\r\n' + z.getvalue())
 
 
-def lab(top, name, cutter=False):
+def lab(top, name, cutter=False, ostype=None):
     d = os.path.join(top, name)
     pack, binp = os.path.join(d, "pack"), os.path.join(d, "bin")
     os.makedirs(os.path.join(pack, "directives"))
@@ -142,6 +142,8 @@ def lab(top, name, cutter=False):
     env.update({"CYS_PACK_DIR": pack, "CYS_SURFACE_ID": "3", "HOME": os.path.join(d, "home"), "CYS_STATE_DIR": os.path.join(d, "state"),
                 "CYS_NO_AUTOSTART": "1", "CHAIN_ROOT": str(os.getpid()), "CHAIN_LOG": os.path.join(d, "chain.log"),
                 "PATH": binp + os.pathsep + env.get("PATH", "")})
+    if ostype:
+        env["OSTYPE"] = ostype                              # bash 는 물려받은 값을 그대로 둔다
     return os.path.join(pack, "hooks"), env
 
 
@@ -153,8 +155,8 @@ def calls(env):
         return []
 
 
-def hook(top, name, source, cutter=False):
-    hooks, env = lab(top, name, cutter)
+def hook(top, name, source, cutter=False, ostype=None):
+    hooks, env = lab(top, name, cutter, ostype)
     raw = json.dumps({"source": source, "transcript_path": "/u/x/.claude/projects/-p/22222222-2222-4222-8222-222222222222.jsonl"}) + "\n"
     r = subprocess.run([BASH, os.path.join(hooks, "session-start.sh")], input=raw, capture_output=True, text=True, encoding="utf-8",
                        errors="replace", env=env, timeout=120)
@@ -214,6 +216,14 @@ def main():
             subprocess.run([BASH, "-c", sh, "x", hooks, kind], env=env, timeout=60, capture_output=True)
             say("기록", "실행기 %s" % {"k": "timeout 프로그램", "sh": "셸 감시"}[kind], pick(calls(env), "kind"))
         fails = 0
+        if not NT:                                          # 윈도우 갈래를 흉내: 끊는 timeout 앞에서 윈도우면 이어지고(셸 감시로 감) 아니면 종전 길 그대로 끊긴다
+            for name, src, head in (("/clear 뒤 대화 등록", "clear", ("usage-register",)), ("역할 이어받기", "startup", ("reclaim-role", "--auto"))):
+                for ostype, want in (("msys", True), ("darwin27", False), ("linux-gnu", False)):
+                    _, got = hook(top, "w-%s-%s" % (src, ostype), src, cutter=True, ostype=ostype)
+                    c = pick(got, *head)
+                    ok = c is not None and c["ok"] is want
+                    say("PASS" if ok else "FAIL", "%s · OSTYPE=%s + 끊는 timeout = %s" % (name, ostype, "이어져야 함" if want else "종전 길(끊김) 그대로"), c)
+                    fails += not ok
         for name, src, head in (("/clear 뒤 대화 등록(usage-register --source clear)", "clear", ("usage-register",)),
                                 ("빈 창의 역할 이어받기(reclaim-role --auto)", "startup", ("reclaim-role", "--auto"))):
             rc, got = hook(top, "p-" + src, src)

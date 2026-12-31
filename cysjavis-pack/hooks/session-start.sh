@@ -41,6 +41,19 @@ cys_require_surface
 # ★v115-dept A5: 에이전트 Bash 의 python3 = 번들 파이썬(스텁뿐인 맥 한정 · 판정·근거 = _lib.sh cys_export_bundle_py_env).
 cys_export_bundle_py_env >/dev/null 2>&1 || :
 
+# ★(1.1.30 N7) 윈도우 Git Bash 의 timeout.exe 는 cys 의 부모 사슬을 끊는다(MSYS 프로그램끼리 exec 하면 앞 프로세스가 먼저 끝난다 · 러너 실측
+#   53046774444). 데몬은 그 사슬로만 좌석을 찾으므로 /clear 뒤의 대화 등록과 역할 이어받기가 거절됐다. 그 두 부름만 셸 감시로 보낸다 —
+#   상한과 rc 는 같다. 윈도우가 아니거나 묶음 신호가 안 되면 아무것도 바꾸지 않는다(종전 길 · 새 프로세스 0).
+cys_ss_chain_on() {
+  case "${OSTYPE:-}" in msys*|cygwin*) ;; *) return 0 ;; esac
+  _cys_ss_tk="${CYS_TIMEOUT_KIND:-}"; _cys_ss_tp="${CYS_TIMEOUT_KIND_PATH:-}"
+  { _cys_to_shkey && _cys_to_grp_ok; } 2>/dev/null || return 0
+  CYS_TIMEOUT_KIND=sh; CYS_TIMEOUT_KIND_PATH="$_cys_shk:${PATH:-}"; export CYS_TIMEOUT_KIND CYS_TIMEOUT_KIND_PATH
+}
+cys_ss_chain_off() {
+  case "${OSTYPE:-}" in msys*|cygwin*) CYS_TIMEOUT_KIND="${_cys_ss_tk:-}"; CYS_TIMEOUT_KIND_PATH="${_cys_ss_tp:-}" ;; esac
+}
+
 # T5 사용량 관측: hook stdin JSON의 transcript_path를 pane에 결정론 등록 —
 # 같은 폴더 동시 세션이 몇 개든 이 pane의 세션 파일을 1:1로 확정한다 (usage.register).
 # /clear·compact로 세션이 바뀌어도 SessionStart가 재발화해 자동 재등록된다. 실패 무해.
@@ -84,6 +97,7 @@ except Exception:
   TP=${SS#*|}
   if [ -n "$TP" ]; then
     if [ "$SS_SRC" = clear ]; then
+      cys_ss_chain_on
       ( CYS_NO_AUTOSTART=1; export CYS_NO_AUTOSTART
         cys_timeout_run 10 cys usage-register --transcript "$TP" --source clear </dev/null >/dev/null 2>&1 )
       CYS_UR_RC=$?
@@ -91,6 +105,7 @@ except Exception:
         ( CYS_NO_AUTOSTART=1; export CYS_NO_AUTOSTART
           cys_timeout_run 10 cys usage-register --transcript "$TP" </dev/null >/dev/null 2>&1 )
       fi
+      cys_ss_chain_off
     else
       # ★1.1.10 4b(master#4ec83d4b): 같은 봉인 — 종전은 무봉인이라 데몬 없는 HOME 에서 이 호출이 형제 cysd 를 낳았다
       #   (시험 hf-ss-* 고아 실측 · 사용자 기계에서도 뜻밖의 데몬 기동). 인자·리다이렉트는 종전 그대로.
@@ -197,6 +212,7 @@ if [ -n "${CYS_SURFACE_ID:-}" ] && [ -n "${PWD:-}" ] && command -v cys >/dev/nul
       fi
     else
     CYS_RECLAIM_OUT="$( CYS_NO_AUTOSTART=1; export CYS_NO_AUTOSTART
+      cys_ss_chain_on
       cys_timeout_run "$CYS_SS_RECLAIM_DEADLINE" cys reclaim-role --auto \
       --config "$(cys_native_path "${CLAUDE_CONFIG_DIR:-}")" \
       --cwd "$(cys_native_path "$PWD")" \

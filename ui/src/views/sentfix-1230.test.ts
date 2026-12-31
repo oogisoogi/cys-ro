@@ -393,3 +393,30 @@ describe("시험이 지키지 않던 두 줄", () => {
     expect(shown(c).map((b) => [b.name, b.buttons])).toEqual([["확인 못 함", []]]);
   });
 });
+
+describe("다음 판이 적은 저장소(TICKET=cysr1130-join-1231)", () => {
+  it("모르는 꼴 번호면 읽지도 덮어쓰지도 않는다 — 새 말은 나가고, 옛 열쇠의 말도 그대로 둔다", async () => {
+    const w = world();
+    const next = '{"v":3,"recs":[{"text":"다음 판의 말"}]}';
+    const hold = '{"v":1,"items":[{"text":"옛 말","at":5}]}';
+    w.mem.set("cys-chat-out", next).set("cys-chat-hold", hold);
+    const c = await w.start();
+    await c.send("말");
+    w.st.approval = true; // 막힌 사이의 말 = 저장하려 드는 자리
+    await c.send("뒤 말");
+    await w.polls(c, 3);
+    expect(w.writes).toEqual(["말"]);
+    expect([w.mem.get("cys-chat-out"), w.mem.get("cys-chat-hold")]).toEqual([next, hold]);
+  });
+  it("깨진 글과 지금 꼴은 전처럼 새로 적는다", async () => {
+    for (const raw of ["{", "[]", '{"v":2}']) {
+      const w = world();
+      w.mem.set("cys-chat-out", raw);
+      const c = await w.start();
+      w.st.approval = true;
+      await c.send("말");
+      await w.polls(c, 1);
+      expect(savedTexts(w.mem)).toEqual(["말"]);
+    }
+  });
+});

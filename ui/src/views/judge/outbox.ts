@@ -357,6 +357,15 @@ function reopened(r: Omit<OutRec, "old">): OutRec {
   return { ...base, place: "unknown", ...(r.place === "unknown" && r.ask !== undefined && r.ask !== "gap" ? { ask: r.ask } : {}) }; // 못 읽은 구간은 켤 때 다시 읽는다
 }
 
+/** 다음 판이 적은 저장인가(꼴 번호가 더 큼) — 부르는 쪽은 덮어쓰지 않는다. 깨진 글은 아니다(그건 새로 적는다). */
+export function newer(raw: string | null): boolean {
+  try {
+    return Number((JSON.parse(raw ?? "null") as { v?: unknown } | null)?.v) > 2;
+  } catch {
+    return false;
+  }
+}
+
 /** 저장한 글 → 상자. 꼴이 틀린 말만 빼고 읽는다 · 전체가 깨졌으면 null. 저장소의 id 는 믿지 않는다(번호로 새로 짓는다). */
 export function load(raw: string | null): Box | null {
   let o: { v?: unknown; last?: unknown; recs?: unknown; passed?: unknown; gaps?: unknown; live?: unknown } | null;

@@ -12,7 +12,7 @@
 import { composeOutbound } from "./judge/outbound";
 import { approvalSeatsOf, masterRowOf, noOtherHumanInputSince, sendGate, type GateVerdict, type MasterRow } from "./judge/gate";
 import { outsideLine, applyRecords, applyRefusedAtWrite, applyRefusedById, canRetry, confirmWritten, mergeOutcome, ACCEPTED_NOTE, QUEUE_GAP_NOTE, QUEUE_LOST, QUEUE_LOST_NOTE, QUEUE_NORECORD_NOTE, QUEUE_REMOVED, QUEUE_REMOVED_NOTE, UNSURE, UNSURE_NOTE, READ_AFTER_MS, rematchPending, SENDING_SILENT_MS, settleSteps, SLOW_MS, stepFromOutcome, TS_SKEW_MS, viewStep, type Msg, type PendingRec, type Rec, type Reply, type Step, type ViewStep } from "./judge/msgstep";
-import { autoNext, dump, emptyBox, findTry, fromOld, gapsOf, load, masterFree, next, OUT_KEY, risky, standOf, UNKNOWN_AFTER_MS, wantsRead, type Box, type OutEvent, type OutRec } from "./judge/outbox"; // (sentmsg-1130) 보낸 말이 어디 있는지 — 여기 한 곳
+import { autoNext, dump, emptyBox, findTry, fromOld, gapsOf, load, masterFree, newer, next, OUT_KEY, risky, standOf, UNKNOWN_AFTER_MS, wantsRead, type Box, type OutEvent, type OutRec } from "./judge/outbox"; // (sentmsg-1130) 보낸 말이 어디 있는지 — 여기 한 곳
 import { applyQueueEvent, autoHoldRemainingMs, queueEventOf, type AutoMsg } from "./judge/autostep";
 import { ConfirmBook } from "./confirm";
 import { ResultBook } from "./results"; // (s79 조각 7) 결과 받기 장부
@@ -783,7 +783,7 @@ export class ChatCore {
   private box: Box = emptyBox();
   /** 마지막으로 저장한 글(null = 열쇠 없음). */
   private disk: string | null = null;
-  /** 켤 때 저장소를 못 읽었다 — 거기 남은 말을 덮어쓰지 않는다(이번 실행에서는 쓰지도 않는다). */
+  /** 켤 때 저장소를 못 읽었다(다음 판이 적은 꼴 포함) — 거기 남은 말을 덮어쓰지 않는다(이번 실행에서는 쓰지도 않는다). */
   private blind = false;
   /** 저장소에 들어 있는 말(id). 여기 없는 말은 앱을 끄면 사라지지만, 다시 켤 때 「아직 안 보낸 말」 로 나오지도 않는다. */
   private stored = new Set<string>();
@@ -813,7 +813,7 @@ export class ChatCore {
       }
     };
     const raw = get(OUT_KEY);
-    this.blind = unread.has(OUT_KEY);
+    this.blind = unread.has(OUT_KEY) || newer(raw);
     this.disk = raw;
     this.box = load(raw) ?? emptyBox();
     // ★저장소 글은 자동으로 보내지 않는다(codex 1R blocking — 저장소 변조·손상 글이 사람 표지를 달고 나가는 길) — load 가 모두 「눌러야」 로 읽고, 누르면 다듬기부터 다시 거친다.

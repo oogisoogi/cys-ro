@@ -2616,6 +2616,7 @@ fn check_approvals(
             );
         }
         if patterns.is_empty() && !observe_open {
+            s.question_seen_at.store(0, Ordering::Relaxed);
             continue;
         }
         let patterns = &patterns;
@@ -2633,14 +2634,12 @@ fn check_approvals(
         //   ★(1.1.25 · TICKET=cysr-1125-modal-tail-1223) 자동 모드 확인 창도 같다 — 답하면 바로 진짜 권한 창이 뜨므로 카드를 남기지 않는다(알림은 아래에서 1회).
         let auto_check = cys::first_run_gates::auto_check_window(&rows.join("\n"));
         let question = auto_check || merged_ready_marker(&agents, &embed_agents, &agent).is_some_and(|m| is_question_window(&rows, &m));
+        // 카드가 안 서는 창은 대화 화면만 보는 사용자가 모른다 → 좌석에 적어 화면이 알리게 한다(TICKET=chat-choice-signal-1129).
+        let mut no_card_window = question;
         for p in patterns.iter().filter(|_| !question) {
             let (Some(name), Some(pattern)) = (p["name"].as_str(), p["pattern"].as_str()) else {
                 continue;
             };
-            // ★(1.1.16 · cysr-1116-backlog-fix2-1118 · 재검 R2) 막기 전용 패턴(계획 승인 창)은 승인 항목·각성을 세우지 않는다.
-            if approval_pattern_block_only(p) {
-                continue;
-            }
             // ★(1.1.16 · cysr-1116-backlog-fix-1118 · codex 1R) `scope:"prompt_tail"` 패턴은 화면 전량이 아니라 쓰기 직전 술어와 같은
             //   범위(마지막 가로줄 아래 · 가로줄이 없으면 커서가 번호 선택 행일 때만 전량 — `approval_prompt_region`)에서만 찾는다.
             //   모델 답 본문·사람 입력이 창 문장과 선택지(`❯ 1.`)까지 인용해도 그것은 입력창 가로줄 위·안이라 범위 밖이다.
@@ -2663,6 +2662,11 @@ fn check_approvals(
             let Some(m) = caches.approval_regex(pattern).and_then(|re| re.find(hay)) else {
                 continue;
             };
+            // ★(1.1.16 · cysr-1116-backlog-fix2-1118 · 재검 R2) 막기 전용 패턴(계획 승인 창)은 승인 항목·각성을 세우지 않는다.
+            if approval_pattern_block_only(p) {
+                no_card_window = true;
+                continue;
+            }
             any_match = true;
             // L3 코얼레싱(2026-07-07 feed 189 폭주 재발방지): 이 surface의 감지 항목이
             // 아직 pending이면 같은 프롬프트 에피소드 — 이벤트·항목을 재발행하지 않는다.
@@ -2730,10 +2734,13 @@ fn check_approvals(
             //   ★1.1.29(TICKET=cysr1129-left23-1230) 같은 명령을 다시 물은 창도 새 카드면 다시 깨운다 — 열쇠에 카드 번호를 넣는다. 글에는 넣지 않는다: 앞 글이
             //   아직 큐에 서 있으면 겹쳐 싣지 않는 규칙(같은 글)이 그대로 듣게.
             let card = daemon.pending_daemon_approvals(s.id).pop().unwrap_or_default();
-            let woken = enqueue_master_wakeup_keyed(
+            //   ★1.1.30(TICKET=cysr1130-rust-1230) 창이 바뀌어 글이 달라졌으면 아직 안 전한 앞 글을 새 글로 갈음한다 — 한 좌석에 창은 하나라 앞 글은 사라진 창의 것이다.
+            //   둘 다 남으면 「즉시 처리하라 … Return」 과 「대신 허락하지 말라」 가 함께 전해진다.
+            let woken = enqueue_master_wakeup_replacing(
                 daemon,
                 s.id,
                 &format!("{card}{command}"),
+                |queued| approval_wake_is_about(queued, s.id),
                 &format!(
                     "[승인감지] {agent} {}에 승인 프롬프트 대기 — {}{}: {excerpt}",
                     cys::surface_ref(s.id),
@@ -2755,6 +2762,9 @@ fn check_approvals(
                 debounce.insert(wake_key, now);
             }
         }
+        // 카드가 실제로 서 있으면 카드가 알린다(같은 글 억제로 카드가 안 섰으면 이 신호가 알린다 · codex 7R).
+        let carded = any_match && daemon.has_pending_daemon_approval(s.id);
+        s.question_seen_at.store(if no_card_window && !carded { now as u64 } else { 0 }, Ordering::Relaxed);
         // L3 stale-clear: 화면에서 승인 패턴이 전부 사라졌으면 이 surface의 pending 감지
         // 항목은 알림 수명 종료 — 자동 종결한다. 프롬프트가 (사람·master의 pane 응답으로)
         // 해소돼도 feed 항목이 영구 pending으로 남아 배지를 오염시키던 생명주기 부재를
@@ -3022,6 +3032,20 @@ pub(crate) fn wake_restore_master(daemon: &Arc<Daemon>, held: &[crate::HeldSeat]
 /// [`enqueue_master_wakeup`] 의 본체 — `what` 은 같은 글이라도 다른 사건임을 가르는 재료(승인 창의 명령 원문)다. 빈 글 = 글만으로 가른다.
 /// 아직 큐에 서 있는 같은 글은 `what` 과 무관하게 억제한다(마스터가 곧 그 좌석의 화면을 읽는다).
 fn enqueue_master_wakeup_keyed(daemon: &Arc<Daemon>, detected_sid: u64, what: &str, text: &str) -> MasterWoken {
+    enqueue_master_wakeup_replacing(daemon, detected_sid, what, |_| false, text)
+}
+
+/// 큐의 이 글이 그 좌석의 승인 창을 알리던 글인가(글 머리로 가른다 — 재시작 뒤 되살린 항목에도 듣게).
+fn approval_wake_is_about(queued: &str, sid: u64) -> bool {
+    queued
+        .strip_prefix("[승인감지] ")
+        .and_then(|t| t.split_once("에 승인 프롬프트 대기 — "))
+        .is_some_and(|(who, _)| who.ends_with(&format!(" {}", cys::surface_ref(sid))))
+}
+
+/// 새 글을 실을 때 `stale` 인 앞 글을 뺀다. 못 싣는 경우(같은 글 억제 · 마스터 없음)에는 앞 글도 그대로 둔다. 이미 써지고 있는 항목은 빼지 않는다
+/// (되돌릴 수 없는 바이트에 「버림」 을 적게 된다 — 배달 결판이 처분한다).
+fn enqueue_master_wakeup_replacing(daemon: &Arc<Daemon>, detected_sid: u64, what: &str, stale: impl Fn(&str) -> bool, text: &str) -> MasterWoken {
     let Some(master_sid) = daemon.roles.lock().unwrap().get("master").copied() else {
         return MasterWoken::NoMaster;
     };
@@ -3038,6 +3062,7 @@ fn enqueue_master_wakeup_keyed(daemon: &Arc<Daemon>, detected_sid: u64, what: &s
     let window = approval_wakeup_window();
     let now = now_epoch();
     let mut suppressed = false;
+    let mut replaced: Vec<crate::state::QueueEntry> = Vec::new();
     let enqueued = {
         let mut q = s.pending_queue.lock().unwrap();
         // 락 순서: pending_queue → APPROVAL_WAKEUP_RECENT. 이 static 은 여기서만 잡히므로
@@ -3050,12 +3075,16 @@ fn enqueue_master_wakeup_keyed(daemon: &Arc<Daemon>, detected_sid: u64, what: &s
             recent.retain(|_, t| now - *t <= 2.0 * window);
         }
         let key = format!("{what}{text}");
+        let in_flight = s.inject_reservation.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.ids.clone()).unwrap_or_default();
+        let old = |e: &crate::state::QueueEntry| e.origin == "governance-approval" && stale(&e.text) && !in_flight.contains(&e.id);
         if approval_wakeup_suppressed(&q, &recent, &key, now, window) || (window > 0.0 && q.iter().any(|e| e.text == text)) {
             suppressed = true;
             None
-        } else if q.len() >= 100 {
+        } else if q.len() >= 100 && !q.iter().any(&old) {
             None // 큐 포화 — 종전대로 조용히 무시
         } else {
+            replaced = q.iter().filter(|e| old(e)).cloned().collect();
+            q.retain(|e| !old(e));
             // ★G1(W2-A): enqueue 3경로 중 governance 경로 — origin 태그로 관통 추적.
             // ★G1(W2-B): 이벤트에 항목 조준점(queue_entry_id/seq/enqueued_at)을 동봉하려
             // entry를 밖으로 넘긴다(발급-적재-발행의 항목 동일성 보장).
@@ -3082,6 +3111,10 @@ fn enqueue_master_wakeup_keyed(daemon: &Arc<Daemon>, detected_sid: u64, what: &s
     let Some((entry, depth)) = enqueued else {
         return MasterWoken::Full;
     };
+    if !replaced.is_empty() {
+        record_active_drain(daemon, master_sid, Some("master"), &replaced, "approval_replaced");
+        daemon.bus.publish("queue.dropped", "queue", Some(master_sid), crate::state::queue_dropped_payload("approval_replaced", &replaced, None));
+    }
     daemon.bus.publish(
         "queue.enqueued",
         "queue",
@@ -3618,9 +3651,7 @@ pub(crate) fn account_read_before(rows: &[Value], agent: &str, session: &str, tr
     if transcript.file_stem()? != session {
         return None;
     }
-    // `<계정>/projects/<폴더>/<대화>.jsonl` 을 글자대로 가른 뒤 계정만 정규화한다 — 통째로 정규화하면 projects 를 링크로 함께 쓰는 두 계정이 같아진다.
-    let projects = transcript.parent()?.parent()?;
-    let account = projects.parent().filter(|_| projects.ends_with("projects"))?;
+    let account = account_of_transcript(transcript)?;
     rows.iter()
         .map(row_to_resume)
         .filter(|r| r["agent"] == agent && r["session_id"] == session)
@@ -3628,8 +3659,24 @@ pub(crate) fn account_read_before(rows: &[Value], agent: &str, session: &str, tr
         .map(String::from)
 }
 
+/// `<계정>/projects/<폴더>/<대화>.jsonl` 의 계정 폴더. 글자대로 가른다(견주는 쪽이 계정만 정규화한다) — 통째로 정규화하면 projects 를 링크로 함께 쓰는 두 계정이 같아진다.
+pub(crate) fn account_of_transcript(transcript: &std::path::Path) -> Option<&std::path::Path> {
+    let projects = transcript.parent()?.parent()?;
+    projects.parent().filter(|_| projects.ends_with("projects"))
+}
+
+/// 지금 이 좌석에서 도는 에이전트의 pid — 감시 틱과 같은 고르기를 틱 밖에서 한 번 한다(프로세스 표를 새로 읽는다).
+pub(crate) fn agent_env_pid_now(root: u32, agent: &str, bin: &str) -> Option<u32> {
+    let bin_base = bin.rsplit(['/', '\\']).next().unwrap_or(bin);
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    let root_is_agent = root_agent_cmd(&sys, root, &[(agent.to_string(), bin_base.to_string())])
+        .is_some_and(|c| cmdline_matches_agent_exec(&c, bin_base));
+    pick_agent_env_pid(root, root_is_agent, &collect_descendants_with_cmd(&sys, root), bin_base)
+}
+
 /// 같은 폴더인가 — 글자가 다르면 링크를 풀어 본다(못 풀면 다른 것).
-fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+pub(crate) fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
     a == b || std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
 }
 
@@ -5458,10 +5505,40 @@ pub(crate) const AGY_ORIGIN_HUMAN: &str = "send_human";
 /// 큐 항목 출처 — 좌석 기동 줄 표지(`agent_launch`)가 붙은 queued 적재(배달 때 기계 입구 낱말 재판정).
 pub(crate) const AGY_ORIGIN_LAUNCH: &str = "send_agent_launch";
 
+/// 좌석의 역할 이름(베껴서 돌려줌). 부르는 자리의 인자 안에서 `role.lock()` 을 바로 쓰면 그 잠금이 원장 fsync · 이벤트 발행이 끝날 때까지 안 풀린다.
+pub(crate) fn seat_role(s: &crate::state::Surface) -> Option<String> {
+    s.role.lock().unwrap().clone()
+}
+
+/// ★1.1.30(TICKET=cysr1130-vendcore-1230 N3) 배달 바로 앞의 재판정 — 관문이 없던 판에서 큐에 섰거나 정비 보류에서 되살아난 느낌표 글을 뺀다
+/// (묘비 · 글 남기기 · `queue.dropped` 까지). 사람이 친 것(`AGY_ORIGIN_HUMAN`)과 인계 중인 것은 그대로. 에이전트 없는 창은 대상이 아니다.
+fn drop_shell_sign(daemon: &Daemon, s: &crate::state::Surface) {
+    if !crate::handlers::has_agent_prompt(s) {
+        return;
+    }
+    let in_flight: Vec<String> =
+        s.inject_reservation.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.ids.clone()).unwrap_or_default();
+    let bad = |e: &crate::state::QueueEntry| e.origin != AGY_ORIGIN_HUMAN && !in_flight.contains(&e.id) && cys::shell_sign::runs(&e.text);
+    let role = s.role.lock().unwrap().clone();
+    let dropped: Vec<crate::state::QueueEntry> = {
+        let mut q = s.pending_queue.lock().unwrap();
+        if !q.iter().any(bad) {
+            return;
+        }
+        let (drop, keep): (Vec<_>, Vec<_>) = q.drain(..).partition(bad);
+        q.extend(keep);
+        drop
+    };
+    record_active_drain(daemon, s.id, role.as_deref(), &dropped, cys::shell_sign::CODE);
+    daemon.bus.publish("queue.dropped", "queue", Some(s.id), crate::state::queue_dropped_payload(cys::shell_sign::CODE, &dropped, None));
+    daemon.persist_queue_state();
+}
+
 /// ★agy 좌석 문(r6 2회차 · ChatGPT F1) — 배달 직전 재판정. 문이 닫혀 있으면 ⑴ 닫힌 문의 agy 좌석(메타·생성 때 종류)으로 가는 항목 중
 /// 사람 자판 출처가 아닌 것 ⑵ 어느 좌석이든 agy 를 가리키는 좌석 기동 줄 항목을 큐에서 빼고, 배달 원장에 묘비(사유 `agy_consumer_policy`)와
 /// `queue.dropped` 이벤트를 남긴다. 문이 열려 있으면 아무것도 하지 않는다(파일 상태 1회 확인).
 pub(crate) fn drop_agy_door_closed(daemon: &Daemon, s: &crate::state::Surface) -> usize {
+    drop_shell_sign(daemon, s);
     if cys::agy_door::door_open() {
         return 0;
     }
@@ -7017,21 +7094,75 @@ pub(crate) fn exited_surface_due(has_role: bool, elapsed_secs: u64) -> bool {
 /// 에러 무시)하므로 신규 종료 로직 없이 '언제 부를지'만 추가한다.
 /// ★D7⑵ — 주차 만기 스윕(워치독 15초 틱). 걷이 규칙은 `state::drain_expired_parked_locked` 공유.
 /// **락을 쥔 채 publish 하지 않는다** — 걷어 낸 뒤 락을 놓고 발행한다(이 저장소 규약).
-fn sweep_parked_queues(daemon: &Arc<Daemon>) {
+pub(crate) fn sweep_parked_queues(daemon: &Arc<Daemon>) {
     let now = crate::state::now_epoch();
     let expired = {
         let mut map = daemon.parked_queues.lock().unwrap();
         crate::state::drain_expired_parked_locked(&mut map, now, &daemon.teams)
     };
-    for (role, from, entries) in expired {
-        // ★(1.1.10 · cysr-1110-winqueue Q1-A ②) 주차 만기도 원장 묘비(같은 서식 · 본문 없이 sha256 · 최선 노력) — 종전엔 이벤트뿐이었다.
-        record_active_drain(daemon, from, &entries, "parked_expired");
-        daemon.bus.publish(
-            "queue.dropped",
-            "queue",
-            Some(from),
-            crate::state::queue_parked_expired_payload(&role, from, &entries),
+    if expired.is_empty() {
+        return;
+    }
+    drop_parked_expired(daemon, None, &expired);
+    daemon.persist_queue_state(); // 지운 글을 디스크의 주차분에서도 뺀다 — 안 빼면 다시 뜬 데몬이 같은 글을 되살려 또 알린다
+}
+
+/// ★1.1.30(TICKET=cysr1130-vendcore-1230 N4 ㉯ · master#c0c8fc6d) 10분 만기로 지우는 **한 자리** — 15초 치우기 · 다른 좌석이 주차할 때 · 역할을 이어받을 때가
+/// 모두 여기를 지난다: 글을 파일에 남김 → 원장 묘비(1.1.10 Q1-A ② · 최선 노력) → `queue.dropped` → **보낸 좌석에 한 줄**.
+/// 늦은 지시를 새 좌석에 넣지 않는 규칙(10분)은 그대로다 — 다시 보낼지는 보낸 쪽이 정한다. `batches` = (역할, 온 좌석, 글들) · `event_seat` = 이벤트에 싣는
+/// 좌석(없으면 온 좌석 · 종전 값 그대로). 글을 **모두** 남긴 뒤에 알린다 — 알림은 큐를 디스크에 적으므로, 하나씩 하면 뒤 역할의 글이 남겨지기 앞에 디스크에서 빠진다.
+pub(crate) fn drop_parked_expired(daemon: &Arc<Daemon>, event_seat: Option<u64>, batches: &[(String, u64, Vec<crate::state::QueueEntry>)]) {
+    let now = now_epoch();
+    let batches: Vec<_> = batches.iter().filter(|(_, _, entries)| !entries.is_empty()).collect();
+    let saved: Vec<bool> = batches
+        .iter()
+        .map(|(role, from, entries)| {
+            crate::delivery::record_queue_tombstones_for(daemon, *from, Some(role), entries, "parked_expired", now) || {
+                crate::delivery::record_queue_tombstone_rows(daemon, *from, entries, "parked_expired", now);
+                false
+            }
+        })
+        .collect();
+    for ((role, from, entries), saved) in batches.into_iter().zip(saved) {
+        daemon.bus.publish("queue.dropped", "queue", Some(event_seat.unwrap_or(*from)), crate::state::queue_parked_expired_payload(role, *from, entries));
+        tell_undelivered(daemon, role, entries, saved);
+    }
+}
+
+/// 이 알림의 큐 항목 표지 — 이 알림이 다시 만기로 지워져도 또 알리지 않는다.
+pub(crate) const UNDELIVERED_NOTICE_ORIGIN: &str = "undelivered-notice";
+
+/// 못 전한 글을 보낸 좌석마다 한 줄(그 좌석이 없거나 못 받으면 부서장). 셋을 말한다: 누구에게 가던 글인지 · 글이 남은 자리와 다시 꺼내는 명령 ·
+/// 지금도 맞으면 새로 보내라. 데몬이 만든 알림과 빈 글(Return 하나)은 알릴 것이 없다. 받을 좌석이 하나도 없으면 이벤트와 파일만 남는다.
+fn tell_undelivered(daemon: &Arc<Daemon>, role: &str, entries: &[crate::state::QueueEntry], saved: bool) {
+    let own = [QUEUE_NOTICE_ORIGIN, UNDELIVERED_NOTICE_ORIGIN, crate::handlers::PARKED_EXPIRED_DIGEST_ORIGIN];
+    let mut by_sender: std::collections::BTreeMap<Option<u64>, Vec<&str>> = std::collections::BTreeMap::new();
+    for e in entries.iter().filter(|e| !e.text.trim().is_empty() && !own.contains(&e.origin.as_str())) {
+        by_sender.entry(crate::delivery::split_queue_from(e.from.as_deref()).0).or_default().push(&e.id);
+    }
+    let head = daemon.roles.lock().unwrap().get("master").copied().filter(|_| role != "master");
+    let path = crate::dropped_text::path(&daemon.socket_path, Some(role));
+    for (sender, ids) in by_sender {
+        let n = ids.len();
+        let place = if saved {
+            format!("글은 남겨 두었어요 — 다시 꺼내기: grep -E '{}' '{}'", ids[..n.min(5)].join("|"), path.display())
+        } else {
+            "글은 파일에 남기지 못했어요".to_string()
+        };
+        let text = format!(
+            "[전하지 못한 글] {role} 자리가 10분 넘게 비어 있어 그 자리로 가던 글 {n}건을 전하지 못했어요. {place} · 지금도 맞으면 새로 보내세요. / \
+             {n} message(s) for \"{role}\" were not delivered: the seat was empty for over 10 minutes. Send again if still needed."
         );
+        let told = [sender, head].into_iter().flatten().any(|sid| {
+            daemon.get_surface(sid).is_some_and(|s| crate::handlers::has_agent_prompt(&s))
+                && crate::alert_route::enqueue_into_seat(
+                    daemon, sid, text.clone(), None, UNDELIVERED_NOTICE_ORIGIN, 100, None, crate::alert_route::FreezeGuard::Daemon, None,
+                )
+                .is_ok()
+        });
+        if !told {
+            eprintln!("[cysd] {role} 앞으로 온 글 {n}건 만기 — 알릴 좌석 없음(글: {})", path.display());
+        }
     }
 }
 
@@ -7484,7 +7615,7 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     if !dropped.is_empty() {
         // ★(0.14.31 · 리뷰 R2 · claude minor) 원장 묘비 먼저(최선 노력 · 배치) — 좌석이 사라지는
         //   경로라 항목을 보존할 자리가 없다. 기록 실패는 `delivery.record_failed` 로 드러난다.
-        record_active_drain(daemon, id, &dropped, "surface_closed");
+        record_active_drain(daemon, id, seat_role(&surface).as_deref(), &dropped, "surface_closed");
         let mut payload = crate::state::queue_dropped_payload("surface_closed", &dropped, None);
         // ★(1.1.10 · cysr-1110-winqueue Q1-A ①) 추가형 키 — 사람이 닫은 좌석(OwnerClose)인가. GUI 가 이 값이 참일 때만
         //   「대기 중이던 지시 N건을 버렸습니다」 1줄을 띄운다(Reap·역할 없는 회수는 사람의 행위가 아니다 · reason 은 무변경).
@@ -9820,7 +9951,7 @@ fn machine_hold_probe(
     }
     if axes.modal || axes.draft {
         let adapters = load_adapter_defs();
-        if let Some((markers, _)) = surface_prompt_marker(s, &adapters) {
+        if let Some((markers, placeholder)) = surface_prompt_marker(s, &adapters) {
             let obs = observe_prompt(s, &markers);
             input.modal = obs_modal_foreground(&obs);
             // ★(리뷰 F1·F2) 화면 초안이 기계 소유로 **입증**되면 초안 축의 보류 근거가 아니다([`draft_machine_owned`]).
@@ -9840,6 +9971,7 @@ fn machine_hold_probe(
                         false
                     }
                 };
+            input.draft |= axes.draft && !(axes.modal && input.modal) && cleared_draft_left(s, &obs, placeholder.as_deref());
         }
     }
     machine_hold_verdict(&input, axes)
@@ -10248,7 +10380,9 @@ pub(crate) fn draft_gate(
         return None;
     }
     let adapters = load_adapter_defs();
-    let obs = surface_prompt_marker(s, &adapters).map(|(marker, _)| observe_prompt(s, &marker));
+    let seen = surface_prompt_marker(s, &adapters).map(|(marker, placeholder)| (observe_prompt(s, &marker), placeholder));
+    let left = seen.as_ref().is_some_and(|(obs, placeholder)| cleared_draft_left(s, obs, placeholder.as_deref()));
+    let obs = seen.map(|(obs, _)| obs);
     let line = obs.as_ref().and_then(|obs| {
         obs.line.as_ref().map(|(before, after)| PromptLine {
             before_cursor: before,
@@ -10275,6 +10409,8 @@ pub(crate) fn draft_gate(
     }
     let approval_pending = approval_or_gate_pending(daemon, s.id);
     draft_gate_verdict(kind, pending, human_pending, line, selector_row, approval_pending)
+        // 승인 창에 답하는 Return 은 위와 같이 막지 않는다.
+        .or_else(|| (left && (kind == DirectSendKind::Text || !approval_pending)).then_some(DraftGateDenied::ScreenOccupied))
 }
 
 /// 미제출 입력 계수 v2 상태기계 — surface 별 상태(정의처 단일 · handlers send_text/send_key 둘 다 이것만 쓴다).
@@ -10310,6 +10446,10 @@ pub(crate) struct PendingInputState {
     /// 틱은 이 표식이 서 있는 좌석의 지금 전경 그룹이 면제 당시 그룹이 아닌 것을 커널에 물어 보면 계수를 1 로 되돌린다(감산이 아니라 가산 정정 · [`esc_recount_due`]).
     /// 원자 미러는 `Surface::esc_exempt_pgid`(unix · 진실은 이 필드).
     pub esc_exempt_pgid: i32,
+    /// TICKET=cysr1130-rust2-1230 — 사람이 글이 있는 줄에 Ctrl-U 를 눌러 계수가 0 이 됐는데, 입력칸이 정말 비었는지는 아직 못 봤다. Ctrl-U 는 커서부터 그 줄 머리까지만
+    /// 지우므로 여러 줄 글의 첫 줄이나 글 가운데에서 누르면 나머지가 남는다. 서 있는 동안은 화면 증거([`cleared_draft_left`])를 본 뒤에만 기계가 쓴다.
+    /// 값 = 누른 때. 서는 곳 = 사람의 0x15 · 내리는 곳 = CR · Ctrl-C · 증거를 본 때 · `Surface::clear_pending_input`(Default).
+    pub clear_unproven: Option<std::time::Instant>,
 }
 
 /// ★(0.14.43 · R1F-IN ⓐ) [`PendingInputState::esc_exempt_pgid`] 의 **임시 값** — 스텝 함수가 "이번 청크에서 사람의 단독 Esc 를 V3 로 면제했다"고 알리는 표지다(전경 그룹 번호는 호출자가 채운다).
@@ -10626,6 +10766,11 @@ pub(crate) fn pending_input_step_model(
                         && !(pos > 0 && seg[pos - 1] == 0x1b && start + pos - 1 >= carried))
             });
             if let Some(pos) = reset {
+                match seg[pos] {
+                    0x15 if is_human && (st.count > 0 || pos > 0) => st.clear_unproven = Some(now),
+                    b'\r' | 0x03 => st.clear_unproven = None,
+                    _ => {}
+                }
                 st.count = (seg.len() - pos - 1) as u64;
                 st.human = if is_human { st.count } else { 0 };
                 // ★(R1F-IN ⓐ) 줄이 제출·취소됐다 — 면제한 Esc 는 더 되돌릴 대상이 아니다(출처 무관).
@@ -11336,6 +11481,48 @@ pub(crate) fn standing_allow_window(rows: &[String], cursor_row: usize, marker: 
     let words: Vec<&str> = region.iter().flat_map(|r| r.split_whitespace()).filter(|w| *w != "│").collect();
     let text = words.join(" ").replace('’', "'").to_lowercase();
     ["later actions won't need", "won't need your approval"].iter().any(|w| text.contains(w))
+}
+
+/// 그 창에서 이 키가 허락이 될 수 있는가(TICKET=cysr1130-rust-1230) — 마스터가 `send-key --operator` 로 직접 누르는 길의 거절. 카드 길과 같은 글로 창을 가른다.
+/// 거부로 확인되는 키(Esc · Ctrl-C · 「No」 줄을 고른 Return · 「No」 의 번호)만 보낸다. 선택을 옮기는 키도 막는다: 옮긴 것이 아직 안 그려진 사이의
+/// Return 이 「No」 로 읽혀 「Yes」 를 누른다. 못 읽은 창은 막지 않는다(전과 같음).
+pub(crate) fn standing_allow_key_refused(s: &Arc<crate::state::Surface>, bytes: &[u8]) -> bool {
+    let Some((agent, _)) = s.agent_meta.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return false };
+    let marker = approval_marker_for(&agent);
+    let (rows, cursor_row) = surface_rows_and_cursor(s);
+    standing_allow_window(&rows, cursor_row, &marker) && !key_only_denies(&rows, cursor_row, &marker, bytes)
+}
+
+/// 이 키가 창을 거부하는 것으로만 읽히는가(순수) — 모르면 아니다.
+fn key_only_denies(rows: &[String], cursor_row: usize, marker: &str, bytes: &[u8]) -> bool {
+    if matches!(bytes, b"\x1b" | b"\x03") {
+        return true;
+    }
+    let Some(region) = approval_prompt_region(rows, cursor_row, marker) else { return false };
+    // (고른 줄인가, 번호, 라벨)
+    let lines: Vec<(bool, Option<&str>, &str)> = region
+        .iter()
+        .map(|r| {
+            let r = r.trim().trim_matches('│').trim();
+            let (on, r) = r.strip_prefix(marker).map_or((false, r), |l| (true, l.trim()));
+            match r.split_once('.').filter(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+                Some((n, label)) => (on, Some(n), label.trim()),
+                None => (on, None, r),
+            }
+        })
+        .collect();
+    // 선택지는 맨 아래 선택 표시 줄과 그 위아래로 붙은 선택지 줄뿐이다 — 창 위쪽의 명령 글에 섞인 「2. No」 를 거부로 읽지 않는다(codex 3R).
+    let is_choice = |c: &(bool, Option<&str>, &str)| c.1.is_some() || matches!(c.2, "Yes" | "No");
+    let Some(at) = lines.iter().rposition(|c| c.0).filter(|&i| is_choice(&lines[i])) else { return false };
+    let top = at - lines[..at].iter().rev().take_while(|c| is_choice(c)).count();
+    let end = at + lines[at..].iter().take_while(|c| is_choice(c)).count();
+    let choices = &lines[top..end];
+    let hit: Vec<&str> = match bytes {
+        b"\r" | b"\n" => choices.iter().filter(|c| c.0).map(|c| c.2).collect(),
+        [d] if d.is_ascii_digit() => choices.iter().filter(|c| c.1.is_some_and(|n| n.as_bytes() == bytes)).map(|c| c.2).collect(),
+        _ => return false,
+    };
+    matches!(hit.as_slice(), [label] if *label == "No" || label.starts_with("No,"))
 }
 
 /// 그 창의 카드에 붙는 한 줄. `feed.list` 는 이 줄이 있는 항목에 창 지문을 싣지 않는다 → 화면에 「허용」 단추가 안 선다(지문 칸 없음 = 직접 허락 미지원).
@@ -12102,6 +12289,8 @@ fn prompt_gate_input_with_approval(
             at_or_after_cursor: a,
         }),
     );
+    // 사람이 Ctrl-U 로 한 줄만 지워 남은 글(다른 줄 · 커서 뒤) 앞에 큐의 글을 붙이지 않는다.
+    let input = if input == InputLine::Empty && cleared_draft_left(s, obs, placeholder) { InputLine::Occupied } else { input };
     // ★(리뷰 R5) 화면과 **같은 관측**의 값이다(따로 읽지 않는다 — 합성 금지).
     let alt_screen = obs.alt_screen;
     let quiet = queue_quiet_secs();
@@ -12430,6 +12619,34 @@ pub(crate) fn input_line_visibility(
         None => (None, None),
     }
 }
+
+/// 사람이 Ctrl-U 로 지운 줄에 글이 남아 있는가(TICKET=cysr1130-rust2-1230 · [`PendingInputState::clear_unproven`]). 표지가 없는 좌석은 늘 거짓이라, 옅은 제안 글이 배달을 막던
+/// 일(2시간 10분)은 되살아나지 않는다. 표지가 있으면 편집 영역이 비고 커서 뒤가 비었거나 전부 옅은 글일 때만 거짓이고, 그때 표지를 내린다.
+/// 입력칸이 안 보이거나 선택 창이면 이 함수가 말할 것이 없다(거짓 · 그 화면은 다른 축이 본다).
+/// 누른 지 [`CLEAR_REPAINT_SECS`] 안의 화면은 증거가 아니다 — 누르기 앞에 읽었거나 아직 다시 안 그린 빈 화면으로 표지를 내리면 남은 글에 붙는다(codex 5R 막음).
+pub(crate) fn cleared_draft_left(s: &crate::state::Surface, obs: &PromptObs, placeholder: Option<&str>) -> bool {
+    let Some((_, after)) = obs.line.as_ref().filter(|_| !obs.selector_row) else { return false };
+    let Some(cleared_at) = s.pending_input.lock().unwrap_or_else(|e| e.into_inner()).clear_unproven else { return false };
+    if cleared_at.elapsed().as_secs() < CLEAR_REPAINT_SECS {
+        return true;
+    }
+    // 커서 뒤의 글은 옅을 때만 제안이나 안내 문구다 — 글자가 안내 문구와 같아도 진하면 사람이 친 것일 수 있다(codex 6R).
+    let empty = (after.trim().is_empty() || obs.after_cursor_dim == Some(true)) && input_line_visibility(obs, placeholder).0 == Some(false);
+    if !empty || !obs.frame_consistent() {
+        return true;
+    }
+    // 본 화면이 지금 화면이고 그 사이 다시 누르지 않았을 때만 증거다. 아니면 이번에는 막고 다음에 다시 본다.
+    // 누른 뒤 화면이 한 번도 안 바뀐 것은 증거로 친다: 정말 빈 칸에서 누르면 에이전트가 다시 그리지 않을 수 있고, 낡은 계수 되돌리기([`maybe_reset_stale_pending_input`])도 같은 화면을 믿는다.
+    let mut st = s.pending_input.lock().unwrap_or_else(|e| e.into_inner());
+    if st.clear_unproven != Some(cleared_at) || s.output_gen.load(Ordering::Acquire) != obs.output_gen {
+        return true;
+    }
+    st.clear_unproven = None;
+    false
+}
+
+/// Ctrl-U 뒤 에이전트가 입력칸을 다시 그릴 틈(초). 큐는 사람이 친 뒤 30초를 어차피 기다리므로, 이 틈이 늦추는 것은 다른 좌석이 바로 보낸 글뿐이다(큐로 간다).
+const CLEAR_REPAINT_SECS: u64 = 5;
 
 /// 진단용 어댑터 정의의 **신선도 창**(초) — watchdog 주기와 같다. 진단은 사실을 알리는 일이라 이 정도 낡음은 무해하다(게이트·배달 판정에는 쓰지 않는다).
 const DIAG_ADAPTER_TTL_SECS: u64 = 5;
@@ -12833,7 +13050,8 @@ pub(crate) fn queue_remedy(blocked_by: &str, d: &QueueBlockDiag) -> (&'static st
             }
             .into(),
         )
-    } else if input_line && d.pending_input_bytes == 0 && d.draft_visible == Some(true) {
+    } else if input_line && d.pending_input_bytes == 0 && (d.draft_visible == Some(true) || (d.ghost_after_cursor == Some(true) && d.after_cursor_dim == Some(false))) {
+        // 뒤의 갈래 = Ctrl-U 로 앞만 지워 커서 뒤에 진한 글이 남았다(「스스로 풀린다」 가 아니다).
         ("human_draft", REMEDY_BODY_HUMAN_DRAFT.into())
     } else if input_line && d.pending_input_bytes == 0 {
         ("wait", "입력줄 계수는 이미 0 이다 — 다음 틱에 다시 판정된다(스스로 풀린다)".into())
@@ -14560,7 +14778,7 @@ fn release_partial_write_hold(
         }
     }
     daemon.persist_write_holds();
-    crate::delivery::record_queue_tombstones(daemon, s.id, &removed, "partial_write_released", now_epoch());
+    crate::delivery::record_queue_tombstones_for(daemon, s.id, seat_role(s).as_deref(), &removed, "partial_write_released", now_epoch());
     daemon.persist_queue_state();
     let kind = match kind {
         crate::state::QueueHoldKind::PartialExact => "partial_exact",
@@ -15221,9 +15439,10 @@ fn enforce_expired_cap_budgeted(
     //   — report_gate 는 그것을 만료 종결로 읽지 않아 그 사건이 TTL 마다 재enqueue 된다.
     publish_pending_expired_events(daemon, s, &candidates, now);
     // ★(리뷰 R2 · codex/claude) 묘비는 **한 번의 append + 한 번의 fsync**(배치)다.
-    let recorded = crate::delivery::record_queue_tombstones(
+    let recorded = crate::delivery::record_queue_tombstones_for(
         daemon,
         s.id,
+        seat_role(s).as_deref(),
         &candidates,
         "expired_evicted",
         now,
@@ -15642,15 +15861,19 @@ pub(crate) fn drain_active_except_inflight(
 /// (종료) 운영자가 명시로 비운 것이라 항목을 보존할 자리가 없다. 그래서 기록은 **최선 노력**이고
 /// 실패는 `delivery.record_failed` 로 드러난다(침묵 금지). 배치라 fsync 는 한 번이다.
 pub(crate) fn record_active_drain(
-    daemon: &Arc<Daemon>,
+    daemon: &Daemon,
     surface_id: u64,
+    role: Option<&str>,
     dropped: &[crate::state::QueueEntry],
     reason: &str,
 ) -> bool {
     if dropped.is_empty() {
         return true;
     }
-    crate::delivery::record_queue_tombstones(daemon, surface_id, dropped, reason, now_epoch())
+    // ★1.1.30(N4 ㉮) 어차피 지우는 길이다 — 글을 못 남겼어도 묘비는 종전처럼 적는다.
+    let now = now_epoch();
+    crate::delivery::record_queue_tombstones_for(daemon, surface_id, role, dropped, reason, now)
+        || crate::delivery::record_queue_tombstone_rows(daemon, surface_id, dropped, reason, now)
 }
 
 /// ★(0.14.31 · WP-5 M) 만료 큐 drain — 원장 묘비(사유 `reason`)를 남긴 항목만 폐기한다. surface
@@ -15671,7 +15894,7 @@ pub(crate) fn discard_expired_queue(
     }
     // ★(0.14.31 · 리뷰 R2) 묘비는 **한 번의 append + 한 번의 fsync**(배치 · 전부 아니면 전무).
     //   기록 실패분은 만료 큐에 남는다(삭제 없음 약속 = 원장 기록 · `delivery.record_failed` 발행).
-    if !crate::delivery::record_queue_tombstones(daemon, s.id, &all, reason, now) {
+    if !crate::delivery::record_queue_tombstones_for(daemon, s.id, seat_role(s).as_deref(), &all, reason, now) {
         return 0;
     }
     // ★(리뷰 R2 · claude minor) 락 밖 I/O 뒤 **재확인** — 그 사이 revive 가 되살린 항목은 지우지 않는다.
@@ -16422,6 +16645,7 @@ pub(crate) fn drop_queue_entry(
 ) -> Result<(crate::state::QueueEntry, bool, Option<u64>), QueueOpDenied> {
     let home = locate_queue_entry(daemon, entry_id, surface_hint).ok_or(QueueOpDenied::NotFound)?;
     if let Some(s) = &home.surface {
+        let role = s.role.lock().unwrap().clone(); // 큐 잠금보다 앞에서(1.1.30 N4 ㉮)
         let mut q = s.pending_queue.lock().unwrap();
         let mut x = s.expired_queue.lock().unwrap();
         // ★(0.14.31 · 리뷰 R2 · codex blocking) 인계 중이면 먼저 취소한다 — 취소하지 못한(이미
@@ -16445,7 +16669,7 @@ pub(crate) fn drop_queue_entry(
                 return Err(QueueOpDenied::ActiveProtected);
             }
             let e = q[pos].clone();
-            if !crate::delivery::record_queue_tombstone(daemon, s.id, &e, "dropped", now) {
+            if !crate::delivery::record_queue_tombstones_for(daemon, s.id, role.as_deref(), std::slice::from_ref(&e), "dropped", now) {
                 return Err(QueueOpDenied::LedgerFailed);
             }
             q.remove(pos);
@@ -16455,7 +16679,7 @@ pub(crate) fn drop_queue_entry(
             return Err(QueueOpDenied::NotFound);
         };
         let e = x[pos].clone();
-        if !crate::delivery::record_queue_tombstone(daemon, s.id, &e, "dropped", now) {
+        if !crate::delivery::record_queue_tombstones_for(daemon, s.id, role.as_deref(), std::slice::from_ref(&e), "dropped", now) {
             return Err(QueueOpDenied::LedgerFailed);
         }
         x.remove(pos);
@@ -16472,7 +16696,8 @@ pub(crate) fn drop_queue_entry(
         if let Some(pos) = rows.iter().position(|it| row_id(it).as_deref() == Some(entry_id)) {
             let e = crate::state::queue_entry_from_row(&rows[pos]);
             let sid = home.surface_id.unwrap_or(0);
-            if !crate::delivery::record_queue_tombstone(daemon, sid, &e, "dropped", now) {
+            let role = rows[pos].get("role").and_then(|v| v.as_str());
+            if !crate::delivery::record_queue_tombstones_for(daemon, sid, role, std::slice::from_ref(&e), "dropped", now) {
                 return Err(QueueOpDenied::LedgerFailed);
             }
             rows.remove(pos);
@@ -20275,6 +20500,47 @@ mod tests {
         let got = scan(&plan);
         assert!(got.is_empty(), "계획 승인 창이 승인 스캔 항목이 됐다: {got:?}");
         assert!(daemon.pending_daemon_approvals(s.id).is_empty(), "계획 승인 창에 feed 승인 항목이 섰다");
+        kill_pid(s.pid);
+    }
+
+    /// TICKET=chat-choice-signal-1129 — 카드가 안 서는 선택지 창이 떠 있으면 `org.status` 의 그 좌석 줄에 `question_open` 이 참이다. 앞 판에는 칸이 없어 대화 화면만 보는 사용자가 몰랐다.
+    /// 카드가 서는 허락 창 · 창을 설명한 답 · 창이 닫힌 뒤 · 끝난 좌석은 거짓.
+    #[test]
+    fn org_status_says_when_a_choice_window_without_a_card_is_open() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("question-open");
+        let embed = cys::pack::PACK_ALL.iter().find(|(r, _)| *r == "agents.json").map(|(_, c)| *c).expect("임베드 agents.json");
+        std::fs::write(pack.join("agents.json"), embed).expect("팩 agents.json");
+        let _env = QueueEnvGuard::set(&[("CYS_PACK_DIR", pack.to_str().unwrap())]);
+        let (daemon, s) = wp5_seat("question-open", "claude");
+        s.seat_cache.store(super::SeatState::Occupied as u8, AtomicOrdering::Relaxed);
+        let row = || {
+            let req = cys::Request { id: json!(1), method: "org.status".into(), params: json!({}) };
+            let crate::handlers::Reply::Single(r) = crate::handlers::dispatch(&daemon, req, None) else { panic!("한 답") };
+            let rows = r["result"]["surfaces"].as_array().cloned().unwrap_or_default();
+            rows.iter().find(|x| x["surface_id"] == json!(s.id)).unwrap_or_else(|| panic!("좌석 줄 없음: {r}"))["question_open"].clone()
+        };
+        let after = |screen: &str| {
+            crate::governance::h_paint(&s, screen);
+            crate::governance::check_approvals(&daemon, &mut HashMap::new(), &mut crate::governance::ScanCaches::default());
+            row()
+        };
+        let rule = "────────────────────────────────────────";
+        let ask = format!("{rule}\n 어느 쪽으로 할까요?\n ❯ 1. 가\n   2. 나\n\n Enter to select · ↑/↓ to navigate · Esc to cancel");
+        let plan = format!("● 계획\n{rule}\n Claude has written up a plan and is ready to execute. Would you like to\n proceed?\n\n ❯ 1. Yes, and auto-accept edits\n   2. No");
+        let tool = format!("● 작업 로그\n{rule}\n Create file\n Do you want to create new.rs?\n ❯ 1. Yes\n   2. No\n Esc to cancel");
+        let idle = format!("● 그 창은 이렇게 생겼다:\n  Would you like to proceed?\n  ❯ 1. Yes\n    2. No\n{rule}\n❯ \n{rule}\n  ? for shortcuts");
+        assert_eq!(row(), json!(false));
+        for (what, screen, open) in [("질문", &ask, true), ("닫힘", &idle, false), ("계획 승인", &plan, true), ("카드가 서는 허락 창", &tool, false)] {
+            assert_eq!(after(screen), json!(open), "{what}");
+        }
+        assert_eq!(after(&ask), json!(true));
+        let seen = s.question_seen_at.swap(1, AtomicOrdering::Relaxed);
+        assert_eq!(row(), json!(false), "훑기가 멈춘 뒤 옛 참이 남았다");
+        s.question_seen_at.store(seen, AtomicOrdering::Relaxed);
+        assert_eq!(row(), json!(true));
+        s.agent_exit_notified.store(true, AtomicOrdering::Relaxed);
+        assert_eq!(row(), json!(false), "끝난 좌석");
         kill_pid(s.pid);
     }
 
@@ -29309,6 +29575,68 @@ mod tests {
         );
     }
 
+    /// TICKET=cysr1130-rust2-1230 — 사람이 여러 줄 글의 첫 줄(또는 글 가운데)에서 Ctrl-U 를 누르면 나머지가 남는다. 앞 판은 계수 0 과 빈 커서 행만 보고 큐의 글을 그 앞에 붙여 Enter 까지 눌렀다.
+    /// 대조군 = 정말 빈 칸 · 옅은 제안 글만 있는 칸(둘 다 나간다) · Ctrl-U 를 안 누른 좌석의 커서 뒤 글(전처럼 나간다).
+    #[test]
+    fn a_line_cleared_by_ctrl_u_is_not_joined_with_what_is_left_of_the_draft() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pack = empty_pack_dir("ctrl-u-left");
+        let _env = QueueEnvGuard::set(&[
+            ("CYS_PACK_DIR", pack.to_str().unwrap()),
+            ("CYS_QUEUE_STARVE_ALERT_SECS", "0"),
+            ("CYS_QUEUE_QUIET_SECS", "1"),
+        ]);
+        let human = super::InputOrigin::Human;
+        let two = [RULE, "❯ ", "  둘째 줄에 남은 글", RULE, STATUS2];
+        let one = [RULE, "❯ 커서 뒤에 남은 글", RULE, STATUS2];
+        let faint = [RULE, "❯ \x1b[2m옅은 제안 글\x1b[0m", RULE, STATUS2];
+        let below = [RULE, "❯ \x1b[2m옅은 제안 글\x1b[0m", "  둘째 줄에 남은 글", RULE, STATUS2];
+        let empty = [RULE, "❯ ", RULE, STATUS2];
+        for (tag, screen, keys, goes) in [
+            ("cu-two", &two[..], &b"\x15"[..], false),
+            ("cu-one", &one[..], b"\x15", false),
+            ("cu-below", &below[..], b"\x15", false),
+            ("cu-faint", &faint[..], b"\x15", true),
+            ("cu-empty", &empty[..], b"\x15", true),
+            ("cu-none", &one[..], b"\x03", true),
+        ] {
+            let (daemon, s) = wp5_seat(tag, "claude");
+            s.apply_pending_input("첫 줄\x1b\r둘째 줄에 남은 글".as_bytes(), human);
+            s.apply_pending_input(keys, human);
+            assert_eq!(s.pending_input_bytes.load(AtomicOrdering::Relaxed), 0, "{tag}: 전제 = 계수는 0");
+            let e = daemon.next_queue_entry("[보고] 큐 본문".into(), None, "test");
+            s.pending_queue.lock().unwrap().push_back(e);
+            if keys == b"\x15" {
+                // 막 누른 뒤의 빈 화면(아직 다시 안 그렸을 수 있다)은 증거가 아니다 — 표지도 그대로다.
+                paint_screen(&s, &empty, 1, 2, false);
+                quiet_since(&s, 10);
+                tick(&daemon);
+                assert_eq!(s.pending_queue.lock().unwrap().len(), 1, "{tag}: 누른 직후의 화면을 믿었다");
+                let mut st = s.pending_input.lock().unwrap();
+                assert!(st.clear_unproven.is_some(), "{tag}: 누른 직후의 화면으로 표지를 내렸다");
+                st.clear_unproven = Some(std::time::Instant::now() - std::time::Duration::from_secs(super::CLEAR_REPAINT_SECS + 1));
+            }
+            paint_screen(&s, screen, 1, 2, false);
+            quiet_since(&s, 10);
+            tick(&daemon);
+            assert_eq!(s.pending_queue.lock().unwrap().is_empty(), goes, "{tag}: 큐의 글");
+            if goes {
+                continue;
+            }
+            assert_eq!(blocked_reason(&s), BLOCKED_INPUT_PENDING, "{tag}");
+            assert!(super::draft_gate(&daemon, &s, super::DirectSendKind::Text).is_some(), "{tag}: 다른 좌석이 바로 보낸 글");
+            assert!(super::draft_gate(&daemon, &s, super::DirectSendKind::CancelKey).is_none(), "{tag}: 지우는 키는 막지 않는다");
+            let (code, _) = super::queue_remedy(BLOCKED_INPUT_PENDING, &super::queue_block_diag(&daemon, &s));
+            assert_eq!(code, "human_draft", "{tag}: 스스로 풀린다고 하지 않는다");
+            // 남은 글까지 지우면(화면이 비면) 스스로 나간다.
+            paint_screen(&s, &empty, 1, 2, false);
+            quiet_since(&s, 10);
+            tick(&daemon);
+            assert!(s.pending_queue.lock().unwrap().is_empty(), "{tag}: 빈 칸인데 계속 막는다");
+            assert!(s.pending_input.lock().unwrap().clear_unproven.is_none(), "{tag}: 증거를 보고도 표지가 남았다");
+        }
+    }
+
     /// ★(0.14.31 · 리뷰 R2 · codex blocking) **커서행만 비어 있는 멀티라인 초안은 지우지 않는다.**
     ///
     /// R1 은 "커서 앞 ∧ 커서 뒤 공백" 으로 Home 반례(한 행짜리)를 닫았다. 그러나 `PromptObs.line`
@@ -29566,7 +29894,7 @@ mod tests {
         // 처분자: 인계를 취소하고 항목을 가져가 묘비를 남긴다(= 운영자에게 폐기를 보고했다).
         let taken = drain_active_except_inflight(&s);
         assert_eq!(taken.len(), 1, "전제: 취소 가능한 예약은 처분자가 가져간다");
-        assert!(record_active_drain(&daemon, s.id, &taken, "cleared"), "전제: 묘비 기록");
+        assert!(record_active_drain(&daemon, s.id, None, &taken, "cleared"), "전제: 묘비 기록");
         assert!(s.pending_queue.lock().unwrap().is_empty(), "전제: 폐기 후 활성 큐는 비어 있다");
         // 배달자: 결판(=ABORTED)을 수확하고 롤백한다.
         assert_eq!(guard.settle(0), crate::state::INJECT_ABORTED, "전제: 처분자가 중단시켰다");
@@ -29822,7 +30150,7 @@ mod tests {
         let id = e.id.clone();
         s.pending_queue.lock().unwrap().push_back(e);
         let dropped = drain_active_except_inflight(&s);
-        assert!(record_active_drain(&daemon, s.id, &dropped, "cleared"), "묘비 기록이 실패했다");
+        assert!(record_active_drain(&daemon, s.id, None, &dropped, "cleared"), "묘비 기록이 실패했다");
         let led = std::fs::read_to_string(crate::delivery::ledger_path(&daemon.socket_path))
             .expect("원장");
         let row: Value = led

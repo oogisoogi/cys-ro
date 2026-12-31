@@ -941,7 +941,8 @@ cysr send --queued --to worker "..."    # followup 큐: 대상이 조용해지�
     답하려면 `cysr read-screen --surface surface:N` 으로 읽은 뒤 `cysr send-key --operator --surface surface:N Return` 을 씁니다.
     master·cso 좌석과 좌석 밖의 사람만 쓸 수 있고(자기 좌석의 창은 빼고), 워커·리뷰어 좌석은 쓸 수 없습니다. 보통 글은 전처럼 큐로 가서
     창이 닫히면 나갑니다. `--clear-first` 글과 제출·취소 바이트가 섞인 글은 거절합니다. 앱에서 사람이 치는 글쇠와
-    `cysr feed reply` 는 그대로입니다. 되돌리기 = `CYS_ANSWER_GATE=0`(§ 환경 변수 표) — 되돌아가는 것은
+    `cysr feed reply` 는 그대로입니다. 허락하면 뒤의 동작도 다시 묻지 않는 창에는 `--operator` 로도 거부하는 키(Esc 등)만 들어갑니다(1.1.30).
+    윈도우에서는 좌석 밖의 사람이 친 명령도 같으니, 허락은 앱의 그 창에서 직접 누르세요. 되돌리기 = `CYS_ANSWER_GATE=0`(§ 환경 변수 표) — 되돌아가는 것은
     **데몬이 막는 일**뿐입니다. 명령줄 도구의 안내 문구와 팩의 보내기 방식(답이 `QUEUED` 면 Return 을 더 보내지 않음)은 그대로입니다.
   - **제출 Return 이 나중에 뜬 창을 누르지 않습니다**: `send-key Return` 의 CR 은 데몬이 최소 간격 뒤에 쓰는데,
     쓰기 직전에 질문·권한·선택 창이 새로 떠 있으면(커서가 든 입력 상자가 우리가 보낸 본문이 아니면 — 긴 줄이 접히거나

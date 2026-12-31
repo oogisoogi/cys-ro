@@ -15,6 +15,7 @@ mod counsel;
 mod feedback;
 mod hangwatch; // (1.1.24 후보 · TICKET=win-v3-block-1217) 부팅 사슬 cys.exe 멈춤 → 사람 말 알림
 mod updnotice;
+mod packkept;
 mod screen1a_cmd; // (1.1.24 · TICKET=skydive-1a-impl-1219) 화면 조작 1a(깃발 ~/.cys/screen-1a · 기본 꺼짐)
 mod viewcore; // (cysr-ui-slice1) 대화 화면 Tauri 명령 — 우리 새 파일(chat_send · chat_transcript)
 
@@ -9918,6 +9919,10 @@ fn main() {
                 maybe_apply_pending_update(&handle, boot_hold, init_ok);
                 if let Some(message) = PACK_NOTE.take() {
                     push_onboard_notice(&handle, "pack-apply", message.to_string());
+                }
+                // ★1.1.30(TICKET=cysr1130-vendcore-1230 N2 ㉮) 팩을 바꾼 **뒤** — 데몬이 먼저 바꿨거나 온보딩이 바꿨어도 장부로 안다.
+                if let Some(message) = packkept::take(&cys::pack::pack_dir(), env!("CARGO_PKG_VERSION")) {
+                    push_onboard_notice(&handle, packkept::KIND, message);
                 }
                 // ★TCC 처방(오너 2026-07-15): 폴더 권한 선제 트리거·거부 감지 안내.
                 // ★v116-app-firstrun(A-3): 새 설치 첫 실행이면 여기서 부르지 않는다 — UI 가 안내를 먼저 그린 뒤

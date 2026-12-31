@@ -5,6 +5,8 @@
 // 그 상속 콘솔이 ConPTY 유사콘솔 핸드오프를 오염시켜 셸 surface가 즉시 종료된다([surface exited]).
 // GUI 앱과 동일하게 릴리스에서 windows subsystem 으로 빌드해 콘솔을 원천 제거한다(디버그는 콘솔 유지).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// ★1.1.30: org.status 좌석 줄의 `json!` 이 42칸(question_open 이 마지막)이 되어 기본 한도 128 로는 컴파일되지 않는다(펼치기 깊이뿐 · 동작 무관).
+#![recursion_limit = "256"]
 
 // ★(0.14.43 · R1F-IN m-1) 데몬 전역 로그 매크로 — 표준 `eprintln!`·`eprint!` 는 stderr 쓰기가 실패하면(디스크 가득·닫힌 파이프) **패닉**한다. 이 데몬의 stderr 는 로그 파일이고,
 //   워치독 틱 안의 로그 한 줄이 패닉하면 그 틱의 나머지 검사(사망 감지·데드맨·승인 스캔)를 버린다(적대 검증 S1 m-1 실측 P5 · 표준 매크로는 종료 코드 101, 아래 매크로는 정상 종료).
@@ -46,6 +48,7 @@ mod cycle_guarantor; // ★1.1.24 순환 관문 — 사람 줄 판정(TICKET=cys
 mod cycle_jobs;
 mod deadman;
 mod delivery;
+mod dropped_text;
 mod events;
 // ★E(0.14.42) fd soft 한도 자체 상향 — 모듈은 파일 단위 unix 게이트(윈도우에서는 빈 모듈).
 mod fdlimit;
@@ -9513,6 +9516,8 @@ mod agent_queue_tests;
 mod direct_agent_tests;
 #[cfg(test)]
 mod sweep_1224_tests;
+#[cfg(test)]
+mod vendcore_1230_tests;
 #[cfg(test)]
 mod answer_gate_tests;
 #[cfg(test)]

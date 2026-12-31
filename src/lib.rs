@@ -73,6 +73,7 @@ pub mod seat;
 // (1.1.24 · TICKET=skydive-1a-impl-1219) 화면 조작 1a(깃발 기본 꺼짐) — 뽑기·정책·계획 = 기판 공통 · 접근성 실행기 = 맥
 pub mod screen1a;
 pub mod submit_probe;
+pub mod shell_sign;
 pub mod terminal_screen;
 pub mod agent_markers;
 pub mod packsig;

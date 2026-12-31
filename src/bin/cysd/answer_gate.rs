@@ -162,6 +162,17 @@ pub(crate) fn refuse(daemon: &Daemon, s: &Surface, id: &Value, caller: &Caller, 
     cys::err_response(id, cys::ERR_APPROVAL_SCREEN, &msg)
 }
 
+/// 뒤의 동작까지 허락하는 창에 허락이 될 수 있는 `--operator` 키의 거절(TICKET=cysr1130-rust-1230) — 바이트 0 · 큐 0. 누르는 키는 알려 주지 않는다.
+pub(crate) fn refuse_standing(daemon: &Daemon, s: &Surface, id: &Value, caller: &Caller, key: &str) -> Value {
+    record(daemon, "approval_gate.refused", s, caller, Some(key), Some("standing_allow"));
+    let msg = format!(
+        "키를 넣지 않았습니다. surface:{} 의 {}. 거부만 하려면 Esc 는 들어갑니다.",
+        s.id,
+        crate::governance::STANDING_ALLOW_WAKE
+    );
+    cys::err_response(id, cys::ERR_APPROVAL_SCREEN, &msg)
+}
+
 /// 창에 답한 기록 — 키를 writer 에 넘긴 뒤 한 번.
 pub(crate) fn note_answered(daemon: &Daemon, s: &Surface, caller: &Caller, key: &str) {
     record(daemon, "approval_gate.answered", s, caller, Some(key), None);

@@ -1212,7 +1212,10 @@ impl Ops for RealOps {
         }
         let o = self.child(&self.new_cys(), &PACK_PLAN_GATE_ARGS)?;
         if !o.status.success() {
-            return Err(fail(ErrCode::BuildInfoMismatch, "S9b", "pack-plan 게이트"));
+            // ★1.1.30(TICKET=cysr1130-vendcore-1230 N2 ㉯) 까닭을 S2 와 같은 낱말로 적는다(rc 4 = 사용자가 고친 파일과 겹침) — 종전엔 「build-info 불일치」 로
+            //   묶여 앱이 왜 못 받는지 말할 수 없었다. 윈도우는 이미 설치했다가 되돌린 뒤라 **다시 시도하지 않는 것은 그대로**다(아래 `record` 의 force_permanent).
+            let code = if o.status.code() == Some(PACK_PLAN_RC_HUMAN) { ErrCode::PackPlanHuman } else { ErrCode::BuildInfoMismatch };
+            return Err(fail(code, "S9b", "pack-plan 게이트"));
         }
         Ok(())
     }
@@ -1628,7 +1631,7 @@ impl Ops for RealOps {
                 }
                 _ => self.cand.version.clone(),
             },
-            force_permanent: f.map(|f| matches!(f.step.as_str(), "V5" | "V7")).unwrap_or(false),
+            force_permanent: f.map(|f| matches!(f.step.as_str(), "V5" | "V7") || (f.step == "S9b" && f.code == ErrCode::PackPlanHuman)).unwrap_or(false),
             detail: f.map(|f| super::errors::clip(&f.detail)).unwrap_or_default(),
             // ★넷째 고침(master#2cafae78 Q1·Q4): 실패 칸 detail = 「<단계>: <오류코드 낱말>」 뿐 — Fail.detail(자식 출력이 섞일 수 있는 자유 글)은 싣지 않는다.
             fail_detail: f.map(|f| super::notify::fail_detail(&f.step, if super::mutant("U23-CHILDTEXT") { f.detail.as_str() } else { f.code.word() })).unwrap_or_default(),

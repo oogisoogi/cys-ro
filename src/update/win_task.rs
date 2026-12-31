@@ -222,15 +222,19 @@ pub fn keep_run_level_for_reinstall(kept: &Path, seal: &dyn LevelSeal, now: u64,
 /// 등록하기 앞에 부른다 — 다시 깔기가 맡긴 기록을 제자리로 되찾는다. **한 번 쓰면 없앤다**(TICKET=cysr1129-join-1230): 표는 관리자 창만 지울 수 있어 보통 창에서
 /// 등록 · 해제 · 완전 초기화를 해도 7일 동안 남는데, 표만 보고 되살리면 사용자가 거둔 등급이 뒤의 관리자 창에서 되돌아온다. 그 뒤는 업데이트와 같은 길이다
 /// (작업이 없을 때만 읽음 · 관리자 창이 아니면 낮춰 등록). 맡긴 기록도 기록 파일과 똑같이 표가 듣는 동안만 힘이 있다 — 거짓으로 적어도 새로 얻는 것이 없다.
-pub fn restore_after_reinstall(kept: &Path, seal: &dyn LevelSeal, now: u64) {
-    let carried = carried(kept);
-    if !kept.exists()
-        && kept_run_level(&carried, sealed(seal, now)) == RUN_LEVEL_HIGHEST
-        && crate::atomic_write_bytes(kept, RUN_LEVEL_HIGHEST.as_bytes()).is_err()
-    {
-        return; // 제자리에 못 적었으면 맡긴 것을 남긴다 — 거두는 길(해제 · 완전 초기화)은 이것도 지운다
+///
+/// 돌려주는 값 = 이번 등록이 읽고 정리할 기록의 자리(TICKET=cysr1130-rust-1230). 제자리에 못 적으면 맡긴 자리를 그대로 쓴다 — 전에는 남겨 두고 돌아가도 같은 등록이
+/// 빈 제자리를 읽어 보통으로 등록하고, 끝에 맡긴 기록까지 지웠다. 거두는 길(해제 · 완전 초기화)은 두 자리를 모두 지운다.
+pub fn restore_after_reinstall(kept: &Path, seal: &dyn LevelSeal, now: u64) -> std::path::PathBuf {
+    let (carried, ok) = (carried(kept), sealed(seal, now));
+    if !kept.exists() && kept_run_level(&carried, ok) == RUN_LEVEL_HIGHEST {
+        let record = if lowered_before(&carried, ok) { format!("{RUN_LEVEL_HIGHEST} {LOWERED}") } else { RUN_LEVEL_HIGHEST.to_string() };
+        if crate::atomic_write_bytes(kept, record.as_bytes()).is_err() {
+            return carried;
+        }
     }
     let _ = std::fs::remove_file(carried);
+    kept.to_path_buf()
 }
 
 /// 기록과 표를 지운다. 보통 권한이면 표는 못 지우지만 기록이 없으면 표만으로는 아무것도 올리지 않는다.
@@ -238,6 +242,36 @@ pub fn forget_run_level(kept: &Path, seal: &dyn LevelSeal) {
     let _ = std::fs::remove_file(kept);
     let _ = std::fs::remove_file(carried(kept));
     let _ = seal.write(None);
+}
+
+/// 지우고도 남은 등급 기록(파일이 잡혀 있어 못 지움) — 남으면 표가 듣는 동안 뒤의 관리자 창이 거둔 등급을 되살릴 수 있어, 해제가 「완료」 라고만 하지 않는다.
+pub fn run_level_records_left(kept: &Path) -> Vec<std::path::PathBuf> {
+    [kept.to_path_buf(), carried(kept)].into_iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).collect()
+}
+
+/// 등록과 해제를 한 줄로 세우는 잠금의 자리(TICKET=cysr1130-rust-1230). `~/.cys` 안에 두지 않는다 — 다시 깔기와 완전 초기화가 그 폴더를 통째로 옮긴다.
+pub fn task_line_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("cysr-cysd-task.lock")
+}
+
+/// 앞선 등록이나 해제를 기다리는 상한 — 안의 일은 schtasks 몇 번이라 보통 몇 초다.
+pub const TASK_LINE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// 등록(`daemon install`)과 해제(`daemon uninstall` · 완전 초기화)가 첫 줄에서 쥐고 끝까지 든다. 둘이 겹치면, 등록이 등급 기록을 읽은 뒤 해제가 그것을 지우고
+/// 등록이 다시 적어 거둔 등급이 돌아왔다. 돌려준 파일이 살아 있는 동안 잠겨 있고, 프로세스가 죽으면 OS 가 푼다.
+pub fn task_line(path: &Path, wait: std::time::Duration) -> Result<std::fs::File, String> {
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let until = std::time::Instant::now() + wait;
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(f),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err("다른 창의 cysd 작업 등록이나 해제가 아직 끝나지 않았다 — 바꾼 것은 없다. 잠시 뒤 다시 부른다".into())
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
 }
 
 /// 작업이 없을 때 등록할 권한 — 기록과 표가 둘 다 관리자 권한일 때만 관리자 권한. 하나라도 없거나 깨졌거나 낡았으면 기본값.
@@ -1370,9 +1404,9 @@ mod tests {
         /// `daemon install` 의 윈 갈래. 관리자 작업은 관리자만 만든다.
         fn install(&mut self, admin: bool) -> Option<String> {
             self.admin.set(admin);
-            restore_after_reinstall(&self.kept, self, self.now);
+            let kept = restore_after_reinstall(&self.kept, self, self.now);
             let ok = sealed(self, self.now);
-            let (level, from_record) = pick_run_level(self.level(), &self.kept, ok, Some(admin));
+            let (level, from_record) = pick_run_level(self.level(), &kept, ok, Some(admin));
             let mut made = self.task.clone();
             let lowered = register_or_lower(level, from_record, |l| {
                 if l == RUN_LEVEL_HIGHEST && !admin {
@@ -1383,7 +1417,7 @@ mod tests {
             })
             .unwrap();
             self.task = made;
-            settle_run_level(&self.kept, self, ok, level, lowered.is_some());
+            settle_run_level(&kept, self, ok, level, lowered.is_some());
             lowered
         }
         fn level(&self) -> Option<&'static str> {
@@ -1632,6 +1666,69 @@ mod tests {
             std::fs::write(carried(&pc.kept), RUN_LEVEL_HIGHEST).unwrap();
             pc.install(true);
             assert_eq!(pc.level(), Some(RUN_LEVEL_LEAST), "{seal:?}");
+        }
+    }
+
+    /// TICKET=cysr1130-rust-1230 — 등록이 등급 기록을 읽고 다시 적는 사이에 해제가 끼지 못한다. 끼면(줄이 없으면) 해제가 지운 기록을 등록이 되살려,
+    /// 뒤의 관리자 창이 거둔 등급으로 등록한다.
+    #[test]
+    fn winpriv_register_and_withdraw_stand_in_one_line() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let pc = Pc::new("line", RUN_LEVEL_HIGHEST);
+        let (kept, lock) = (pc.kept.clone(), pc.kept.with_file_name("line.lock"));
+        *pc.hklm.borrow_mut() = Some(format!("{RUN_LEVEL_HIGHEST} {NOW}")); // 다시 깔기가 맡긴 기록 + 보통 창이 못 지우는 표
+        std::fs::write(carried(&kept), RUN_LEVEL_HIGHEST).unwrap();
+        pc.admin.set(false);
+        let line = task_line(&lock, Duration::ZERO).unwrap(); // 보통 창의 등록이 줄을 잡음
+        assert!(task_line(&lock, Duration::ZERO).unwrap_err().contains("바꾼 것은 없다"), "쥔 줄을 또 쥐었다");
+        let (done, withdrawn) = channel();
+        let (k, l) = (kept.clone(), lock.clone());
+        let person = std::thread::spawn(move || {
+            struct PlainWindow;
+            impl LevelSeal for PlainWindow {
+                fn read(&self) -> Option<String> { None }
+                fn write(&self, _: Option<&str>) -> Result<(), String> { Err("5".into()) }
+            }
+            let _line = task_line(&l, Duration::from_secs(20)).unwrap();
+            forget_run_level(&k, &PlainWindow);
+            let _ = done.send(());
+        });
+        assert!(withdrawn.recv_timeout(Duration::from_millis(300)).is_err(), "등록이 끝나기 앞에 해제가 끼었다");
+        restore_after_reinstall(&kept, &pc, NOW);
+        settle_run_level(&kept, &pc, true, RUN_LEVEL_HIGHEST, true); // 보통 창이라 낮춰 등록했다고 적음
+        assert!(kept.exists(), "전제: 등록이 기록을 다시 적는다");
+        drop(line);
+        person.join().unwrap();
+        assert_eq!(run_level_records_left(&kept), Vec::<std::path::PathBuf>::new());
+        assert_eq!(pick_run_level(None, &kept, sealed(&pc, NOW), Some(true)).0, RUN_LEVEL_LEAST, "거둔 등급이 되살아났다");
+        assert!(task_line(&lock, Duration::ZERO).is_ok(), "끝난 해제가 줄을 놓지 않았다");
+        // 못 지운 기록은 이름을 댄다(여기서는 폴더라 파일로 못 지운다).
+        std::fs::create_dir_all(carried(&kept)).unwrap();
+        forget_run_level(&kept, &pc);
+        assert_eq!(run_level_records_left(&kept), vec![carried(&kept)]);
+        let _ = std::fs::remove_dir_all(carried(&kept));
+        let _ = std::fs::remove_dir_all(kept.parent().unwrap());
+    }
+
+    /// TICKET=cysr1130-rust-1230(vr-1129join ㉠-3) — 다시 깔기 뒤 제자리(`~/.cys`)에 기록을 못 적어도 맡긴 기록으로 등록한다. 앞 판은 보통으로 등록하고 맡긴 기록까지 지웠다.
+    #[test]
+    fn winpriv_a_reinstall_that_cannot_write_the_record_still_keeps_the_level() {
+        for plain_first in [false, true] {
+            let mut pc = Pc::new(&format!("blocked-{plain_first}"), RUN_LEVEL_HIGHEST);
+            pc.wiped(true);
+            let home = pc.kept.parent().unwrap().to_path_buf();
+            std::fs::write(&home, b"").unwrap(); // 폴더 자리에 파일이 있어 그 안에 못 적는다
+            if plain_first {
+                assert!(pc.install(false).is_some(), "보통 창은 낮춰 등록한다");
+                assert!(carried(&pc.kept).exists(), "낮춰 등록하고 맡긴 기록을 지웠다");
+                std::fs::remove_file(&home).unwrap(); // 자리가 풀린 뒤의 관리자 창
+            }
+            assert_eq!(pc.install(true), None);
+            assert_eq!(pc.level(), Some(RUN_LEVEL_HIGHEST), "보통 창이 먼저 = {plain_first}");
+            assert!(!carried(&pc.kept).exists() && !pc.kept.exists() && pc.hklm.borrow().is_none(), "쓴 기록이 남았다");
+            let _ = std::fs::remove_file(&home);
+            let _ = std::fs::remove_dir_all(&home);
         }
     }
 

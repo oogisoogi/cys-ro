@@ -6,10 +6,10 @@
 
 고정하는 것
   A 편성: 닫은 일꾼은 안 세움 · 완결로 봄 · 죽은 일꾼(묘비 없음)은 전처럼 세움 · 새로 만드는 부서는 옛 묘비를 안 봄 · 못 읽으면 전처럼
-  B 부트: 닫은 일꾼만 없으면 `cys boot` 0번 · CSO 도 죽었으면 CSO 만 세움(1.1.28 까지의 `cys boot` 는 묘비를 안 보고 일꾼까지 연다)
+  B 부트: 닫은 일꾼만 없으면 `cys boot` 0번 · CSO 도 죽었으면 `cys boot` 한 번(닫은 자리를 비우는 것은 러스트 `run_boot` 하나가 맡는다 ·
+            TICKET=cysr1130-rust-1230 · 그 시험 = cys.rs `boot_leaves_a_seat_the_person_closed_closed`) · 팩은 좌석을 스스로 열지 않음
           · 닫은 일꾼 옆에 죽은 worker-2 가 남아 있으면 `cys boot`(되살리기) · 산 worker-2 면 0번
           · 둘 다 닫은 뒤의 선언은 처음부터 여는 것 = 전처럼 팀 전체
-          · 여는 동안 `cys boot` 와 같은 잠금 · 남은 자리가 관문에 걸려 있으면 `cys boot`(채택은 그 길만 한다)
   C 점검(orchestra check): 닫은 자리를 요구하지 않고, 다시 여는 명령을 한 줄로 말함
   D 묘비를 읽는 자리: 산 데몬의 답이 파일보다 먼저 · 답이 없으면 파일 · 꼴이 다르면 전처럼 채움
 전부 가짜 cys 와 임시 집 폴더(산 데몬 무접촉).
@@ -105,7 +105,7 @@ ORIG = {k: getattr(fm, k) for k in ("onboard_arm", "_onboard_wait_pending")}
 CYS = """#!/bin/sh
 echo "$@" >> "%(t)s/calls.log"
 case "$1" in
-  boot) echo '{"roles":[],"summary":{}}'; exit 0;;
+  boot) cat "%(t)s/boot.json"; exit "$(cat "%(t)s/boot.rc")";;
   status) cat "%(t)s/status.json"; exit 0;;
   --version) echo 'cys 0.0.0-stub'; exit 0;;
 esac
@@ -116,9 +116,7 @@ a = sys.argv
 role = a[a.index("--role") + 1]
 import os
 open(%(log)r, "a").write("boot_node %%s\\n" %% role)
-open(%(log)r + ".held", "a").write(os.environ.get("CYS_BOOT_LOCK_HELD", "-"))
-print(json.dumps({"role": role, "result": %(result)r, "reason": "stub", "surface": "surface:5"}))
-sys.exit(%(rc)d)
+print(json.dumps({"role": role, "result": "awake", "reason": "stub", "surface": "surface:5"}))
 """
 
 
@@ -128,7 +126,7 @@ class Bootstrap(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
-    def run_boot(self, tombs, live, node=("awake", 0), dead=(), gated=()):
+    def run_boot(self, tombs, live, answer=None, dead=()):
         home = os.path.join(self.tmp, "home")
         pack = os.path.join(home, ".cys", "pack")
         stub = os.path.join(self.tmp, "stub")
@@ -144,12 +142,13 @@ class Bootstrap(unittest.TestCase):
         for n in ("javis_preflight.py", "javis_orchestra.py", "javis_resource_gate.py"):
             w(os.path.join(pack, "bin", n), "import sys; sys.exit(0)\n")
         w(os.path.join(pack, "bin", "cys-dept"), "#!/bin/sh\nexit 0\n")
-        w(os.path.join(pack, "bin", "javis_boot_node.py"), BOOT_NODE % {"log": log, "result": node[0], "rc": node[1]})
+        w(os.path.join(pack, "bin", "javis_boot_node.py"), BOOT_NODE % {"log": log})
+        w(os.path.join(self.tmp, "boot.json"), json.dumps(answer or {"roles": [], "summary": {}}) + "\n")
+        w(os.path.join(self.tmp, "boot.rc"), "1" if any(r["outcome"] == "failed" for r in (answer or {}).get("roles", [])) else "0")
         w(os.path.join(self.tmp, "status.json"), json.dumps({"surfaces": [
             {"surface_id": i + 1, "role": r, "exited": False, "agent": "claude",
-             "agent_alive": r not in dead, "seat": "empty" if r in dead else "occupied",
-             "gate_pending": {"gate": "trust", "since": 1.0} if r in gated else None}
-            for i, r in enumerate(list(live) + list(dead) + list(gated))]}))
+             "agent_alive": r not in dead, "seat": "empty" if r in dead else "occupied"}
+            for i, r in enumerate(list(live) + list(dead))]}))
         write_topology(os.path.join(home, ".local", "state", "cys"), tombs)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CYS_", "JAVIS_", "AITERM_", "XDG_"))}
         env.update({"HOME": home, "PATH": stub + os.pathsep + env.get("PATH", ""), "CYS_PACK_DIR": pack,
@@ -183,37 +182,20 @@ class Bootstrap(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr[-800:])
         self.assertEqual(opened, [])
 
-    def test_dead_cso_opens_only_the_cso(self):
-        r, opened = self.run_boot(["worker"], ["master"])
-        self.assertEqual(r.returncode, 0, r.stderr[-800:])
-        self.assertEqual(opened, ["boot_node cso"], "`cys boot` 를 부르면 닫은 일꾼까지 열린다")
+    def test_a_dead_cso_next_to_a_closed_worker_is_left_to_cys_boot(self):
+        # 팩이 스스로 열면 닫은 목록이 잠금 앞의 것이라 그 사이 다시 연 자리를 건너뛰고, 윈도우에서는 다른 부트와 겹친다
+        answer = {"roles": [{"role": "cso", "agent": "claude", "mandatory": True, "outcome": "launched"}],
+                  "summary": {"launched": 1, "closed_by_user": ["worker"]}}
+        r, opened = self.run_boot(["worker"], ["master"], answer)
+        self.assertEqual(opened, ["boot --json"], "여는 판단이 두 곳이다")
+        self.assertIn("사용자가 닫은 자리(worker)", r.stdout + r.stderr)
 
     def test_a_failed_cso_is_still_a_boot_failure(self):
-        r, opened = self.run_boot(["worker"], ["master"], node=("no_surface", 1))
-        self.assertEqual(opened, ["boot_node cso"])
+        answer = {"roles": [{"role": "cso", "agent": "claude", "mandatory": True, "outcome": "failed", "reason": "stub"}],
+                  "summary": {"failed": 1, "closed_by_user": ["worker"]}}
+        r, opened = self.run_boot(["worker"], ["master"], answer)
+        self.assertEqual(opened, ["boot --json"])
         self.assertEqual(r.returncode, 4, r.stderr[-800:])
-
-    def test_a_cso_seat_that_opened_but_did_not_answer_yet_is_not_a_failure(self):
-        r, _ = self.run_boot(["worker"], ["master"], node=("injected_unverified", 1))
-        self.assertEqual(r.returncode, 0, r.stderr[-800:])
-
-    def test_a_seat_held_at_a_gate_still_goes_through_cys_boot(self):
-        _r, opened = self.run_boot(["worker"], ["master"], gated=["cso"])
-        self.assertEqual(opened, ["boot --json"], "관문을 지난 좌석에 지침을 넣는 길은 `cys boot` 뿐이다")
-
-    def test_another_boot_holding_the_lock_means_no_second_opening(self):
-        import fcntl
-        folder = os.path.join(self.tmp, "home", ".local", "state", "cys")
-        os.makedirs(folder)
-        with open(os.path.join(folder, "cys-boot.lock"), "w") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
-            r, opened = self.run_boot(["worker"], ["master"])
-        self.assertEqual(opened, [], "다른 부트가 도는데 같은 자리를 또 열었다")
-        self.assertIn("busy", r.stdout + r.stderr)
-        r, opened = self.run_boot(["worker"], ["master"])
-        self.assertEqual(opened, ["boot_node cso"], "잠금이 풀리면 연다")
-        with open(os.path.join(self.tmp, "calls.log.held"), encoding="utf-8") as f:
-            self.assertEqual(f.read(), "1", "자식의 launch-agent 가 우리가 쥔 잠금을 기다리게 된다")
 
     def test_everything_closed_then_declared_is_a_fresh_start(self):
         r, opened = self.run_boot(["cso", "master", "worker"], ["master"])

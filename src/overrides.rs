@@ -163,7 +163,7 @@ pub fn load_overrides(role: &str, expert: bool) -> ValidatedOverrides {
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return ov;
     };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(crate::strip_utf8_bom(&raw)) else {
         ov.warnings.push(format!("오버라이드 JSON 파싱 실패 → 무시: {}", path.display()));
         return ov;
     };

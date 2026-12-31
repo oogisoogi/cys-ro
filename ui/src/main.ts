@@ -11731,6 +11731,8 @@ async function start() {
     else if (kind === "devtools-missing") stickyToast("onboard-devtools", "health", "개발자 도구 없이 동작 중입니다", message);
     // ★hang-watch(1.1.24 후보 · TICKET=win-v3-block-1217): 부팅 사슬의 cys 실행이 N초째 안 끝남 — 백신 확인 창 안내(풀리면 hang-watch-clear 로 걷힘).
     else if (kind === "hang-watch") stickyToast("hang-watch", "health", "cysr 실행을 기다리는 중", message);
+    // ★1.1.30 N2 ㉮: 고쳐 쓰던 파일을 새 것으로 바꾸고 고친 내용은 옆에 남김(src-tauri packkept::KIND 와 같은 문자열).
+    else if (kind === "pack-kept") stickyToast("pack-kept", "health", "고쳐 쓰시던 파일이 새 것으로 바뀌었어요", message);
     else if (kind === "pack-apply") stickyToast("pack-apply", "health", "도구 묶음 확인 필요", message);
   };
   await listen("hang-watch-clear", () => dismissToast("hang-watch"));

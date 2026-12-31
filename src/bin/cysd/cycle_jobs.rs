@@ -251,7 +251,9 @@ impl CycleJobs {
             }) {
                 // ★1.1.24(TICKET=cysr-1124-cycle-deadlock · 5-K m4) 96(관문 held — 「지금은 아님」)도 88 처럼 같은 통보 재접수를 막지 않는다
                 //   (막으면 「이미 집행됨」 으로 답이 나간다). held 다시 보기는 데몬이 한다 — 재접수는 같은 held 답을 받을 뿐이다.
-                if !matches!(d.rc, Some(88) | Some(CYCLE_HELD_RC)) {
+                // ★1.1.30(TICKET=cysr1130-vendcore-1230 N11) 저장 글이 줄어 비우지 않은 것도 같다 — 좌석이 다시 저장하면 같은 통보로 다시 맡긴다.
+                let shrank = d.rc == Some(84) && d.summary.contains(SAVE_SHRANK_TAG);
+                if !shrank && !matches!(d.rc, Some(88) | Some(CYCLE_HELD_RC)) {
                     return Admit::Repeat { job: d.id, rc: d.rc };
                 }
             }
@@ -337,6 +339,9 @@ pub fn admit(jobs: &[Job], paused: bool) -> Vec<u64> {
 /// ★1.1.24(TICKET=cysr-1124-cycle-deadlock) cycle-agent 의 관문 held 끝 코드(cys.rs `EXIT_CYCLE_HELD` 와 같은 값 · 95 는 launch-agent 가 쓴다).
 pub const CYCLE_HELD_RC: i32 = 96;
 
+/// cys.rs `CYCLE_SHRANK_TAG` 와 같은 글자(시험이 맞댄다).
+pub const SAVE_SHRANK_TAG: &str = "save-shrank";
+
 /// cycle-agent 종료코드의 뜻(결과 문구 · 발행 재료). 판정은 CSO 지침의 표가 한다.
 pub fn rc_meaning(rc: Option<i32>) -> &'static str {
     match rc {
@@ -366,7 +371,7 @@ pub fn result_text(d: &Done, role: Option<&str>) -> String {
         d.target,
         role.unwrap_or("역할 없음"),
         d.fire.as_deref().unwrap_or("-"),
-        rc_meaning(d.rc),
+        if d.rc == Some(84) && d.summary.contains(SAVE_SHRANK_TAG) { "저장 글이 반 넘게 줄어 비우지 않음(clear 송신 0건 · 다시 저장된 뒤 다시 맡긴다)" } else { rc_meaning(d.rc) },
         d.id,
         d.secs.round() as u64,
         d.requester.label(),
@@ -842,6 +847,12 @@ mod tests {
             k.finish(Done { id, target: 32, requester: Origin::Seat(99), fire: Some("1:32:1".into()), rc, at: 10.0, secs: 10.0, summary: String::new(), delivered: true });
             let again = k.submit(spec(32, false, 1, None), 20.0);
             assert_eq!(matches!(again, Admit::Repeat { .. }), blocked, "rc {rc:?}: {again:?}");
+            // ★1.1.30 N11: 저장 글이 줄어 비우지 않은 84 는 좌석이 다시 저장한 뒤 같은 통보로 다시 맡길 수 있다(막으면 워커는 두 번째가 없다).
+            if rc == Some(84) {
+                k.recent.back_mut().unwrap().summary = format!("cycle-target-busy: {SAVE_SHRANK_TAG}: worker 의 저장 글");
+                assert!(matches!(CycleJobs { next_id: k.next_id, jobs: Vec::new(), recent: k.recent.clone() }.submit(spec(32, false, 1, None), 20.5), Admit::Accepted { .. }));
+                k.recent.back_mut().unwrap().summary = String::new();
+            }
             // 다른 요청 좌석(다른 집행자)은 막지 않는다 · 다른 통보도 막지 않는다.
             let mut other = spec(32, false, 1, None);
             other.requester = Origin::Seat(98);

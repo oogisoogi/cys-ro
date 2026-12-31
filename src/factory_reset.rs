@@ -1459,6 +1459,8 @@ pub fn stop_daemons_and_unregister(
     #[cfg(windows)]
     {
         progress("stop", "작업 스케줄러 등록 해제");
+        // 도는 등록과 겹치면 지운 등급 기록을 그 등록이 되살린다. 줄을 못 쥐면 전처럼 그냥 지운다(초기화를 세우지 않는다).
+        let _line = crate::update::win_task::task_line(&crate::update::win_task::task_line_path(), crate::update::win_task::TASK_LINE_WAIT);
         // ★W6: GUI(windowed cys-app)에서 콘솔 창이 깜박이지 않도록 CREATE_NO_WINDOW 를 건다
         // (리포 관례 — src-tauri no_console 와 같은 이유). 없으면 리셋 중 검은 창이 여러 번 뜬다.
         for args in [["/End", "/TN", "cysd"].as_slice(), ["/Delete", "/TN", "cysd", "/F"].as_slice()] {

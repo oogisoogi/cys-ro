@@ -131,13 +131,13 @@ enum Command {
     },
     /// T1-1 자기보고: 이 에이전트의 상태·컨텍스트%·작업을 데몬에 신고 (화면 파싱 대체)
     SetStatus {
-        /// working | waiting | blocked | done
-        #[arg(long, default_value = "working")]
-        state: String,
+        /// working | waiting | blocked | done — 빼면 앞 상태 그대로(새 --task 와 함께면 working)
+        #[arg(long)]
+        state: Option<String>,
         /// 컨텍스트 사용률 % (0-100)
         #[arg(long)]
         context: Option<u8>,
-        /// 현재 작업 한 줄
+        /// 현재 작업 한 줄 — 빼면 앞에 적은 것 그대로 · 빈 글이면 지움
         #[arg(long)]
         task: Option<String>,
         #[arg(long)]
@@ -3273,7 +3273,7 @@ enum ChannelAction {
         #[arg(long)]
         peer: Option<String>,
         /// 메시지 본문(kind=message일 때). interaction은 생략 가능.
-        #[arg(long, default_value = "")]
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
         text: String,
         #[arg(long)]
         ts: Option<f64>,
@@ -3304,7 +3304,7 @@ enum ChannelAction {
         target: String,
         #[arg(long, default_value = "message")]
         kind: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         body: String,
         #[arg(long = "reply-to")]
         reply_to: Option<String>,
@@ -3354,7 +3354,7 @@ enum SkillAction {
     New {
         /// kebab-case skill name
         name: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true, value_parser = free_text)]
         description: String,
         /// 팩 디렉터리(vendor 영역)에 생성 — 개발 기계에서 upstream 승격 예정인 스킬 전용
         #[arg(long)]
@@ -3369,7 +3369,7 @@ enum SkillAction {
         /// 카탈로그의 skill name
         name: String,
         /// task-prompt 티켓 본문(javis_orchestra가 생성). 빈 값이면 거부(무계약 차단)
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true, value_parser = free_text)]
         ticket: String,
         /// 실행 워커 에이전트(agents.json 키)
         #[arg(long, default_value = "claude")]
@@ -3404,7 +3404,7 @@ enum PersonaAction {
         role: String,
         #[arg(long)]
         param: Option<String>,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true, value_parser = free_text)]
         persona: Option<String>,
     },
     /// 오버라이드 파일 삭제 → 정식 기본 복귀
@@ -3439,7 +3439,7 @@ enum ScheduleAction {
         #[arg(long)]
         days: Option<String>,
         /// Push this text to a role's stdin at the scheduled time
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true, value_parser = free_text)]
         text: Option<String>,
         /// Target role for --text (e.g. master)
         #[arg(long)]
@@ -3466,15 +3466,28 @@ enum ScheduleAction {
     RunNow { id: String },
 }
 
+/// 자유 글 깃발의 값(TICKET=cysr1130-rust2-1230 · Z11) — 「- 지울 파일 3개」 처럼 `-` 로 시작하는 글도 글로 받는다. 전에는 문법 오류(종료 2)였고, `feed push --wait` 에서는
+/// 그 번호가 「거부」 와 같아 카드도 안 뜬 채 거부로 읽혔다. `--wait` 처럼 깃발 꼴로 시작하면(뒤에 무엇이 붙었든) 값을 빠뜨린 것으로 보아 전처럼 오류다 — 글로 받으면
+/// 기다리지 않고 0 = 「허락」 으로 끝난다.
+fn free_text(raw: &str) -> Result<String, String> {
+    let letter = |s: &str| s.starts_with(|c: char| c.is_ascii_alphabetic());
+    let long = raw.strip_prefix("--").is_some_and(letter);
+    let short = raw.strip_prefix('-').is_some_and(letter) && !raw.contains(char::is_whitespace);
+    if long || short {
+        return Err("깃발로 보입니다 — 앞 깃발의 글이 빠졌는지 보세요".into());
+    }
+    Ok(raw.to_string())
+}
+
 #[derive(Subcommand)]
 enum FeedAction {
     /// Push an item. --wait blocks until a decision arrives (exit 0=allow, 2=deny, 3=timeout)
     Push {
         #[arg(long, default_value = "permission")]
         kind: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true, value_parser = free_text)]
         title: String,
-        #[arg(long, default_value = "")]
+        #[arg(long, default_value = "", allow_hyphen_values = true, value_parser = free_text)]
         body: String,
         #[arg(long)]
         surface: Option<String>,
@@ -3498,7 +3511,7 @@ enum FeedAction {
         request_id: String,
         decision: String,
         /// 결재 사유(W3.3 감사 기록용). 한글·공백은 셸에서 단일 인용으로 감싼다.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true, value_parser = free_text)]
         reason: Option<String>,
         /// ★0.14.42 팀 만들기 제안의 `allow` 전용 — 오너 승인 발화로 발급된 1회용 생성 토큰.
         /// 데몬이 검증한다(생성 성공 기록 뒤에만 유효 · 좌석·제안·본문 결박). 없으면 종전과 같다.
@@ -3944,6 +3957,19 @@ fn resolve_targets(explicit: &Option<String>, to: &Option<String>) -> Result<Vec
         }
     }
     target_surface(explicit, to).map(|sid| vec![sid])
+}
+
+/// 여럿에게 보낸 뒤의 결론(순수) — 못 간 자리가 하나라도 있으면 그 자리와 까닭을 한 줄씩 적어 오류로 끝낸다.
+fn sent_to_all(all: usize, missed: &[(u64, String)]) -> Result<(), String> {
+    if missed.is_empty() {
+        return Ok(());
+    }
+    let lines: Vec<String> = missed.iter().map(|(sid, e)| format!("  {} — {e}", surface_ref(*sid))).collect();
+    Err(format!(
+        "{all}곳 가운데 {}곳에는 다 가지 못했다. 나머지에는 보냈으니 모두에게 다시 보내지 말고, 아래 자리만 까닭을 보고 정하라(queued 라고 적힌 자리는 이미 큐에 있다).\n{}",
+        missed.len(),
+        lines.join("\n")
+    ))
 }
 
 /// surface.list에서 한 surface의 항목 조회 (agent 메타·role·cwd 확인용)
@@ -6872,6 +6898,7 @@ fn run(command: Command) -> i32 {
 
         Command::NewSurface { cwd, cmd, title, role, agent, rows, cols } => {
             if let Some(m) = cys::agy_door::launch_refusal(agent.as_deref().unwrap_or(""), cmd.as_deref()) { eprintln!("[new-surface] {m}"); std::process::exit(cys::agy_door::EXIT_AGY_POLICY_REFUSED); } // ★agy 좌석 문
+            let cwd = match seat_cwd_arg(cwd, std::env::current_dir().ok().as_deref()) { Ok(c) => c, Err(e) => { eprintln!("error: {e}"); return 1; } };
             request(
                 "surface.create",
                 // (S3-D2) `agent` 는 부재 시 null 로 나간다 = 데몬이 메타를 쓰지 않는다(기존 동작).
@@ -6920,7 +6947,11 @@ fn run(command: Command) -> i32 {
                 let settle_budget_env = std::env::var("CYS_SEND_SETTLE_BUDGET_MS").ok();
                 // ★B3 #4: 본문 채널은 argv·표준입력·파일 셋이며 결정은 한 곳에서 한다.
                 let body = read_send_body(&text, stdin, file.as_deref())?;
+                // TICKET=cysr1130-rust2-1230(Z6) — 여럿에게 보낼 때 한 자리가 거절돼도 뒤 자리까지 보내고, 못 간 자리는 끝에서 한 줄씩 알린다(종료 1).
+                //   전에는 첫 거절에서 멈춰 뒤 자리는 글을 못 받았고, 못 받았다는 말도 없었다.
+                let (all, mut missed) = (sids.len(), Vec::new());
                 for sid in sids {
+                    let one = || -> Result<(), String> {
                     let tag = if multi { format!(" → surface:{sid}") } else { String::new() };
                     // T3-13 권위 전달: clear_first는 데몬이 원자적으로(Ctrl-U 선정리 → paste → CR)
                     // 집행한다. 클라측 C-u·150ms sleep·게이트는 제거 — 비원자 split·race를 없앤다.
@@ -7022,7 +7053,7 @@ fn run(command: Command) -> i32 {
                             }
                             warn_if_daemon_paused();
                             println!("QUEUED (depth {depth}){}{tag}", queue_durable_suffix(&r2));
-                            continue;
+                            return Ok(());
                         }
                         Err(e) => return Err(e),
                     };
@@ -7039,8 +7070,14 @@ fn run(command: Command) -> i32 {
                             eprintln!("{w}");
                         }
                     }
+                    Ok(())
+                    };
+                    match one() {
+                        Err(e) if multi => missed.push((sid, e)),
+                        r => r?,
+                    }
                 }
-                Ok(())
+                sent_to_all(all, &missed)
             })
         }
 
@@ -7069,12 +7106,16 @@ fn run(command: Command) -> i32 {
                 let mut any_fallback = false;
                 // ★(0.14.42 · A2) 흡수도 같다 — 'OK' 를 덧붙이면 직접 제출로 오독한다(rc 는 0).
                 let mut any_absorbed = false;
-                let mut left_behind: Vec<String> = Vec::new();
+                let (all, mut missed) = (sids.len(), Vec::new()); // 한 자리의 거절이 뒤 자리를 막지 않는다(TICKET=cysr1130-rust2-1230 · Z6 · `cys send` 와 같음)
                 for sid in sids {
+                    let at = std::cell::Cell::new(0usize); // 지금 넣는 키가 몇 번째인가 — 앞의 키가 들어간 뒤 거절됐으면 그렇게 말한다
+                    let mut one = || -> Result<(), String> {
+                    let mut left_behind = None;
                     let mut sid_fallback = false;
                     let mut sid_absorbed = false;
                     let tag = if multi { format!(" → surface:{sid}") } else { String::new() };
-                    for key in &keys {
+                    for (i, key) in keys.iter().enumerate() {
+                        at.set(i);
                         let params = send_key_request_params(sid, key, queued, pair, from);
                         // ★1.1.25(TICKET=cysr-1125-gate-impl-1223) `--operator` = 창에 답하는 키 — 답하기 표를 싣고 큐로는 절대 바꾸지 않는다.
                         let params = if operator { with_answer_token(params) } else { params };
@@ -7146,7 +7187,7 @@ fn run(command: Command) -> i32 {
                             // ★1.1.28(TICKET=cysr-1128-close-1228 ㉠) 손으로 친 `--queued` 도 글을 두고 왔으면 QUEUED 라 하지 않는다(위 r2 와 같은 판정).
                             //   여럿에게 보낼 때는 뒤 좌석까지 보낸 뒤 끝에서 알린다 — 종전에 모두 가던 것이 앞 좌석 하나 때문에 멈추지 않게.
                             if let Some(why) = return_queued_without_sender(&r, sid, from) {
-                                left_behind.push(why);
+                                left_behind = Some(why);
                                 sid_fallback = true;
                                 continue;
                             }
@@ -7170,14 +7211,22 @@ fn run(command: Command) -> i32 {
                     if multi && !sid_fallback && !sid_absorbed {
                         println!("OK → surface:{sid}");
                     }
+                    if let Some(why) = left_behind {
+                        at.set(0); // 키가 거절된 것이 아니라 글을 두고 온 것
+                        return Err(why);
+                    }
+                    Ok(())
+                    };
+                    match one() {
+                        Err(e) if multi && at.get() > 0 => missed.push((sid, format!("앞의 키 {}개는 이미 처리됐고(넣음 · 큐) 그 뒤가 거절됐다 · {e}", at.get()))),
+                        Err(e) if multi => missed.push((sid, e)),
+                        r => r?,
+                    }
                 }
                 if !multi && !queued && !any_fallback && !any_absorbed {
                     println!("OK");
                 }
-                if !left_behind.is_empty() {
-                    return Err(left_behind.join("\n"));
-                }
-                Ok(())
+                sent_to_all(all, &missed)
             })
         }
 
@@ -7922,6 +7971,7 @@ fn run(command: Command) -> i32 {
         }
 
         Command::LaunchAgent { role, agent, cwd, resume_saved } => {
+            let cwd = match seat_cwd_arg(cwd, std::env::current_dir().ok().as_deref()) { Ok(c) => c, Err(e) => { eprintln!("error: {e}"); return 1; } };
             return if resume_saved {
                 run_launch_agent_resume_saved(&role, &agent, cwd)
             } else {
@@ -7931,7 +7981,9 @@ fn run(command: Command) -> i32 {
                 launch_agent_plain(|| launch_restore_refusal(&role), || run_launch_agent(&role, &agent, cwd))
             };
         }
-        Command::Boot { cwd, json } => return run_boot(cwd, json),
+        Command::Boot { cwd, json } => {
+            return match seat_cwd_arg(cwd, std::env::current_dir().ok().as_deref()) { Ok(cwd) => run_boot(cwd, json), Err(e) => { eprintln!("error: {e}"); 1 } }
+        }
         Command::AgentDetect { json } => return run_agent_detect(json),
         Command::GateCorpus { json, agent, detected_version } => {
             return run_gate_corpus(&agent, json, detected_version.as_deref())
@@ -9051,6 +9103,21 @@ fn run_skill(action: SkillAction) -> i32 {
     }
 }
 
+/// 말투 파일을 **고치려고** 읽는다(TICKET=cysr1130-rust2-1230 · Z10) — 없을 때만 새로 시작하고, 못 읽으면 아무것도 쓰지 않는다([`read_schedule_for_update`] 와 같은 규칙).
+/// 전에는 메모장이 붙인 BOM 한 글자나 쉼표 하나로 적어 둔 말투가 사라졌다.
+fn read_persona_for_update(path: &std::path::Path) -> Result<Value, String> {
+    let keep = "적어 둔 말투를 지키려고 아무것도 쓰지 않았습니다. 파일을 고치거나, `cysr persona reset` 으로 지운 뒤 다시 하세요";
+    match std::fs::read_to_string(path) {
+        Ok(s) => match serde_json::from_str::<Value>(cys::strip_utf8_bom(&s)) {
+            Ok(doc) if doc.is_object() => Ok(doc),
+            Ok(_) => Err(format!("{} 의 꼴이 다릅니다 — {keep}", path.display())),
+            Err(e) => Err(format!("{} 을(를) 해석할 수 없습니다({e}) — {keep}", path.display())),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({"schema_version": 1})),
+        Err(e) => Err(format!("{} 을(를) 읽을 수 없습니다({e}) — {keep}", path.display())),
+    }
+}
+
 fn run_persona(action: PersonaAction) -> i32 {
     let expert = std::env::var("CYS_OVERRIDE_EXPERT").map(|v| v == "1").unwrap_or(false);
     let result: Result<(), String> = match action {
@@ -9106,13 +9173,7 @@ fn run_persona(action: PersonaAction) -> i32 {
             }
             let path = cys::overrides::override_path(&role);
             // 기존 파일 머지 — 검증 통과분만 갱신, 나머지 보존.
-            let mut doc = std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .unwrap_or_else(|| serde_json::json!({"schema_version": 1}));
-            if !doc.is_object() {
-                doc = serde_json::json!({"schema_version": 1});
-            }
+            let mut doc = read_persona_for_update(&path)?;
             if let Some(p) = &param {
                 let (key, val) = p.split_once('=').ok_or("--param 형식: key=value")?;
                 let n: u64 = val.trim().parse().map_err(|_| format!("값이 정수 아님: {val}"))?;
@@ -9129,13 +9190,17 @@ fn run_persona(action: PersonaAction) -> i32 {
                 for w in &warns {
                     eprintln!("  ⚠ {w}");
                 }
+                // 안전 낱말이 든 줄을 빼고 나니 남은 것이 없다 — 빈 글로 앞의 말투를 덮지 않는다. 지우려면 빈 글을 준다.
+                if clean.trim().is_empty() && !text.trim().is_empty() {
+                    return Err("쓸 수 있는 글이 남지 않아 저장하지 않았습니다(앞의 말투는 그대로입니다) — 위의 줄을 빼고 다시 적어 주세요".into());
+                }
                 doc["persona"] = serde_json::json!(clean);
             }
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let pretty = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
-            std::fs::write(&path, pretty).map_err(|e| format!("쓰기 실패 {}: {e}", path.display()))?;
+            cys::atomic_write_bytes(&path, pretty.as_bytes()).map_err(|e| format!("쓰기 실패 {}: {e}", path.display()))?;
             println!("저장: {}", path.display());
             Ok(())
         })(),
@@ -16152,14 +16217,11 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
     //   남지 않고, 여는 사이 사용자가 다시 닫은 창의 묘비를 부트가 걷는 일도 없다. 걷은 뒤에는 묘비가 옛 대화를 가려 주지 않으므로 `start_new` 가 대신 가린다.
     //   저장 목록을 못 읽었으면(기동이 보류될 자리) 걷지 않는다 — 그때는 묘비가 가린다.
     let start_new = fresh_start && plan.iter().all(|(role, _, _)| recover_saved_pins(&at_start, role, cfg!(windows)).is_ok());
-    // 모두 걷힌 것을 본 뒤에야 다시 보이는 묘비가 「여는 사이 사용자가 닫음」 이다. 일부만 걷혔거나 다시 못 읽었으면 옛 묘비일 수 있어 건너뛰지 않는다(codex 2R).
-    let cleared = start_new && {
-        for (role, _, _) in plan {
-            let _ = request("tombstone.set", json!({"role": role, "remove": true}));
-        }
-        let now = topology();
-        now["tombstones"].is_array() && !plan.iter().any(|(role, _, _)| role_closed_by_person(&now, role))
-    };
+    //   한 번의 부름으로 걷는다(TICKET=cysr1130-rust-1230): 모두 걷히거나 하나도 안 걷히므로 사이에 끊겨도 한 자리만 닫힌 모습이 없고, 답이 곧 확인이다. 답을 못 받았을 때만 목록을 읽어 본다(걷히고 답만 사라진 경우 · codex 1R).
+    //   걷힌 뒤에 보이는 묘비는 「여는 사이 사용자가 닫음」 이다. 못 걷었으면(거절 · 이 부름을 모르는 앞 판 데몬) 옛 묘비이므로 건너뛰지 않는다 — 다시 연 자리는 데몬이 지운다.
+    let roles: Vec<&str> = plan.iter().map(|(role, _, _)| *role).collect();
+    let gone = |now: &Value| now["tombstones"].is_array() && !roles.iter().any(|role| role_closed_by_person(now, role));
+    let cleared = start_new && (request("tombstone.set", json!({"roles": roles, "remove": true})).is_ok() || gone(&topology()));
     // 새로 시작하는 부트는 거둔 좌석의 옛 대화도 되살리지 않는다(묘비가 있을 때와 같다).
     let seat_row = |rows: &[Value], role: &str| if start_new { find_seat_row(rows, role).cloned() } else { boot_seat_row(rows, role) };
     let mut closed_by_user: Vec<&str> = Vec::new();
@@ -22851,6 +22913,27 @@ fn resume_saved_lookup(role: &str) -> Result<Value, String> {
     Ok(topo)
 }
 
+/// 새 좌석을 띄우는 명령의 `--cwd`(TICKET=cysr1130-rust2-1230 · Z8) — 상대 경로는 이 명령을 친 폴더에서 푼다. 전에는 그대로 데몬에 넘겨, 데몬이 못 찾고 말없이 홈에서 띄웠다.
+/// 없는 폴더: 상대 경로면 오류로 끝낸다(손으로 친 오타다) · 절대 경로면 말하고 전처럼 홈에서 띄운다 — 편성과 복구가 저장된 폴더를 넘기는 길이라,
+/// 폴더를 옮긴 사용자의 좌석이 하나도 안 뜨는 것보다 낫다.
+fn seat_cwd_arg(cwd: Option<String>, base: Option<&std::path::Path>) -> Result<Option<String>, String> {
+    let Some(raw) = cwd.filter(|c| !c.is_empty()) else { return Ok(None) };
+    let given = std::path::Path::new(&raw);
+    if given.is_dir() && given.is_absolute() {
+        return Ok(Some(raw));
+    }
+    if given.is_absolute() {
+        eprintln!("⚠ 폴더가 없습니다: {raw} — 홈 폴더에서 띄웁니다.");
+        return Ok(Some(raw));
+    }
+    let full = base.ok_or("지금 폴더를 읽지 못해 상대 경로를 풀 수 없습니다 — 절대 경로로 주세요")?.join(given);
+    if !full.is_dir() {
+        return Err(format!("폴더가 없습니다: {raw} (찾은 자리 = {}) — 아무것도 띄우지 않았습니다.", full.display()));
+    }
+    let real = std::fs::canonicalize(&full).map_err(|e| format!("폴더를 열 수 없습니다: {} ({e})", full.display()))?;
+    Ok(Some(strip_verbatim_prefix(&real).to_string_lossy().into_owned()))
+}
+
 /// `--resume-saved` · `resume-check` 의 호출자 폴더(지정 없으면 지금 폴더).
 fn launch_caller_cwd(cwd: Option<String>) -> Option<String> {
     cwd.filter(|s| !s.is_empty())
@@ -23739,8 +23822,9 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                     // ★1.1.16(TICKET=cysr-1116-debt-d-1119 ①): 기존 작업의 RunLevel 보존(task_run_level_to_keep 머리 주석).
                     //   ★codex 1R blocking: 질의 실패 ≠ 작업 없음(query_task_xml) · RunLevel 은 요소로 읽고 모르는 값이면 덮지 않는다.
                     use cys::update::win_task as wt;
+                    let _line = wt::task_line(&wt::task_line_path(), wt::TASK_LINE_WAIT)?;
                     let (kept_level, elevated) = (wt::kept_run_level_path(), cys::process_token_elevated());
-                    wt::restore_after_reinstall(&kept_level, &wt::HklmSeal, wt::now_unix());
+                    let kept_level = wt::restore_after_reinstall(&kept_level, &wt::HklmSeal, wt::now_unix());
                     let sealed = wt::sealed(&wt::HklmSeal, wt::now_unix());
                     let existing = cys::update::win_task::query_task_xml(TASK)?;
                     let now_level = match existing.as_deref() {
@@ -23787,15 +23871,21 @@ fn run_daemon_cmd(action: DaemonAction) -> i32 {
                     require_base_daemon()?;
                     // 사람이 부른 해제 — 업데이트가 적어 둔 권한도 지운다. 설치기의 다시 깔기가 부른 것이면 곧 다시 등록하므로 권한을 적어 둔다.
                     use cys::update::win_task as wt;
+                    let _line = wt::task_line(&wt::task_line_path(), wt::TASK_LINE_WAIT)?;
+                    let mut left = Vec::new();
                     if uninstall_is_for_reinstall(std::env::var("JARVIS_ENTRY").ok().as_deref(), std::env::var_os(ENV_SURFACE_ID).is_some()) {
                         if let Err(e) = wt::keep_run_level_for_reinstall(&wt::kept_run_level_path(), &wt::HklmSeal, wt::now_unix(), &wt::query_task_xml(TASK)) {
                             eprintln!("작업 권한을 적어 두지 못함 — 다시 등록하면 보통 권한이 된다: {e}");
                         }
                     } else {
                         wt::forget_run_level(&wt::kept_run_level_path(), &wt::HklmSeal);
+                        left = wt::run_level_records_left(&wt::kept_run_level_path());
                     }
                     wt::delete_cysd_task()?;
                     println!("작업 스케줄러 등록 해제 완료");
+                    for p in left {
+                        println!("⚠ 앞 권한의 기록을 지우지 못했다: {} — 이 파일이 남아 있으면 7일 안에 관리자 창에서 다시 등록할 때 관리자 권한으로 돌아올 수 있다. 직접 지운다.", p.display());
+                    }
                     Ok(())
                 }
                 DaemonAction::DeptStatus { .. }
@@ -27188,6 +27278,89 @@ fn cycle_save_verified(
     })
 }
 
+/// ★1.1.30(TICKET=cysr1130-vendcore-1230 N11) 저장 글이 반 넘게 줄었으면 기억을 비우지 않는다. 위 [`cycle_save_verified`] 는 「바뀌었는가」 만
+/// 보므로, 덮어쓰기나 반쯤 쓴 저장도 통과해 그 좌석의 작업 기억이 되돌릴 수 없이 사라졌다.
+///
+/// 앞 크기 = **이번 순환을 시작할 때**의 크기. 오래가는 기억은 두지 않는다 — 좌석 이름은 되쓰이고 할 일 글은 일감마다 새로 쓰여 정상으로 줄어든다.
+/// 거절했을 때만 그 앞 크기와 거절 수를 적어 두고(다음 시도가 잘린 크기를 기준으로 삼지 않게), 통과하거나 비우면 지운다.
+/// 갇히지 않게: 거절은 [`CYCLE_SHRANK_MAX`] 번까지. 그 뒤에는 저장 앞 사본의 자리를 부서장에게 알리고 비운다(사람 손 0).
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct CycleShort {
+    refusals: u32,
+    was: std::collections::BTreeMap<String, u64>,
+}
+
+const CYCLE_SHRANK_MAX: u32 = 2;
+/// 까닭 글의 표지 — 데몬의 접수 판정(`cycle_jobs::SAVE_SHRANK_TAG`)이 같은 글자로 「다시 맡겨도 됨」 을 안다.
+const CYCLE_SHRANK_TAG: &str = "save-shrank";
+/// 일부러 줄였다고 좌석이 파일에 적는 줄.
+const CYCLE_SHRANK_OK_LINE: &str = "<!-- 일부러 줄임 -->";
+
+/// 이 순환에서 크기를 볼 파일 = 그 좌석이 쓰는 것만(남의 파일이 줄어서 막히지 않게). `--save-file` 로 준 목록은 그대로.
+fn cycle_own_files(role: &str, role_todo: &str, files: &[String], given: bool) -> Vec<String> {
+    let name = |f: &String| std::path::Path::new(f).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    files.iter().filter(|f| given || name(f) == role_todo || (role == "master" && name(f) == "SESSION_STATE.md")).cloned().collect()
+}
+
+/// 저장 앞 크기(없는 파일 = 0). 앞선 거절의 기록이 있으면 큰 쪽.
+fn cycle_sizes_before(own: &[String], short: &CycleShort) -> std::collections::BTreeMap<String, u64> {
+    own.iter()
+        .map(|f| {
+            let now = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
+            (f.clone(), now.max(short.was.get(f).copied().unwrap_or(0)))
+        })
+        .collect()
+}
+
+/// 반 넘게 줄어든 파일 모두 — (경로, 앞 크기, 지금 크기). 작은 파일(1KB 안팎)의 오르내림은 보지 않는다.
+/// 줄어든 것이 아닌 경우 = 그 줄([`CYCLE_SHRANK_OK_LINE`])이 있음 · 옛 글이 곁이나 `archive/` 의 다른 파일에 있음(저장 앞 사본 `kept` 의 줄이 반 넘게 들어 있음).
+/// 시각이 아니라 내용으로 본다 — 이름만 옮긴 보관은 고친 때가 그대로이고, 이름이 비슷한 딴 일감의 파일은 방금 고쳐졌어도 사본이 아니다(codex 1R).
+fn cycle_save_shrank(before: &std::collections::BTreeMap<String, u64>, kept: &dyn Fn(&str) -> std::path::PathBuf) -> Vec<(String, u64, u64)> {
+    before.iter().filter_map(|(f, &was)| {
+        let path = std::path::Path::new(f);
+        let bytes = std::fs::read(path).unwrap_or_default();
+        let now = bytes.len() as u64;
+        if now * 2 + 1024 >= was || String::from_utf8_lossy(&bytes).contains(CYCLE_SHRANK_OK_LINE) {
+            return None;
+        }
+        let name = path.file_name()?.to_string_lossy().into_owned();
+        let stem = path.file_stem()?.to_string_lossy().into_owned();
+        let old = std::fs::read(kept(f)).unwrap_or_default();
+        let old = String::from_utf8_lossy(&old).into_owned();
+        let lines: std::collections::HashSet<&str> = old.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let holds = |p: &std::path::Path| {
+            let b = std::fs::read(p).unwrap_or_default();
+            let t = String::from_utf8_lossy(&b).into_owned();
+            let has: std::collections::HashSet<&str> = t.lines().map(str::trim).collect();
+            !lines.is_empty() && lines.iter().filter(|l| has.contains(*l)).count() * 2 > lines.len()
+        };
+        let moved = |dir: &std::path::Path| {
+            std::fs::read_dir(dir).is_ok_and(|d| {
+                d.flatten().any(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    n != name
+                        && n.contains(&stem)
+                        && e.metadata().is_ok_and(|m| m.is_file() && m.len() * 2 >= was)
+                        && holds(&e.path())
+                })
+            })
+        };
+        let dir = path.parent()?;
+        (!moved(dir) && !moved(&dir.join("archive"))).then(|| (f.clone(), was, now))
+    }).collect()
+}
+
+/// 줄어든 저장을 또 거절하는가 — 두 번까지. 줄어든 파일 가운데 하나라도 저장 앞의 글을 담은 사본이 없으면 그 뒤에도 비우지 않는다(비우면 글이 어디에도 없다 · 좌석은 다시 저장하거나
+/// [`CYCLE_SHRANK_OK_LINE`] 을 적어 스스로 푼다).
+fn cycle_shrank_refuse(refusals: u32, shrank: &[(String, u64, u64)], kept: &dyn Fn(&str) -> std::path::PathBuf) -> bool {
+    refusals <= CYCLE_SHRANK_MAX || !shrank.iter().all(|(f, was, _)| std::fs::metadata(kept(f)).is_ok_and(|m| m.len() * 2 >= *was))
+}
+
+/// 저장 앞 사본의 자리(역할마다 한 벌 · 다음 순환이 덮음).
+fn cycle_before_copy(state: &std::path::Path, role_todo: &str, i: usize) -> std::path::PathBuf {
+    state.join(format!("cycle-before.{}.{i}.md", role_todo.trim_end_matches(".md")))
+}
+
 /// cycle 2단계(저장 검증)의 진로 — `--force-no-verify` 의 실효 의미를 타입으로 고정한다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CycleVerifyPlan {
@@ -28247,7 +28420,8 @@ fn run_cycle_agent(
         //   ★(master#e39700e4) CYS_CYCLE_GATE=0 이면 역할 전용 목록도 쓰지 않는다(1.1.23 그대로) — cso 복원이 <cwd>/_round/SESSION_STATE.md 를 읽어서
         //   (아래 resume 줄 `let ss = if role.starts_with("cso") … cwd_round.join("SESSION_STATE.md")`) 깃발 0 에서 그 파일을 저장 검사에서 빼면 해가 없다고 할 수 없다.
         let role_files = role_save_files(&role_name, &pack_round, role_save_master_enabled()).filter(|_| cycle_gate_enabled_cli());
-        let files: Vec<String> = if !save_files.is_empty() {
+        let given = !save_files.is_empty();
+        let files: Vec<String> = if given {
             save_files
         } else if let Some(v) = role_files {
             v
@@ -28304,6 +28478,20 @@ fn run_cycle_agent(
             .iter()
             .map(|f| (f.clone(), sha256_file(f)))
             .collect();
+        // ★1.1.30(N11) 저장 앞 크기와 사본 — 앞선 거절이 있었으면 그때의 앞 크기와 사본을 그대로 쓴다(잘린 것으로 덮지 않음).
+        let state_dir = cys::pack::pack_dir().join("state");
+        let short_path = state_dir.join(format!("cycle-short.{role_todo}.json"));
+        let mut short: CycleShort = std::fs::read(&short_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let own = cycle_own_files(&role_name, &role_todo, &files, given);
+        let before = cycle_sizes_before(&own, &short);
+        if short.refusals == 0 {
+            let _ = std::fs::create_dir_all(&state_dir);
+            for (i, f) in own.iter().enumerate() {
+                let to = cycle_before_copy(&state_dir, &role_todo, i);
+                let _ = std::fs::remove_file(&to); // 못 베꼈을 때 지난 순환의 사본을 이번 것으로 읽지 않게
+                let _ = std::fs::copy(f, &to); // 없으면 만들 것도 없다
+            }
+        }
 
         // 0) [결재 6 ⓑ] 호출자==검증자 사전검사 — 저장 지시(첫 쓰기) 주입 **전**.
         if let Some(v) = &verifier {
@@ -28485,6 +28673,41 @@ fn run_cycle_agent(
             "clear 직전",
             true,
         )?;
+        // ★1.1.30(N11) 저장 턴까지 끝난 뒤 · 비우기 앞의 마지막 확인. `--force-no-verify` 는 이것도 건너뛴다(비상 탈출구의 뜻 그대로).
+        let kept = |f: &str| own.iter().position(|o| o == f).map(|i| cycle_before_copy(&state_dir, &role_todo, i)).unwrap_or_default();
+        let shrank = if force_no_verify { Vec::new() } else { cycle_save_shrank(&before, &kept) };
+        if !shrank.is_empty() {
+            let each = |show: &dyn Fn(&(String, u64, u64)) -> String| shrank.iter().map(show).collect::<Vec<_>>().join(" · ");
+            let sizes = each(&|(f, was, now)| format!("{f} {was} → {now}바이트"));
+            let copy = each(&|(f, _, _)| { let p = kept(f); if p.is_file() { p.display().to_string() } else { "만들지 못함".into() } });
+            let tell_head = |text: String| {
+                let head = request("system.resolve_role", json!({"role": "master"})).ok().and_then(|r| r["surface_id"].as_u64());
+                if let Some(h) = head.filter(|h| *h != sid) {
+                    let _ = request("surface.send_text", json!({"surface_id": h, "text": text, "queued": true}));
+                }
+            };
+            short.refusals += 1;
+            if cycle_shrank_refuse(short.refusals, &shrank, &kept) {
+                short.was = before;
+                if let Err(e) = cys::atomic_write_json(&short_path, &short) {
+                    eprintln!("[cycle] {} 기록 실패: {e}", short_path.display());
+                }
+                let what = format!("{role_name} 의 저장 글이 반 넘게 줄어 기억을 비우지 않았어요: {sizes}");
+                let _ = inject_text_opts(
+                    sid,
+                    &format!(
+                        "[순환 멈춤] {what} · 빠진 내용을 다시 저장하세요(저장 앞의 사본 = {copy}). 일부러 줄인 것이면 그 파일에 {CYCLE_SHRANK_OK_LINE} 한 줄을 적으세요. / \
+                         The saved file lost more than half of its text, so nothing was cleared: save the missing part again."
+                    ),
+                    true,
+                );
+                tell_head(format!("[순환 멈춤] {what} · 그 좌석에 다시 저장하라고 알렸어요. 순환은 다시 맡기면 됩니다. / Not cleared: the save of {role_name} lost more than half of its text."));
+                return Err(format!("{CYCLE_TARGET_BUSY_TOKEN} {CYCLE_SHRANK_TAG}: {what} (clear 송신 0건 · 다시 저장된 뒤 재시도)"));
+            }
+            eprintln!("[cycle] ⚠ {CYCLE_SHRANK_TAG}: {sizes} — 두 번 거절했으므로 비운다(사본 {copy})");
+            tell_head(format!("[순환] {role_name} 의 저장 글이 두 번 다 짧아서({sizes}) 그대로 비웠어요. 저장 앞의 글은 여기 있어요: {copy} / Cleared after two short saves; the text before is kept there."));
+        }
+        let _ = std::fs::remove_file(&short_path);
         // 사용자 문안 또는 실경로 기본값을 clear 클로저 전에 한 번만 확정한다.
         let resume_text = resume_text.unwrap_or_else(|| {
             default_resume_text(&role_name, &cwd_round, &pack_round, &role_todo, &|p| p.exists())
@@ -35751,6 +35974,11 @@ mod tests {
         assert!(order.windows(2).all(|p| p[0] < p[1]), "적거나 지운 뒤에 작업을 지운다: {order:?}");
         let install = win.split_once("DaemonAction::Install { takeover: _ } => {").unwrap().1;
         assert!(install.find("wt::restore_after_reinstall(").unwrap() < install.find("wt::pick_run_level(").unwrap());
+        // 등록과 해제는 기록과 작업을 보기 앞에 같은 줄을 쥔다(TICKET=cysr1130-rust-1230).
+        for (name, body, first) in [("등록", install, "wt::restore_after_reinstall("), ("해제", arm, "uninstall_is_for_reinstall(")] {
+            let line = body.find("let _line = wt::task_line(&wt::task_line_path(), wt::TASK_LINE_WAIT)?;").unwrap_or_else(|| panic!("{name} 이 줄을 안 쥔다"));
+            assert!(line < body.find(first).unwrap(), "{name}: 줄을 쥐기 앞에 기록을 만진다");
+        }
     }
 
     // 종전에는 맥 설치만 검사했고 --socket 이 원래 자리를 덮었다. 권한 기록을 지우기 전부터 막아야 한다.
@@ -36511,7 +36739,10 @@ mod tests {
         //   종전엔 저장 지시가 거부 없이 나가 질문 창을 1번으로 답했다(VM r1001 3-5). 옵션 없는 inject_text( 가
         //   순환 본문에 새로 생기면 적색.
         assert_eq!(body.matches("inject_text(").count(), 0, "순환에 거부 없는 주입이 있다");
-        assert_eq!(body.matches("inject_text_opts(").count(), 5, "순환 주입 지점 수가 바뀌었다");
+        // 1.1.30 N11: 저장 글이 줄어 비우지 않았다는 안내가 여섯째(같은 거부 옵션).
+        assert_eq!(body.matches("inject_text_opts(").count(), 6, "순환 주입 지점 수가 바뀌었다");
+        let short = &body[body.find("[순환 멈춤] {what} · 빠진 내용을").expect("N11 안내")..];
+        assert!(short[..short.find(");\n                tell_head(").expect("N11 안내 끝")].trim_end().ends_with("true,"), "N11 안내에 거부 옵션이 꺼져 있다");
         for call in [
             // (1.1.11 편입 · 원작자 B-360 R2 revise S48·S49) 저장 지시·검증자 글은 결과 3값 판정 match 로 감싸였다 — 거부 옵션은 그대로.
             "match inject_text_opts(sid, &cycle_save_directive(&role_name, &files), true) {",
@@ -46259,6 +46490,51 @@ Check the spelling of the name, or if a path was included, verify that the path 
         assert!(out.find("■ 안전핵 재확인").is_none(), "오버라이드 없으면 안전핵 재선언도 생략");
     }
 
+    /// TICKET=cysr1130-rust2-1230(Z8) — 상대 경로는 명령을 친 폴더에서 풀고, 없는 상대 경로는 오류다. 앞 판은 `./없는폴더` 도 그대로 데몬에 넘겨 홈에서 떴다.
+    #[test]
+    fn a_seat_folder_is_resolved_where_the_command_was_typed() {
+        let base = std::env::temp_dir().join(format!("cys-z8-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("일감/안")).unwrap();
+        let real = |p: std::path::PathBuf| strip_verbatim_prefix(&std::fs::canonicalize(p).unwrap()).to_string_lossy().into_owned();
+        let go = |c: &str| seat_cwd_arg(Some(c.into()), Some(&base));
+        assert_eq!(go("./일감"), Ok(Some(real(base.join("일감")))));
+        assert_eq!(go("일감/안/.."), Ok(Some(real(base.join("일감")))));
+        assert!(go("./없는폴더").unwrap_err().contains("아무것도 띄우지 않았습니다"));
+        assert!(seat_cwd_arg(Some("일감".into()), None).is_err());
+        // 전과 같은 것: 안 줌 · 절대 경로(있는 것 · 저장된 뒤 사라진 것).
+        let (there, gone) = (base.join("일감").to_string_lossy().into_owned(), base.join("사라짐").to_string_lossy().into_owned());
+        assert_eq!((seat_cwd_arg(None, Some(&base)), go("")), (Ok(None), Ok(None)));
+        assert_eq!((go(&there), go(&gone)), (Ok(Some(there.clone())), Ok(Some(gone.clone()))));
+        let src = include_str!("cys.rs");
+        for arm in ["        Command::NewSurface { cwd, cmd", "        Command::LaunchAgent { role, agent, cwd", "        Command::Boot { cwd, json }"] {
+            let at = src.find(arm).unwrap_or_else(|| panic!("갈래 없음: {arm}"));
+            assert!(src[at..].lines().take(3).any(|l| l.contains("seat_cwd_arg(cwd,")), "{arm}: 폴더를 풀지 않는다");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// TICKET=cysr1130-rust2-1230(Z11) — `-` 로 시작하는 글은 글이다. 앞 판은 모두 문법 오류(종료 2)였다. 값을 빠뜨린 깃발은 전처럼 오류다.
+    #[test]
+    fn a_text_that_starts_with_a_dash_is_text() {
+        let list = "- 지울 파일 3개\n- 옮길 파일 1개";
+        for argv in [
+            vec!["cys", "feed", "push", "--title", list, "--body", list, "--wait"],
+            vec!["cys", "feed", "reply", "r-1", "deny", "--reason", list],
+            vec!["cys", "schedule", "add", "--id", "a", "--every", "5", "--to", "master", "--text", list],
+            vec!["cys", "persona", "set", "--persona", list],
+            vec!["cys", "skill", "new", "a", "--description", list],
+            vec!["cys", "feed", "push", "--title", "-1", "--body=-5도"],
+            vec!["cys", "skill", "run", "a", "--ticket", list],
+        ] {
+            assert!(Cli::try_parse_from(&argv).is_ok(), "{argv:?}: {}", Cli::try_parse_from(&argv).err().map(|e| e.to_string()).unwrap_or_default());
+        }
+        let Command::Feed { action: FeedAction::Push { body, wait, .. } } = Cli::parse_from(["cys", "feed", "push", "--title", "t", "--body", list, "--wait"]).command else { panic!("feed push") };
+        assert_eq!((body.as_str(), wait), (list, true));
+        for argv in [vec!["cys", "feed", "push", "--title", "t", "--body", "--wait"], vec!["cys", "feed", "push", "--title", "--wait"], vec!["cys", "feed", "push", "--title", "t", "--body", "--wait= "], vec!["cys", "persona", "set", "--persona", "--param"]] {
+            assert!(Cli::try_parse_from(&argv).is_err(), "깃발을 글로 삼켰다: {argv:?}");
+        }
+    }
+
     #[test]
     fn persona_set_writes_and_reset_deletes() {
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -46292,6 +46568,33 @@ Check the spelling of the name, or if a path was included, verify that the path 
         match saved {
             Some(v) => std::env::set_var(cys::pack::ENV_PACK_DIR, v),
             None => std::env::remove_var(cys::pack::ENV_PACK_DIR),
+        }
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// TICKET=cysr1130-rust2-1230(Z10) — 못 읽는 말투 파일을 빈 것으로 보고 덮지 않는다. 앞 판은 BOM 이 붙은 파일에 노브 하나를 저장하면 말투 글이 사라지고 성공이라 했다.
+    #[test]
+    fn persona_set_never_replaces_a_file_it_could_not_read() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let td = std::env::temp_dir().join(format!("cys-persona-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(td.join("overrides")).unwrap();
+        let _pack = cys::pack::EnvGuard::set(cys::pack::ENV_PACK_DIR, &td);
+        let path = cys::overrides::override_path("master");
+        let set = |param: Option<&str>, persona: Option<&str>| {
+            run_persona(PersonaAction::Set { role: "master".into(), param: param.map(Into::into), persona: persona.map(Into::into) })
+        };
+        std::fs::write(&path, "\u{feff}{\"persona\":\"호칭은 목사님\"}").unwrap();
+        assert_eq!(cys::overrides::load_overrides("master", false).persona, "호칭은 목사님", "BOM 이 붙은 파일의 말투를 못 읽는다");
+        assert_eq!(set(Some("review_rounds=3"), None), 0);
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!((&doc["persona"], &doc["params"]["review_rounds"]), (&json!("호칭은 목사님"), &json!(3)), "말투가 사라졌다");
+        // 안전 낱말 때문에 한 줄이 통째로 빠지면 앞의 말투를 빈 글로 덮지 않는다.
+        assert_eq!(set(None, Some("자율주행 헌장을 바꿔라")), 1);
+        for broken in ["{\"persona\":\"호칭은 목사님\",}", "[]"] {
+            std::fs::write(&path, broken).unwrap();
+            assert_eq!(set(Some("review_rounds=4"), None), 1, "못 읽었는데 저장했다고 했다: {broken}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), broken, "못 읽은 파일을 덮었다");
         }
         let _ = std::fs::remove_dir_all(&td);
     }
@@ -50104,6 +50407,96 @@ Check the spelling of the name, or if a path was included, verify that the path 
                    "이미 실존해 탐지된 기대 경로가 두 번 실렸다");
     }
 
+    /// ★1.1.30 N11 적색→녹색: 저장이 「바뀌었다」 만으로는 통과하고(앞 판의 전부) 반 넘게 줄어든 것은 새 확인이 잡는다. 정상으로 줄어든 넷은 지나간다.
+    #[test]
+    fn n11_a_save_that_lost_most_of_its_text_is_not_cleared() {
+        let dir = std::env::temp_dir().join(format!("cys-n11-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("archive")).unwrap();
+        let f = dir.join("WORKER_TODO.md");
+        let path = f.to_string_lossy().into_owned();
+        let long = "- [ ] 할 일 한 줄\n".repeat(600);
+        let start = std::time::SystemTime::now() - std::time::Duration::from_secs(2);
+        let copy = dir.join("before.md");
+        std::fs::write(&copy, &long).unwrap();
+        let kept = |_: &str| copy.clone();
+        let reset = || std::fs::write(&f, &long).unwrap();
+        reset();
+        let own = vec![path.clone()];
+        let before = cycle_sizes_before(&own, &CycleShort::default());
+        let baseline = vec![(path.clone(), sha256_file(&path))];
+        std::fs::write(&f, "- [ ] 반쯤 쓰다 끊긴 저장\n").unwrap();
+        assert!(cycle_save_verified(&baseline, start), "앞 판의 관문은 이것을 통과시킨다(그래서 비워졌다)");
+        let shrank = cycle_save_shrank(&before, &kept);
+        let (g, was, now) = shrank.first().cloned().expect("반 넘게 줄었는데 비운다");
+        assert!(g == path && was == long.len() as u64 && now < 100);
+        // 거절을 적은 뒤의 다음 시도 = 잘린 크기가 아니라 앞 크기가 기준이다.
+        let short = CycleShort { refusals: 1, was: before.clone() };
+        assert!(!cycle_save_shrank(&cycle_sizes_before(&own, &short), &kept).is_empty(), "두 번째 시도가 잘린 크기를 기준으로 삼았다");
+        // 지나가는 넷: 되돌려 저장 · 일부러 줄였다는 줄 · 옛 글을 곁이나 archive/ 로 옮김 · 조금 줄어듦.
+        reset();
+        assert!(cycle_save_shrank(&before, &kept).is_empty());
+        std::fs::write(&f, format!("{CYCLE_SHRANK_OK_LINE}\n새 일감\n")).unwrap();
+        assert!(cycle_save_shrank(&before, &kept).is_empty());
+        for copy in [dir.join("archive_WORKER_TODO.md"), dir.join("archive/WORKER_TODO.1230.md")] {
+            std::fs::write(&f, "새 일감\n").unwrap();
+            assert!(!cycle_save_shrank(&before, &kept).is_empty());
+            std::fs::write(&copy, &long).unwrap();
+            assert!(cycle_save_shrank(&before, &kept).is_empty(), "{copy:?}");
+            std::fs::remove_file(&copy).unwrap();
+        }
+        // 이름만 옮긴 보관(고친 때가 옛날 그대로)도 지나가고, 이름이 비슷한 딴 일감의 큰 파일은 사본으로 치지 않는다.
+        let away = dir.join("archive/WORKER_TODO.old.md");
+        reset();
+        std::fs::File::options().write(true).open(&f).unwrap().set_modified(start - std::time::Duration::from_secs(86_400)).unwrap();
+        std::fs::rename(&f, &away).unwrap();
+        std::fs::write(&f, "새 일감\n").unwrap();
+        assert!(cycle_save_shrank(&before, &kept).is_empty(), "이름만 옮긴 보관을 거절했다");
+        std::fs::write(&away, "딴 일감의 줄\n".repeat(900)).unwrap();
+        assert!(!cycle_save_shrank(&before, &kept).is_empty(), "딴 일감의 파일을 사본으로 쳤다");
+        std::fs::remove_file(&away).unwrap();
+        // 두 번 뒤에는 비우되, 저장 앞의 글을 담은 사본이 있을 때만.
+        assert!(cycle_shrank_refuse(2, &shrank, &kept) && !cycle_shrank_refuse(3, &shrank, &kept));
+        assert!(cycle_shrank_refuse(3, &shrank, &|_| dir.join("없음.md")), "사본이 없는데 비운다");
+        // 파일 둘(부서장)이 함께 줄었으면 둘 다 본다 — 둘째만 사본이 없어도 비우지 않는다.
+        let g = dir.join("Z_SESSION_STATE.md").to_string_lossy().into_owned();
+        std::fs::write(&f, "끝\n").unwrap();
+        std::fs::write(&g, "끝\n").unwrap();
+        let both = cycle_save_shrank(&[(path.clone(), was), (g.clone(), was)].into_iter().collect(), &kept);
+        assert_eq!(both.iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), [path.as_str(), g.as_str()]);
+        assert!(!cycle_shrank_refuse(3, &both, &kept));
+        assert!(cycle_shrank_refuse(3, &both, &|f| if f == g { dir.join("없음.md") } else { copy.clone() }), "둘째 파일의 사본이 없는데 비운다");
+        std::fs::remove_file(&g).unwrap();
+        std::fs::write(&f, "- [ ] 할 일 한 줄\n".repeat(360)).unwrap();
+        assert!(cycle_save_shrank(&before, &kept).is_empty());
+        // 작은 글의 오르내림은 보지 않는다(일감이 막 시작된 좌석).
+        std::fs::write(&f, "짧은 글\n".repeat(60)).unwrap();
+        let small = cycle_sizes_before(&own, &CycleShort::default());
+        std::fs::write(&f, "끝\n").unwrap();
+        assert!(cycle_save_shrank(&small, &kept).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ★1.1.30 N11: 그 좌석이 쓰는 파일만 보고, 확인은 비우기 앞에 서며, 거절은 두 번까지다(영영 갇히지 않게). 데몬이 같은 표지를 안다.
+    #[test]
+    fn n11_only_own_files_are_measured_and_the_check_stands_before_the_clear() {
+        let files: Vec<String> = ["/r/WORKER_2_TODO.md", "/r/SESSION_STATE.md", "/r/CSO_TODO.md"].map(String::from).to_vec();
+        assert_eq!(cycle_own_files("worker-2", "WORKER_2_TODO.md", &files, false), files[..1]);
+        assert_eq!(cycle_own_files("master", "MASTER_TODO.md", &files, false), files[1..2]);
+        assert_eq!(cycle_own_files("worker-2", "WORKER_2_TODO.md", &files, true), files);
+        let src = include_str!("cys.rs");
+        let body = &src[src.find("\nfn run_cycle_agent(").expect("run_cycle_agent")..];
+        let (check, cap, quiesce) = (
+            body.find("cycle_save_shrank(&before, &kept)").expect("확인"),
+            body.find("cycle_shrank_refuse(short.refusals, &shrank, &kept)").expect("두 번까지"),
+            body.find("set_surface_quiescing(sid, true)?;").expect("비우기 앞 표지"),
+        );
+        assert!(check < cap && cap < quiesce, "비우기 뒤에 확인한다");
+        assert_eq!(CYCLE_SHRANK_MAX, 2);
+        assert_eq!(cycle_agent_exit(&Err(format!("{CYCLE_TARGET_BUSY_TOKEN} {CYCLE_SHRANK_TAG}: x"))), EXIT_CYCLE_TARGET_BUSY);
+        assert!(include_str!("cysd/cycle_jobs.rs").contains(&format!("SAVE_SHRANK_TAG: &str = \"{CYCLE_SHRANK_TAG}\"")));
+    }
+
     /// ★C2 실측: **비존재 파일을 게이트에 넣어도 판정 로직을 바꿀 필요가 없다**는 계약.
     /// baseline이 `None`이므로 지시대로 새로 생성되면 mtime>start && Some != None 이 성립한다.
     /// 이게 깨지면 신설 노드는 지시에 순응해 저장하고도 검증 실패로 clear를 못 받는다.
@@ -50875,6 +51268,69 @@ Check the spelling of the name, or if a path was included, verify that the path 
             let _ = std::fs::remove_file(&stop_sock);
         };
         (sock, calls, stop)
+    }
+
+    /// TICKET=cysr1130-rust2-1230(Z6) — 여럿에게 보낼 때 첫 자리가 거절돼도 뒤 자리는 받는다. 앞 판은 첫 거절에서 멈춰 둘째 자리로 가는 요청이 0 이었다.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_seat_does_not_keep_the_next_seat_from_the_message() {
+        use std::io::{BufRead, BufReader, Write};
+        let _lk = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sock = std::path::PathBuf::from(format!("/tmp/.z6-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("가짜 소켓 bind");
+        let server = std::thread::spawn(move || {
+            let mut got: Vec<(String, u64)> = Vec::new();
+            for stream in listener.incoming().flatten() {
+                let (mut line, mut w) = (String::new(), stream.try_clone().unwrap());
+                if BufReader::new(stream).read_line(&mut line).is_err() || line.trim().is_empty() {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(line.trim()).unwrap();
+                let method = req["method"].as_str().unwrap_or("").to_string();
+                let sid = req["params"]["surface_id"].as_u64().unwrap_or(0);
+                let seat = |n: u64| json!({"surface_id": n, "surface_ref": format!("surface:{n}"), "role": format!("reviewer-{n}"), "exited": false});
+                let resp = match method.as_str() {
+                    "__stop" => return got,
+                    "surface.list" => json!({"id": req["id"], "ok": true, "result": {"surfaces": [seat(7), seat(8), seat(9)]}}),
+                    "system.resolve_role" => json!({"id": req["id"], "ok": true, "result": {"surface_id": 9}}), // 이름 하나로 보내는 길이 먼저 묻는다
+                    "surface.send_text" | "surface.send_key" => {
+                        got.push((method.clone(), sid));
+                        if sid == 9 {
+                            json!({"id": req["id"], "ok": true, "result": {"ok": true}})
+                        } else {
+                            json!({"id": req["id"], "ok": false, "error": {"code": "no_agent", "message": "no_agent (queued)"}})
+                        }
+                    }
+                    _ => json!({"id": req["id"], "ok": true, "result": {}}),
+                };
+                let _ = writeln!(w, "{resp}");
+            }
+            got
+        });
+        let _env = (
+            cys::pack::EnvGuard::set(cys::ENV_SOCKET, &sock),
+            cys::pack::EnvGuard::remove("CYS_SURFACE_ID"),
+            cys::pack::EnvGuard::remove("JAVIS_SURFACE_ID"),
+            cys::pack::EnvGuard::remove("AITERM_SURFACE_ID"),
+        );
+        let go = |argv: &'static [&'static str]| {
+            std::thread::Builder::new().stack_size(8 << 20).spawn(move || run(Cli::parse_from(argv).command)).unwrap().join().unwrap()
+        };
+        assert_eq!(go(&["cys", "send", "--to", "reviewer-*", "멈춰"]), 1, "못 간 자리가 있는데 성공이라 했다");
+        assert_eq!(go(&["cys", "send-key", "--to", "reviewer-*", "Escape", "Down"]), 1);
+        assert_eq!(go(&["cys", "send", "--to", "reviewer-9", "하나"]), 0);
+        let mut s = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        let _ = writeln!(s, "{}", json!({"id": 1, "method": "__stop", "params": {}}));
+        let got = server.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
+        let to = |m: &str| got.iter().filter(|g| g.0 == m).map(|g| g.1).collect::<Vec<_>>();
+        assert_eq!(to("surface.send_text"), [7, 8, 9, 9], "뒤 자리가 글을 못 받았다");
+        // 거절된 자리에는 뒤 키를 더 넣지 않는다.
+        assert_eq!(to("surface.send_key"), [7, 8, 9, 9], "뒤 자리가 키를 못 받았거나 거절된 자리에 뒤 키를 넣었다");
+        let e = sent_to_all(3, &[(7, "까닭 하나".into()), (8, "까닭 둘".into())]).unwrap_err();
+        assert!(e.contains("3곳 가운데 2곳") && e.contains("surface:7 — 까닭 하나") && e.contains("surface:8 — 까닭 둘"), "{e}");
+        assert!(sent_to_all(3, &[]).is_ok());
     }
 
     /// 정착 증명 거부 문구(데몬 `submit_settle_proof` 가 붙이는 그대로 — lib 단일 정의처).
@@ -64286,6 +64742,12 @@ mod b360_tests {
         p1_launching_marked(w, what, topology, released, false)
     }
 
+    /// `tombstone.set` 이 이름을 댄 역할들(`roles` 여럿 · `role` 하나).
+    #[cfg(unix)]
+    fn tombstone_roles(p: &Value) -> Vec<Value> {
+        p["roles"].as_array().cloned().unwrap_or_else(|| vec![p["role"].clone()])
+    }
+
     /// `gate_marked` = 거둔 좌석에 예전 기동의 관문 표식이 남아 있다.
     #[cfg(unix)]
     fn p1_launching_marked(w: &P1World, what: &str, topology: Value, released: Option<(&'static str, bool)>, gate_marked: bool) -> (i32, String, String, Vec<(String, Value)>) {
@@ -64297,9 +64759,12 @@ mod b360_tests {
         let daemon = R2cDaemon::start(move |method, p| match method {
             "system.topology" => topology.clone(),
             "tombstone.set" => {
-                let refused = topology["result"]["test_refuses"] == p["role"]; // 시험만의 칸 — 이 묘비는 안 걷힌다
-                if let (false, Some(tombs)) = (refused, topology["result"]["tombstones"].as_array_mut()) {
-                    tombs.retain(|t| *t != p["role"]); // 걷은 묘비는 다음 물음의 답에서도 없다(진짜 데몬처럼)
+                let named = tombstone_roles(p);
+                if named.contains(&topology["result"]["test_refuses"]) {
+                    return r2c_reply("tombstone_denied: the fake daemon refuses"); // 시험만의 칸 — 이 묘비가 든 부름은 거절된다
+                }
+                if let Some(tombs) = topology["result"]["tombstones"].as_array_mut() {
+                    tombs.retain(|t| !named.contains(t)); // 걷은 묘비는 다음 물음의 답에서도 없다(진짜 데몬처럼)
                 }
                 r2c_ok(json!({}))
             }
@@ -64581,9 +65046,9 @@ mod b360_tests {
         let (_, report, text, calls) = p1_boot(&w, unread, None);
         assert_eq!(r2c_role(&report, "worker")["outcome"], "resume_held", "{text}");
         assert_eq!(r2c_count(&calls, "tombstone.set"), 0, "{text}");
-        // 묘비가 일부만 걷혀도(CSO 의 것이 남음) 일꾼을 열되 닫은 옛 대화는 잇지 않는다.
-        let partly = r2c_ok(json!({"saved": [w.pin()], "live": [], "tombstones": ["cso", "worker"], "test_refuses": "cso"}));
-        let (_, report, text, calls) = p1_boot(&w, partly, None);
+        // 묘비를 못 걷어도(거절 · 여럿을 한 번에 걷을 줄 모르는 앞 판 데몬) 일꾼을 열되 닫은 옛 대화는 잇지 않는다.
+        let refused = r2c_ok(json!({"saved": [w.pin()], "live": [], "tombstones": ["cso", "worker"], "test_refuses": "cso"}));
+        let (_, report, text, calls) = p1_boot(&w, refused, None);
         assert_eq!(r2c_role(&report, "worker")["outcome"], "launched", "{text}");
         assert!(!p1_launch_line(&calls).contains("--resume"), "{text}");
         // 대조군: 기본 함대를 모두 닫은 뒤의 부트는 처음부터 여는 것 · 다른 이름을 닫은 것은 일꾼을 닫은 것이 아니다 → 전처럼 연다.
@@ -64631,9 +65096,13 @@ mod b360_tests {
     fn a_fresh_boot_that_could_not_open_a_seat_does_not_leave_it_closed() {
         for (tombs, want) in [(json!(["cso", "worker"]), vec!["cso", "worker"]), (json!(["worker"]), vec![])] {
             let pack = R2cPack::new();
-            let told = tombs.clone();
-            let daemon = R2cDaemon::start(move |method, _| match method {
+            let mut told = tombs.as_array().unwrap().clone();
+            let daemon = R2cDaemon::start(move |method, p| match method {
                 "system.topology" => r2c_ok(json!({"saved": [], "live": [], "tombstones": told.clone()})),
+                "tombstone.set" => {
+                    told.retain(|t| !tombstone_roles(p).contains(t));
+                    r2c_ok(json!({}))
+                }
                 "surface.list" => r2c_ok(json!({"surfaces": [
                     {"surface_id": 3, "surface_ref": "surface:3", "role": "cso", "agent": "claude", "exited": false,
                      "awakened_at": 1.0, "agent_alive": true, "seat": "occupied"}]})),
@@ -64646,45 +65115,55 @@ mod b360_tests {
             path.push(std::env::var_os("PATH").unwrap_or_default());
             envs.push(("PATH", path));
             let (_, out, err) = r2c_child("boot", &daemon, &envs);
-            let cleared: Vec<String> = daemon.calls().iter().filter(|(m, p)| m == "tombstone.set" && p["remove"] == true)
-                .map(|(_, p)| p["role"].as_str().unwrap_or("").to_string()).collect();
+            let cleared: Vec<Value> = daemon.calls().iter().filter(|(m, p)| m == "tombstone.set" && p["remove"] == true)
+                .flat_map(|(_, p)| tombstone_roles(p)).collect();
             assert_eq!(cleared, want, "{tombs}: {out}\n{err}");
         }
     }
 
     /// TICKET=cysr1129-join-1230 — 처음부터 여는 부트는 첫 좌석을 열기 앞에 묘비를 모두 걷고, 그 뒤로는 안 건드린다: 거기서 끊겨도 일꾼이 닫힌 자리로 남지 않고,
     /// 여는 사이 사용자가 다시 닫은 창의 묘비(여기서는 좌석을 만든 순간 다시 섬)도 남아 다음 부트가 그 창을 열지 않는다.
+    /// TICKET=cysr1130-rust-1230 — 걷기는 한 번의 부름이다(둘로 나누면 그 사이에 끊겨 한 자리만 닫힌 모습이 남는다). 걷은 바로 뒤의 조회가 한 번 실패하거나 걷기의 답만 사라져도
+    /// 새로 닫힌 자리를 알아본다(전에는 확인 조회가 실패하면 부트가 끝날 때까지 새 묘비를 안 봤다).
     #[cfg(unix)]
     #[test]
     fn a_fresh_boot_clears_the_closings_only_before_the_first_seat() {
-        let pack = R2cPack::new();
-        let tombs = std::sync::Arc::new(std::sync::Mutex::new(vec![json!("cso"), json!("worker")]));
-        let at_create = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
-        let (told, seen) = (std::sync::Arc::clone(&tombs), std::sync::Arc::clone(&at_create));
-        let daemon = R2cDaemon::start(move |method, p| match method {
-            "system.topology" => r2c_ok(json!({"saved": [], "live": [], "tombstones": *told.lock().unwrap()})),
-            "tombstone.set" => {
-                told.lock().unwrap().retain(|t| *t != p["role"]);
-                r2c_ok(json!({}))
-            }
-            "surface.list" => r2c_ok(json!({"surfaces": []})),
-            "surface.create" => {
-                let mut now = told.lock().unwrap();
-                seen.lock().unwrap().push(json!(*now));
-                *now = vec![json!("worker")];
-                r2c_reply("b360_no_spawn: this fake daemon makes no new surface")
-            }
-            _ => r2c_ok(json!({})),
-        });
-        let mut envs = pack.envs();
-        let mut path = std::ffi::OsString::from(pack.dir.join("bin"));
-        path.push(":");
-        path.push(std::env::var_os("PATH").unwrap_or_default());
-        envs.push(("PATH", path));
-        let (_, out, err) = r2c_child("boot", &daemon, &envs);
-        assert_eq!(at_create.lock().unwrap().len(), 1, "CSO 를 여는 사이 사용자가 닫은 일꾼을 열었다\n{out}\n{err}");
-        assert_eq!(at_create.lock().unwrap().first(), Some(&json!([])), "여기서 끊기면 못 연 자리가 닫힌 자리로 남는다\n{out}\n{err}");
-        assert_eq!(*tombs.lock().unwrap(), vec![json!("worker")], "여는 사이 사용자가 다시 닫은 창의 묘비를 걷었다\n{out}\n{err}");
+        for lost in ["없음", "바로 뒤의 조회", "걷기의 답"] {
+            let pack = R2cPack::new();
+            let tombs = std::sync::Arc::new(std::sync::Mutex::new(vec![json!("cso"), json!("worker")]));
+            let at_create = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let (told, seen) = (std::sync::Arc::clone(&tombs), std::sync::Arc::clone(&at_create));
+            let mut fail_once = false;
+            let daemon = R2cDaemon::start(move |method, p| match method {
+                "system.topology" if std::mem::take(&mut fail_once) => r2c_reply("internal: the fake daemon misses one read"),
+                "system.topology" => r2c_ok(json!({"saved": [], "live": [], "tombstones": *told.lock().unwrap()})),
+                "tombstone.set" => {
+                    let mut now = told.lock().unwrap();
+                    now.retain(|t| !tombstone_roles(p).contains(t));
+                    fail_once = lost == "바로 뒤의 조회" && now.is_empty();
+                    if lost == "걷기의 답" { r2c_reply("internal: applied, but the answer is lost") } else { r2c_ok(json!({})) }
+                }
+                "surface.list" => r2c_ok(json!({"surfaces": []})),
+                "surface.create" => {
+                    let mut now = told.lock().unwrap();
+                    seen.lock().unwrap().push(json!(*now));
+                    *now = vec![json!("worker")];
+                    r2c_reply("b360_no_spawn: this fake daemon makes no new surface")
+                }
+                _ => r2c_ok(json!({})),
+            });
+            let mut envs = pack.envs();
+            let mut path = std::ffi::OsString::from(pack.dir.join("bin"));
+            path.push(":");
+            path.push(std::env::var_os("PATH").unwrap_or_default());
+            envs.push(("PATH", path));
+            let (_, out, err) = r2c_child("boot", &daemon, &envs);
+            let text = format!("잃은 것 = {lost}\n{out}\n{err}");
+            assert_eq!(r2c_count(&daemon.calls(), "tombstone.set"), 1, "묘비를 나눠 걷었다 · {text}");
+            assert_eq!(at_create.lock().unwrap().len(), 1, "CSO 를 여는 사이 사용자가 닫은 일꾼을 열었다 · {text}");
+            assert_eq!(at_create.lock().unwrap().first(), Some(&json!([])), "여기서 끊기면 못 연 자리가 닫힌 자리로 남는다 · {text}");
+            assert_eq!(*tombs.lock().unwrap(), vec![json!("worker")], "여는 사이 사용자가 다시 닫은 창의 묘비를 걷었다 · {text}");
+        }
     }
 
     /// 좌석 목록을 못 읽은 것은 「좌석이 없다」 가 아니다 — 닫힌 자리로 적지 않는다(옆의 죽은 좌석을 못 본 채 되살리기를 건너뛰지 않게).

@@ -2538,6 +2538,9 @@ pub struct Surface {
     pub pending_queue: Mutex<std::collections::VecDeque<QueueEntry>>,
     /// T1-1 자기보고 상태 (`status.set` RPC)
     pub agent_status: Mutex<Option<AgentStatus>>,
+    /// 승인 카드가 안 서는 선택지 창(질문 · 계획 승인 · 자동 모드 확인)이 떠 있는가 — 15초 승인 훑기가 본 때(epoch 초 · 0 = 없음)를
+    /// 적는다(TICKET=chat-choice-signal-1129 · `org.status` 의 `question_open`). 때를 적는 까닭 = 훑기가 멈추면(팩을 못 읽음) 옛 참이 남지 않게.
+    pub question_seen_at: AtomicU64,
     /// ★(0.14.42 · R2NC-F3 · R3SH-4) quiescing 을 세운 호출자 `(peer pid, 그때의 updated_at, 그때의 데몬 단조 초)` — cycle-agent 가
     /// /clear~RESUME 창에서 죽으면(SIGTERM·Bash 도구 시한·SIGKILL) 해제 호출이 영영 오지 않는다. 데몬이 이 pid 의 사망을 보면 즉시 푼다
     /// (`governance::effective_quiescing_since`). 휘발 · pid 미상(peer pid 결측)이면 None = 종전 상한(600s)만.
@@ -4945,6 +4948,8 @@ pub struct Daemon {
     /// 죽으면 그 큐를 폐기하지 않고 여기 둔다. 같은 역할을 받는 다음 좌석이 상속한다
     /// (`handlers::inherit_parked_queue`). 유계 = TTL·항목수·바이트 상한(`PARKED_QUEUE_*`).
     ///
+    /// ★1.1.30(TICKET=cysr1130-vendcore-1230 N4 ㉯) 이제 `persist_queue_state` 가 주차분도 역할 행으로 싣는다 — 데몬이 다시 뜨면 보존소
+    /// (`restored_queue`)로 돌아와 같은 역할의 좌석으로 간다. 아래 문단은 그 앞 판의 기록이다.
     /// ⚠**보장 범위(정직) — 이 원장은 WAL 영속이 아니다.** 데몬이 재기동하면 주차분은 사라진다
     /// (`persist_queue_state` 는 좌석의 `pending_queue` 만 싣는다). **회귀는 아니다**: 종전에는
     /// 같은 항목이 좌석 종료 시점에 이미 폐기됐으므로 재기동 생존이 애초에 0 이었다. 이 수리가
@@ -7123,10 +7128,15 @@ impl Daemon {
     }
 
     pub fn remove_tombstone(&self, role: &str) {
+        self.remove_tombstones(&[role.to_string()]);
+    }
+
+    /// 여러 묘비를 한 잠금 안에서 걷는다 — 그 사이에 도는 다른 저장이 일부만 걷힌 모습을 파일에 적지 못한다.
+    pub fn remove_tombstones(&self, roles: &[String]) {
         let mut tombstones = self.tombstones.lock().unwrap();
-        tombstones.remove(role);
+        tombstones.retain(|t| !roles.contains(t));
         if let Some(removed) = self.tombstones_unread.lock().unwrap().as_mut() {
-            removed.insert(role.to_string());
+            removed.extend(roles.iter().cloned());
         }
     }
 
@@ -8028,6 +8038,16 @@ impl Daemon {
                 }
             }
             drop(surfaces);
+            // ★1.1.30(N4 ㉯) 역할 주차분도 싣는다(락 순서 끝 = 말단) — 안 실으면 좌석이 꺼진 뒤 10분 안에 데몬이 다시 뜰 때 말없이 사라진다.
+            for (role, pq) in self.parked_queues.lock().unwrap().iter() {
+                for e in &pq.entries {
+                    if seen.insert(e.id.clone()) {
+                        // 수명 = 주차와 같은 10분 — 다시 뜬 뒤에도 늦은 지시가 새 좌석에 들어가지 않고, 지나면 보낸 쪽에 만료를 알린다.
+                        let e = QueueEntry { ttl_secs: Some(PARKED_QUEUE_TTL_SECS as u64), ..e.clone() };
+                        entries.push(queue_entry_row(pq.from_surface, &Some(role.clone()), &e));
+                    }
+                }
+            }
             Self::snapshot_restored(&restored, &restored_expired, &mut entries, &mut expired_entries, &mut seen);
         }
         // (아래 주석은 위 `snapshot_restored` 호출의 근거다 — 함수 정의는 이 파일 하단.)
@@ -8832,6 +8852,7 @@ impl Daemon {
             last_recall_line: Mutex::new(String::new()),
             pending_queue: Mutex::new(std::collections::VecDeque::new()),
             agent_status: Mutex::new(None),
+            question_seen_at: AtomicU64::new(0),
             quiesce_owner: Mutex::new(None),
             // ★SEAT-1: 신생 좌석은 Unknown(0)에서 출발한다 — 첫 watchdog 틱이 커널 사실로 확정한다.
             // Unknown의 소비 규약은 "현행 동작 유지"다(§소비처: 큐=배달·승계=거부) — 판정 미도달이
@@ -9316,23 +9337,15 @@ impl Daemon {
                             park_queue_for_role(&daemon, role, surf.id, dropped);
                         // ★agy r1 ⑴: 게으른 만기 회수분을 **사유를 달아** 발행한다(종전엔 retain 이
                         //   조용히 지웠다 — 무음 유실). 락은 이미 해제된 뒤다.
-                        for (ex_role, ex_from, ex_entries) in &expired {
-                            // ★(1.1.10 · cysr-1110-winqueue Q1-A ②) 주차 만기 원장 묘비(같은 서식 · 최선 노력).
-                            crate::governance::record_active_drain(&daemon, *ex_from, ex_entries, "parked_expired");
-                            daemon.bus.publish(
-                                "queue.dropped",
-                                "queue",
-                                Some(*ex_from),
-                                queue_parked_expired_payload(ex_role, *ex_from, ex_entries),
-                            );
+                        // 넘친 글도 알림(큐를 디스크에 적음)보다 먼저 남긴다.
+                        // ★1.1.11(A4) 묘비 surface = 그 항목을 주차한 좌석(이벤트는 종전처럼 한 건 · 나가는 좌석).
+                        for (from, ents) in &evicted {
+                            crate::governance::record_active_drain(&daemon, *from, Some(role), ents, "parked_overflow");
                         }
+                        crate::governance::drop_parked_expired(&daemon, None, &expired);
                         if !evicted.is_empty() {
                             // 상한 초과분은 **조용히 사라지지 않는다** — 사유를 달고 폐기 발행.
-                            // ★(1.1.10 · cysr-1110-winqueue Q1-A ②) 원장 묘비도(같은 서식 · 최선 노력).
-                            // ★1.1.11(A4) 묘비 surface = 그 항목을 주차한 좌석(이벤트는 종전처럼 한 건 · 나가는 좌석).
-                            for (from, ents) in &evicted {
-                                crate::governance::record_active_drain(&daemon, *from, ents, "parked_overflow");
-                            }
+                            // ★(1.1.10 · cysr-1110-winqueue Q1-A ②) 원장 묘비도(같은 서식 · 최선 노력 · 위에서 적음).
                             let evicted: Vec<QueueEntry> = evicted.into_iter().flat_map(|(_, v)| v).collect();
                             daemon.bus.publish(
                                 "queue.dropped",
@@ -9341,6 +9354,7 @@ impl Daemon {
                                 queue_dropped_payload("parked_overflow", &evicted, None),
                             );
                         }
+                        daemon.persist_queue_state(); // ★1.1.30(N4) 주차분을 디스크에 확정 — 지우는 글을 파일에 남긴 **뒤**(앞이면 그 사이 꺼질 때 기록 없이 사라진다)
                         if !parked.is_empty() {
                             daemon.bus.publish(
                                 "queue.parked",
@@ -9352,7 +9366,7 @@ impl Daemon {
                     }
                     _ => {
                         // ★(원작자 0.14.31 · 리뷰 R2) 원장 묘비 먼저(최선 노력 · 배치).
-                        crate::governance::record_active_drain(&daemon, surf.id, &dropped, "process_exited");
+                        crate::governance::record_active_drain(&daemon, surf.id, None, &dropped, "process_exited");
                         daemon.bus.publish(
                             "queue.dropped",
                             "queue",

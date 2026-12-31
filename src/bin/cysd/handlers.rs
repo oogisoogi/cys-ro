@@ -326,6 +326,29 @@ pub(crate) fn agy_door_blocks_auto_send(surface: &crate::state::Surface, params:
             && cys::agy_door::launch_refusal("", Some(text)).is_some())
 }
 
+/// 이 창에 에이전트의 입력칸이 있는가 — 등록된 에이전트 좌석이거나, 사람이 셸에서 직접 켠 에이전트가 관측된 창(등록은 없다).
+pub(crate) fn has_agent_prompt(surface: &crate::state::Surface) -> bool {
+    !surface.exited.load(Ordering::Relaxed)
+        && (surface.seat_agent_cache.load(Ordering::Relaxed)
+            || (surface.agent_meta.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                && !surface.agent_exit_notified.load(Ordering::Relaxed)
+                && governance::SeatState::from_u8(surface.seat_cache.load(Ordering::Relaxed)) != governance::SeatState::Empty))
+}
+
+/// ★1.1.30(TICKET=cysr1130-vendcore-1230 N3) 느낌표로 시작하는 글을 이 좌석에 넣지 말아야 하는가(글 모양은 부른 쪽이 이미 봄).
+/// 대상 = 에이전트가 앉은 좌석뿐(맨 셸에서는 `!` 가 그 셸의 글자다). 사람이 친 것은 그대로 둔다 = `human` 표시 ∧ (앱의 표 ∨ 좌석 밖에서
+/// 부름 ∨ 부른 쪽을 못 가리는 OS). 좌석이 `human` 을 스스로 실어도 좌석으로 판정되면 통하지 않는다.
+fn shell_sign_refused(daemon: &Daemon, surface: &Arc<crate::state::Surface>, params: &Value, caller_pid: Option<u32>) -> bool {
+    use crate::caller_session::CallerClass;
+    if !has_agent_prompt(surface) {
+        return false;
+    }
+    let human = params.get("human").and_then(|v| v.as_bool()).unwrap_or(false);
+    !(human
+        && (operator_token_ok(daemon, params)
+            || matches!(crate::answer_gate::caller_class(daemon, caller_pid), CallerClass::Outside | CallerClass::Unsupported)))
+}
+
 fn reject_send(
     daemon: &Daemon,
     sid: u64,
@@ -1247,26 +1270,20 @@ fn inherit_parked_queue(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>,
         .drain(..)
         // (조각 6b · codex 1R M5) 주차 중 팀 정지 크레딧을 뺀다(없으면 0 = 종전 식 그대로 · 스윕과 같은 함수).
         .partition(|e| crate::team::parked_alive(&daemon.teams, e, now));
-    if !gone.is_empty() {
-        // ★(1.1.10 · cysr-1110-winqueue Q1-A ②) 주차 만기 원장 묘비 — 출처 좌석 번호로(같은 서식 · 최선 노력).
-        crate::governance::record_active_drain(daemon, pq.from_surface, &gone, "parked_expired");
-        daemon.bus.publish(
-            "queue.dropped",
-            "queue",
-            Some(next.id),
-            crate::state::queue_parked_expired_payload(role, pq.from_surface, &gone),
-        );
-    }
     // ★(TICKET=cysr-1122-slowhooks F2) 만기 알림 1줄 — 상속 호출 1회당 **최대 1건**(만기 항목마다가 아니다).
     //   알림 항목끼리는 다시 알림을 낳지 않는다(목록에서 빠지고, 전부 알림이면 `None`) — 묘비·이벤트는 위에서 종전 그대로.
     let digest = parked_expired_digest_text(pq.from_surface, &gone);
+    let gone = [(role.to_string(), pq.from_surface, gone)];
     pq.entries = alive;
+    // ★1.1.30(N4 ㉯) 글 남기기 · 묘비 · `queue.dropped` · 보낸 좌석에 한 줄 — 치우기 틱과 같은 함수. 안에서 큐를 디스크에 적으므로 **살아 있는 글을 새 좌석에 옮긴 뒤**에
+    //   부른다(앞에서 부르면 그 글이 어느 큐에도 없는 채로 적혀, 바로 뒤에 데몬이 꺼질 때 기록 없이 사라진다 · codex 1R).
     if pq.entries.is_empty() {
+        governance::drop_parked_expired(daemon, Some(next.id), &gone);
         // 살아남은 상속분이 없어도 알림은 들어간다 — 이 경우가 바로 실사고 모양이다(전량 만기 → 후임 빈손).
         if let Some(text) = digest {
             push_parked_expired_digest(daemon, next, text);
-            daemon.persist_queue_state(); // 알림을 WAL 에 확정(재기동 생존 — 상속분과 같은 규약)
         }
+        daemon.persist_queue_state(); // 알림을 WAL 에 확정(재기동 생존 — 상속분과 같은 규약) · 1.1.30: 만기분을 디스크의 주차분에서도 뺀다
         return;
     }
     // (조각 6b · codex 2R M5) 주차 중 받은 팀 정지 크레딧을 항목 `paused_total_secs` 로 옮긴다 — 활성 큐 TTL 은 그 값만 보므로,
@@ -1290,6 +1307,7 @@ fn inherit_parked_queue(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>,
     //   이고(위 루프), 알림은 이 호출에서 가장 늦게 생긴 항목이라 seq·enqueued_at 순서와도 맞는다. 앞에 끼우면
     //   상속분의 상대 순서는 그대로여도 신 좌석에 이미 있던 항목·상속분의 배달 순서가 밀린다(재정렬 0 원칙 위반).
     //   `queue.inherited` 페이로드는 상속분만 싣는다(알림 미포함 = 종전 바이트 그대로).
+    governance::drop_parked_expired(daemon, Some(next.id), &gone);
     if let Some(text) = digest {
         push_parked_expired_digest(daemon, next, text);
     }
@@ -8722,6 +8740,15 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     ))
                 }
             };
+            // ★1.1.30(N3) 느낌표로 시작하는 글은 전하지 않는다 — 정비 보류(재생) · 승인 창 관문 · 큐보다 **앞**이라 어느 길로도 안 들어간다(바이트 0).
+            let one_piece = ["queued", "clear_first"].iter().any(|k| params.get(*k).and_then(|v| v.as_bool()).unwrap_or(false));
+            if (if one_piece { cys::shell_sign::runs(&text) } else { cys::shell_sign::runs_typed(&text) })
+                && shell_sign_refused(daemon, &surface, &params, caller_pid)
+            {
+                return Reply::Single(reject_send(
+                    daemon, sid, "surface.send_text", cys::shell_sign::CODE, cys::shell_sign::REFUSAL, caller_pid, &id,
+                ));
+            }
             // ★1.1.8 U2(AUTO-UPDATE-118 §3-3): 자동 갱신 정비 모드 동안 사람이 아닌 입력은 배달하지 않고 영속 보류 로그에
             //   fsync 뒤 ACK(`held:true`) — 갱신 뒤 새 데몬이 정확히 한 번 재생한다(사람 키보드 = 막지 않음 · S5 재검사가 잡는다).
             //   ★(codex 1.1.25 1R 2절) 순환의 `/clear`(비우고 제출 + 창이면 거절)는 보류하지 않고 거절한다 — 늦게 들어가면 그 사이의 대화를 비운다.
@@ -9702,6 +9729,12 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 Ok(v) => v,
                 Err(e) => return Reply::Single(err_response(&id, "acl_denied", &e)),
             };
+            // ★1.1.30(N3) 느낌표 **키** 하나도 같다 — 입력칸을 명령 모드로 바꾼다(그 뒤의 글이 실행된다).
+            if bytes.as_slice() == b"!" && shell_sign_refused(daemon, &surface, &params, caller_pid) {
+                return Reply::Single(reject_send(
+                    daemon, sid, "surface.send_key", cys::shell_sign::CODE, cys::shell_sign::REFUSAL, caller_pid, &id,
+                ));
+            }
             // ★1.1.8 U2(§3-3): 정비 모드 동안 Return 은 보류 로그로(재생 = 빈 본문 큐 항목 = 제출) · 그 밖 키는 거절(재생 불가 · 보낸 쪽이
             //   갱신 뒤 다시 보낸다 — 조용히 삼키지 않는다).
             if crate::update_hold::quiesced() {
@@ -9764,6 +9797,13 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             let answering = operator_key || (dialog && crate::answer_gate::boot_trust_key(daemon, &surface, caller_pid, &key));
             if operator_key && params.get("queued").and_then(|v| v.as_bool()).unwrap_or(false) {
                 return Reply::Single(err_response(&id, "invalid_params", "an answering key (--operator) is never queued"));
+            }
+            // 뒤의 동작까지 허락하는 창은 마스터가 대신 허락하지 않는다 — 카드 길의 `standing_allow` 와 같은 판정(TICKET=cysr1130-rust-1230 · vr-1129join ㉣-4).
+            //   사용자가 앱에서 누르는 키는 `surface.send_text`(human)라 여기를 안 지나고, 좌석과 이어지지 않은 바깥 셸에서 부른 것도 사람으로 보아 막지 않는다.
+            if let (true, true, Some(caller)) = (dialog, operator_key, gate_caller.as_ref()) {
+                if !matches!(caller.class, crate::caller_session::CallerClass::Outside) && governance::standing_allow_key_refused(&surface, &bytes) {
+                    return Reply::Single(crate::answer_gate::refuse_standing(daemon, &surface, &id, caller, &key));
+                }
             }
             // ★(0.14.52 · S-a C5b) A Return to an agent seat first binds its caller's held body (S4-3; token, else the
             //   same caller and agent epoch inside 60,000 ms of receipt) - before the Return-absorb check, which would
@@ -10990,10 +11030,16 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
 
         // ★W2/A-S3: 명시적 묘비 set — 데몬이 topology 묘비의 유일 작성자(단일 작성자 원칙). phoenix tombstone CLI 가
         // desired 직접 쓰기 대신 이 RPC 로 topology 묘비를 심는다(옵션A). remove=true 면 폐역 해제. persist 로 rev 증가.
+        // `roles` = 여러 역할을 한 번에(TICKET=cysr1130-rust-1230 · 처음부터 여는 부트). 하나라도 거부되면 아무것도 안 바꾸고, 파일에는 한 번에 적는다 —
+        // 역할마다 나눠 걷으면 그 사이에 끊겼을 때 남은 묘비가 「그 자리만 닫음」 으로 읽힌다.
         "tombstone.set" => {
-            let Some(role) = param_str(&params, "role") else {
-                return Reply::Single(err_response(&id, "invalid_params", "missing role"));
+            let roles: Vec<String> = match params.get("roles").and_then(|v| v.as_array()) {
+                Some(a) => a.iter().map(|r| r.as_str().map(String::from)).collect::<Option<_>>().unwrap_or_default(),
+                None => param_str(&params, "role").into_iter().collect(),
             };
+            if roles.is_empty() {
+                return Reply::Single(err_response(&id, "invalid_params", "missing role"));
+            }
             let remove = params.get("remove").and_then(|v| v.as_bool()).unwrap_or(false);
             // ★1.1.24(TICKET=cysr-1124-caller-session-impl-1216 · B) 종전 = 호출자 검사 0(워커 좌석이 master 묘비를 심고 걷음 —
             //   AUTHORITY-THREE §1-10 재현). 좌석이면 특권(master·cso*) 또는 자기 역할만 · 좌석에서 떨어져 나간 프로세스도 그 좌석 ·
@@ -11010,7 +11056,10 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     }
                     _ => None,
                 };
-                if let Err(why) = crate::caller_session::tombstone_decision(class, seat_role.as_deref(), &role, privileged_role) {
+                let denied = roles.iter().find_map(|role| {
+                    crate::caller_session::tombstone_decision(class, seat_role.as_deref(), role, privileged_role).err().map(|why| (role, why))
+                });
+                if let Some((role, why)) = denied {
                     daemon.bus.publish(
                         "tombstone.denied",
                         "surface",
@@ -11025,12 +11074,14 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 }
             }
             if remove {
-                daemon.remove_tombstone(&role);
+                daemon.remove_tombstones(&roles);
             } else {
                 let mut tombs = daemon.tombstones.lock().unwrap();
-                tombs.insert(role.clone());
-                // 폐역이면 role-map 에서도 제외(살아있는 surface 는 close_surface 가 별도 처리 — 여기선 선언만).
-                daemon.roles.lock().unwrap().remove(&role);
+                for role in &roles {
+                    tombs.insert(role.clone());
+                    // 폐역이면 role-map 에서도 제외(살아있는 surface 는 close_surface 가 별도 처리 — 여기선 선언만).
+                    daemon.roles.lock().unwrap().remove(role);
+                }
             }
             governance::persist_topology(daemon); // 엔트리+묘비+rev 단일 영속(단조 카운터 증가)
             let rev = daemon
@@ -11040,7 +11091,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             tv.sort();
             Reply::Single(ok_response(
                 &id,
-                json!({"role": role, "removed": remove, "tombstones_rev": rev, "tombstones": tv}),
+                json!({"role": params.get("role"), "roles": roles, "removed": remove, "tombstones_rev": rev, "tombstones": tv}),
             ))
         }
 
@@ -12803,11 +12854,15 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     }
                 }
             }
-            let state = param_str(&params, "state").unwrap_or_else(|| "working".into());
+            // TICKET=cysr1130-rust2-1230(Z7) — 요청에 없는 칸은 앞 값을 지킨다: `--context` 만 부른 보고가 상태(확인 표)와 일감 이름을 지우지 않게.
+            //   · 상태를 빼고 새 일감을 적었으면 일을 시작한 것이라 전처럼 working · 순환 표지(quiescing)는 잇지 않는다(전처럼 다음 보고가 푼다).
+            //   · 컨텍스트는 잇지 않는다: 잰 때가 따로 없어, 비운 뒤의 옛 수치가 방금 잰 값으로 읽힌다(순환 판정 재료).
+            let asked_task = param_str(&params, "task").map(|t| t.chars().take(500).collect::<String>());
+            let asked_state = param_str(&params, "state");
             // C0(§2.2): "quiescing" = master surface가 clear·복원·cycle-agent 진행 중이라
             // 채널 inbox 주입을 보류해야 하는 상태(자기보고). 채널 배달기가 이 값을 게이트로 읽는다.
             const STATES: [&str; 5] = ["working", "waiting", "blocked", "done", "quiescing"];
-            if !STATES.contains(&state.as_str()) {
+            if asked_state.as_deref().is_some_and(|s| !STATES.contains(&s)) {
                 return Reply::Single(err_response(
                     &id,
                     "invalid_params",
@@ -12815,16 +12870,23 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 ));
             }
             let context_pct = param_u64(&params, "context").map(|v| v.min(100) as u8);
-            let task = param_str(&params, "task").map(|t| t.chars().take(500).collect::<String>());
             let role = surface.role.lock().unwrap().clone();
-            let status = crate::state::AgentStatus {
-                state: state.clone(),
-                context_pct,
-                task: task.clone(),
-                updated_at: crate::state::now_epoch(),
-            };
-            let (changed, task_changed) = {
+            // 앞 값 읽기와 쓰기는 한 잠금 안에서(codex 5R) — 사이에 든 다른 보고를 옛 값으로 덮지 않는다.
+            let (state, task, changed, task_changed) = {
                 let mut cur = surface.agent_status.lock().unwrap();
+                let state = asked_state.unwrap_or_else(|| {
+                    cur.as_ref().filter(|b| asked_task.is_none() && b.state != "quiescing").map_or_else(|| "working".into(), |b| b.state.clone())
+                });
+                let task = match asked_task {
+                    Some(t) => Some(t).filter(|t| !t.trim().is_empty()), // 빈 글 = 지우기
+                    None => cur.as_ref().and_then(|b| b.task.clone()),
+                };
+                let status = crate::state::AgentStatus {
+                    state: state.clone(),
+                    context_pct,
+                    task: task.clone(),
+                    updated_at: crate::state::now_epoch(),
+                };
                 let changed = cur
                     .as_ref()
                     .map(|c| c.state != state || c.context_pct != context_pct)
@@ -12836,7 +12898,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     .map(|c| c.task != task)
                     .unwrap_or(task.is_some());
                 *cur = Some(status);
-                (changed, task_changed)
+                (state, task, changed, task_changed)
             };
             // ★(W2 · B6) 각성 래치 — **주입 후 첫 set-status 시각**을 못박는다(1회성·이후 불변).
             // 단일 write path 는 여기뿐이다: 자기보고가 도착했다는 것은 "노드가 디렉티브를 읽고
@@ -13343,6 +13405,10 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 && caller_sid == Some(sid)
                 && crate::usage::lineage_proves_not_top_hook(lineage());
             *surface.repin_anchor.lock().unwrap() = if not_top { prev_anchor } else { Some(path.clone()) };
+            // 같은 대화를 다른 계정에서 다시 열었으면 그 계정을 지금 읽어 적는다(감시 틱 앞에 꺼지면 앞 계정으로 되살아났다).
+            if !not_top {
+                crate::usage::observe_reopened_account(daemon, &surface, prev_registered.as_deref(), &path);
+            }
             Reply::Single(ok_response(&id, json!({"surface_id": sid})))
         }
 
@@ -13810,6 +13876,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         // (1.1.16 · cysr-1116-s5-1119 · 조각 5 §6-2) 등록 에이전트를 이 좌석에서 한 번이라도 봤는가 — `agent_alive` null 의
                         //   두 뜻(등록 없음 · 아직 못 봄)을 앱이 가른다(못 봄 ∧ 좌석 Empty 지속 = 「아직 시작하지 못했어요」 · 가산 키).
                         "agent_seen": s.agent_seen.load(Ordering::Relaxed),
+                        // 작업 화면에서만 답할 수 있는 선택지 창이 떠 있는가(가산 키 · 옛 데몬에는 없음 = 모름 · TICKET=chat-choice-signal-1129). 끝났거나 빈 좌석은 훑기를 기다리지 않고 거짓.
+                        "question_open": now - (s.question_seen_at.load(Ordering::Relaxed) as f64) < 60.0 && crate::answer_gate::seat_alive(&s),
                         "status": status,
                         // ★(W2 · B6/B14) 각성 래치·주입 검증 상태 — org.status(대시보드)는 팩 부트
                         // 체인이 소비하는 정본 status 채널이다(javis_boot_node.cys_status →
@@ -15387,7 +15455,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             if !dropped.is_empty() {
                 // ★(0.14.31 · 리뷰 R2 · claude minor) 원장 묘비 먼저(최선 노력 · 배치) — 운영자가
                 //   명시로 비운 것이라 항목을 보존하지는 않지만, 원장에 흔적 없이 사라지지도 않는다.
-                crate::governance::record_active_drain(daemon, sid, &dropped, "cleared");
+                crate::governance::record_active_drain(daemon, sid, crate::governance::seat_role(&surface).as_deref(), &dropped, "cleared");
                 daemon.bus.publish(
                     "queue.dropped",
                     "queue",
@@ -21355,8 +21423,8 @@ mod tests {
         eqb!(got, big.as_bytes(), "사람 경로는 원문");
         // ⓗ '!' 접두
         let bang = format!("!{}", &big[1..]);
-        let (_, got) = send(&bang, json!({}));
-        eqb!(got, bang.as_bytes(), "bash 모드 접두는 원문");
+        let (r, got) = send(&bang, json!({}));
+        eqb!(got, b"", "1.1.30 N3: 느낌표로 시작하는 글은 전하지 않는다({r})");
         // ⓘ codex 어댑터
         *t.agent_meta.lock().unwrap() = Some(("codex".into(), "codex".into()));
         let (_, got) = send(&big, json!({}));
@@ -23789,6 +23857,62 @@ mod tests {
         assert_eq!(again["error"]["code"], json!("approval_fingerprint_mismatch"), "{again}");
         assert!(got.is_empty(), "바뀐 창에 키가 들어갔다: {got:02x?}");
         assert_eq!(st.as_deref(), Some("pending"));
+    }
+
+    /// TICKET=cysr1130-rust-1230 — 마스터가 아직 못 읽은 깨우는 글은 그 좌석의 창이 바뀌면 새 글로 갈음된다. 종전: 둘 다 남아 「즉시 처리하라 … Return」 과
+    /// 「대신 허락하지 말라」 가 함께 전해졌다. 다른 좌석의 글 · 보통 전언 · 이미 써지고 있는 글은 그대로다.
+    #[test]
+    fn a_changed_window_replaces_the_wake_still_waiting_for_that_seat() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, dir) = daemon_with_acl("wake-replace", r#"{"default":"allow","rules":[]}"#);
+        m24_agents(&dir);
+        let pid = 999_880;
+        let master = v7_pane(&daemon, "master", pid);
+        let once = "Auto mode can't check actions in this session, so this one needs your approval";
+        let standing = BARE_NO_357.replace(once, "An earlier request got no answer, so this one needs your approval. If you allow it, later actions won't need\n your approval for this reason.");
+        assert_ne!(standing, BARE_NO_357);
+        let (seat, _) = d24_seat(&daemon, &dir, "wr-a", pid + 1, false);
+        let (other, _) = d24_seat(&daemon, &dir, "wr-b", pid + 2, false);
+        let head = |s: &crate::state::Surface| format!("[승인감지] claude {}에", cys::surface_ref(s.id));
+        let about = |s: &crate::state::Surface| {
+            let q = master.pending_queue.lock().unwrap();
+            q.iter().filter(|e| e.text.starts_with(&head(s))).map(|e| (e.id.clone(), e.text.clone())).collect::<Vec<_>>()
+        };
+        let shows = |screen: &str| {
+            bare_show(&seat, screen);
+            crate::governance::scan_approvals_once(&daemon, &mut std::collections::HashMap::new());
+            about(&seat)
+        };
+        let is_standing = |t: &str| t.contains(crate::governance::STANDING_ALLOW_WAKE);
+        let mail = daemon.next_queue_entry("보통 전언".into(), None, "send");
+        master.pending_queue.lock().unwrap().push_back(mail);
+        bare_show(&other, BARE_NO_357);
+        let mut events = daemon.bus.subscribe();
+        let first = shows(BARE_NO_357);
+        let second = shows(&standing);
+        let third = shows(BARE_NO_357);
+        // 배달이 이미 쥔 글은 빼지 않는다.
+        let guard = Arc::new(crate::state::InjectGuard::new(Some(master.output_gen.load(Ordering::Acquire)), master.output_gen.clone(), false, None));
+        *master.inject_reservation.lock().unwrap() =
+            Some(crate::state::InjectReservation { ids: third.iter().map(|(id, _)| id.clone()).collect(), guard });
+        let fourth = shows(&standing);
+        *master.inject_reservation.lock().unwrap() = None;
+        let (others, mails) = (about(&other).len(), master.pending_queue.lock().unwrap().iter().filter(|e| e.text == "보통 전언").count());
+        let mut dropped = Vec::new();
+        while let Ok(e) = events.try_recv() {
+            if e["name"] == json!("queue.dropped") {
+                dropped.push((e["payload"]["reason"].clone(), e["payload"]["queue_entry_ids"].clone()));
+            }
+        }
+        d12_cleanup(&daemon, &dir);
+        let kinds = |v: &[(String, String)]| v.iter().map(|(_, t)| is_standing(t)).collect::<Vec<_>>();
+        assert_eq!(kinds(&first), [false], "{first:?}");
+        assert_eq!(kinds(&second), [true], "사라진 창의 글이 함께 남았다: {second:?}");
+        assert_eq!(kinds(&third), [false], "{third:?}");
+        assert_eq!(kinds(&fourth), [false, true], "써지고 있는 글을 뺐다: {fourth:?}");
+        assert_eq!((others, mails), (1, 1), "다른 좌석의 글이나 보통 전언을 건드렸다");
+        let want = [&first[0].0, &second[0].0].map(|id| (json!("approval_replaced"), json!([id])));
+        assert_eq!(dropped, want, "뺀 글을 말하지 않았다");
     }
 
     /// TICKET=cysr1129-rust-1230 — 「허락하면 뒤의 동작은 다시 안 묻는다」 창: 카드는 서지만 허용은 안 낸다(목록에 지문 칸 0 = 화면에 「허용」 단추 0 · 지문을 실어 답해도 키 0).
@@ -28268,6 +28392,30 @@ mod tests {
         assert_eq!(st.context_pct, Some(85), "거부됐는데 victim context_pct가 위조됐다");
     }
 
+    /// TICKET=cysr1130-rust2-1230(Z7) — 빼고 부른 칸은 앞 값을 지킨다. 앞 판은 `--context` 만 부르면 상태가 working 으로, 일감이 빈칸으로 돌아갔다.
+    #[test]
+    fn status_set_keeps_what_the_report_left_out() {
+        let daemon = claim_daemon();
+        let sid = make_surface(&daemon, Some("worker-1"));
+        let set = |mut p: Value| {
+            p["surface_id"] = json!(sid);
+            let req = Request { id: json!(1), method: "status.set".into(), params: p };
+            let Reply::Single(r) = dispatch(&daemon, req, None) else { panic!("expected single reply") };
+            assert_eq!(r["ok"], json!(true), "{r}");
+            let st = daemon.surfaces.lock().unwrap()[&sid].agent_status.lock().unwrap().clone().unwrap();
+            (st.state, st.context_pct, st.task)
+        };
+        let row = |s: &str, c: Option<u8>, t: Option<&str>| (s.to_string(), c, t.map(str::to_string));
+        assert_eq!(set(json!({"context": 5})), row("working", Some(5), None), "첫 보고의 기본은 전과 같다");
+        assert_eq!(set(json!({"state": "waiting", "task": "주보 정리"})), row("waiting", None, Some("주보 정리")));
+        assert_eq!(set(json!({"state": null, "context": 40, "task": null})), row("waiting", Some(40), Some("주보 정리")), "컨텍스트만 부른 보고");
+        assert_eq!(set(json!({"state": "done"})), row("done", None, Some("주보 정리")), "컨텍스트는 잇지 않는다");
+        assert_eq!(set(json!({"task": "다음 일"})), row("working", None, Some("다음 일")), "새 일감 = 일하는 중");
+        assert_eq!(set(json!({"task": ""})), row("working", None, None), "빈 글은 지우기");
+        assert_eq!(set(json!({"state": "quiescing"})).0, "quiescing");
+        assert_eq!(set(json!({"context": 3})).0, "working", "순환 표지를 이어 붙였다");
+    }
+
     /// 대조군 ①: 자기 surface 상태 보고는 통과 (cs == sid). 정상 자기보고 경로 박제.
     #[test]
     fn status_set_allows_self_report() {
@@ -28868,6 +29016,56 @@ mod tests {
         let (d, sid, _) = bootcso_seat(json!(R3_A), launch.clone());
         set_meta(&d, sid, Value::Null, Value::Null);
         assert_eq!(bootcso_rows(&d).1["session_id"], Value::Null, "새 대화로 띄웠는데 옛 대화를 품었다");
+    }
+
+    /// TICKET=cysr1130-rust-1230 — 같은 대화를 다른 계정에서 다시 연 좌석이 감시 틱(5초) 앞에 꺼져도 그 계정으로 돌아온다.
+    /// 종전: 대화 번호가 그대로라 등록은 저장을 부르지 않았고, 파일에는 앞 계정이 「OS 에서 읽은 값」 으로 남아 앞 계정으로 되살아났다.
+    #[cfg(unix)]
+    #[test]
+    fn a_seat_reopened_under_another_account_comes_back_on_that_account() {
+        use crate::governance::{observe_account_dir, persist_topology, settle_resuming_rows, EnvRead};
+        use crate::usage::account_probe_seam as probe;
+        let at = |account: &str, id: &str| format!("{account}/projects/-w/{id}.jsonl");
+        // 앞 계정(/acct)의 claude 가 등록을 마친 좌석. `read` = 감시 틱이 그 계정을 이미 읽었다(pid 50).
+        let seat = |read: bool| {
+            let (d, sid, _) = bootcso_seat(json!(R3_A), json!({"cmd": "sleep 30", "role": "cso", "title_agent": "claude"}));
+            let req = Request { id: json!(1), method: "surface.set_meta".into(),
+                                params: json!({"surface_id": sid, "agent": "claude", "agent_bin": "claude", "resuming_session": R3_A, "resuming_config_dir": "/acct"}) };
+            let Reply::Single(r) = dispatch(&d, req, None) else { panic!("단일 응답") };
+            assert!(r["error"].is_null(), "{r}");
+            let s = d.surfaces.lock().unwrap()[&sid].clone();
+            assert_eq!(usage_register(&d, sid, &at("/acct", R3_A), None)["ok"], json!(true));
+            *s.agent_session_id.lock().unwrap() = Some(R3_A.into()); // 수집기의 첫 틱
+            persist_topology(&d);
+            if read {
+                observe_account_dir(&d, &s, Some(50), |_| EnvRead::Observed("/acct".into()));
+            }
+            (d, sid)
+        };
+        // 등록 바로 뒤 데몬이 꺼지고 다음 데몬이 읽는 (대화, 계정, 권위). `seen` = 그 순간 좌석 안의 claude(pid · 계정).
+        let cut_off = |read: bool, account: &str, id: &str, seen: Option<(u32, EnvRead)>| {
+            let (d, sid) = seat(read);
+            probe::set(Some(seen));
+            assert_eq!(usage_register(&d, sid, &at(account, id), None)["ok"], json!(true));
+            probe::set(None);
+            let next = Daemon::new(d.socket_path.clone());
+            settle_resuming_rows(&next);
+            let r = bootcso_rows(&next).1;
+            (r["session_id"].clone(), r["seat_profile"].clone(), r["config_dir_authority"].clone())
+        };
+        let on = |account: &str| (json!(R3_A), json!(account), json!("os"));
+        let claude = |pid: u32, account: &str| Some((pid, EnvRead::Observed(account.into())));
+        for read in [false, true] {
+            assert_eq!(cut_off(read, "/acct2", R3_A, claude(60, "/acct2")), on("/acct2"), "다시 연 계정으로 돌아오지 않는다 · 앞서 읽음 = {read}");
+            // 대조: 같은 계정에서 다시 연 것 · 다른 대화의 등록은 프로세스를 찾지 않는다(찾았다면 /wrong 이 적힌다).
+            assert_eq!(cut_off(read, "/acct", R3_A, claude(60, "/wrong")), on("/acct"), "앞서 읽음 = {read}");
+            assert_eq!(cut_off(read, "/acct2", R3_B, claude(60, "/wrong")), on("/acct"), "앞서 읽음 = {read}");
+            // claude 가 안 보이거나 보여도 못 읽으면 적힌 값을 건드리지 않는다(감시 틱이 다시 읽는다).
+            assert_eq!(cut_off(read, "/acct2", R3_A, Some((60, EnvRead::ReadFailed))), on("/acct"), "앞서 읽음 = {read}");
+            assert_eq!(cut_off(read, "/acct2", R3_A, None), on("/acct"), "앞서 읽음 = {read}");
+        }
+        // 좌석 안에서 다른 계정으로 돌린 `claude -p` 의 등록 — 좌석의 claude 는 그대로(pid 50)라 계정도 그대로다.
+        assert_eq!(cut_off(true, "/acct2", R3_A, claude(50, "/wrong")), on("/acct"));
     }
 
     /// cysr-1126-read-1224 의 재현 ㄴ-1 을 지금 꼴(좌석의 칸)로 — 되살리는 중인 `worker` 가 대화를 등록하기 앞에 작업 좌석을 하나 더 띄워도
@@ -37332,6 +37530,39 @@ mod tests {
         };
         let unread = daemon.tombstones_unread.lock().unwrap();
         assert!(unread.as_ref().is_some_and(|r| r.contains("freed")), "해제 의도가 남지 않았다");
+    }
+
+    /// TICKET=cysr1130-rust-1230 — 여러 묘비를 한 번에 걷는다: 파일에는 한 번만 적히고(중간 모습이 없다), 하나라도 자격이 없으면 하나도 안 걷는다.
+    #[test]
+    fn tombstones_of_several_roles_are_cleared_together_or_not_at_all() {
+        let daemon = isolated_daemon();
+        let set = |params: Value, caller: Option<u32>| {
+            let Reply::Single(r) = dispatch(&daemon, Request { id: json!(1), method: "tombstone.set".into(), params }, caller) else { panic!("단일 응답") };
+            r
+        };
+        let on_disk = || {
+            let raw = std::fs::read_to_string(crate::state::state_dir(&daemon.socket_path).join("topology.json")).unwrap();
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            (v["tombstones"].clone(), v["tombstones_rev"].as_u64().unwrap())
+        };
+        let r = set(json!({"roles": ["cso", "worker", "master"]}), None);
+        assert_eq!(r["result"]["tombstones"], json!(["cso", "master", "worker"]), "{r}");
+        // 일꾼 좌석은 제 묘비만 걷을 수 있다 — 섞어 부르면 제 것도 그대로 남는다.
+        let sid = make_surface(&daemon, Some("worker"));
+        bind_caller(&daemon, 993_401, sid);
+        daemon.tombstones.lock().unwrap().insert("worker".into()); // 좌석이 서며 제 묘비를 걷었다
+        crate::governance::persist_topology(&daemon);
+        let (_, rev) = on_disk();
+        let r = set(json!({"roles": ["worker", "cso"], "remove": true}), Some(993_401));
+        assert_eq!((&r["error"]["code"], daemon.tombstones.lock().unwrap().len()), (&json!("tombstone_denied"), 3), "{r}");
+        // 글자가 아닌 것이 섞이면 아무것도 안 한다.
+        for bad in [json!({"roles": ["cso", 1], "remove": true}), json!({"roles": [], "remove": true}), json!({"remove": true})] {
+            let r = set(bad.clone(), None);
+            assert_eq!((&r["error"]["code"], daemon.tombstones.lock().unwrap().len()), (&json!("invalid_params"), 3), "{bad}: {r}");
+        }
+        let r = set(json!({"roles": ["cso", "worker"], "remove": true}), None);
+        assert_eq!(r["result"]["tombstones"], json!(["master"]), "{r}");
+        assert_eq!(on_disk(), (json!(["master"]), rev + 1), "나눠 적었다 — 사이에 끊기면 한 자리만 닫힌 모습이 남는다");
     }
 
     /// ★조각 1: claim_role 의 묘비 해제도 단일 입구를 지난다(직접 지우면 해제 의도가 사라진다).

@@ -83,9 +83,11 @@ class HarnessHome(Tmp):
     def left(self, code="", **env):
         base = {k: v for k, v in os.environ.items() if not k.startswith(("CYS_", "PHOENIX_"))}
         base.update(HOME=os.path.join(self.tmp, "h"), TMPDIR=self.tmp, TEMP=self.tmp, TMP=self.tmp, CYS_NO_AUTOSTART="1", **env)
-        subprocess.run([sys.executable, "-c", "import javis_phoenix_harness as h, os\n" + code],
-                       cwd=os.path.join(PACK, "bin"), env=base, check=True, timeout=60, capture_output=True)
-        return [n for n in os.listdir(self.tmp) if n.startswith("phoenix-harn-home-")]
+        r = subprocess.run([sys.executable, "-c", "import javis_phoenix_harness as h, os\nprint(h.HARN_HOME)\n" + code],
+                           cwd=os.path.join(PACK, "bin"), env=base, check=True, timeout=60, capture_output=True, text=True)
+        home = r.stdout.splitlines()[0]     # 임시 폴더 경로가 길면(맥 러너) 하네스가 /tmp 로 옮겨 만든다 — 자리를 물어서 본다
+        self.addCleanup(shutil.rmtree, home, True)
+        return [home] if os.path.isdir(home) else []
 
     @unittest.skipIf(os.name == "nt", "윈도우에는 종료 훅을 걸지 않는다")
     def test_an_unused_home_is_removed(self):

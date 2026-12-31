@@ -482,6 +482,71 @@ fn r5_operator_flag_does_not_open_the_gate_for_ineligible_callers() {
     refused_clean(&fx, &c.master, &r, "master 자기 좌석의 창");
 }
 
+/// TICKET=cysr1130-rust-1230 — 뒤의 동작까지 허락하는 창: 마스터의 `--operator` 는 허락이 될 수 있는 키를 못 넣는다(전에는 카드만 막고 이 길은 열려 있었다).
+/// 거부하는 키 · 한 번만 허락하는 같은 꼴의 창 · 바깥 셸의 사람 · 앱에서 누른 사람의 키는 전처럼 들어간다.
+#[test]
+fn r5_operator_cannot_grant_a_window_that_also_allows_later_actions() {
+    const ONCE: &str = include_str!("testdata/claude_2_1_357_auto_check_then_permission_120x40.txt");
+    let standing = ONCE.replace(
+        "Auto mode can't check actions in this session, so this one needs your approval",
+        "An earlier request got no answer, so this one needs your approval. If you allow it, later actions won't\n need your approval for this reason.",
+    );
+    assert_ne!(standing, ONCE);
+    let on_yes = |w: &str| w.replace(" ❯ No\n   Yes\n", "   No\n ❯ Yes\n");
+    let numbered = |w: &str| w.replace(" ❯ No\n   Yes\n", " ❯ 1. Yes\n   2. No, and tell Claude what to do differently\n");
+    let show = |s: &Surface, w: &str| {
+        let row = w.lines().collect::<Vec<_>>().iter().rposition(|l| l.trim_start().starts_with('❯')).expect("고른 줄") + 1;
+        paint_at(s, w, Some((row as u16, 2)));
+    };
+    // 명령 글에 「2. No」 가 섞이고 진짜 둘째 선택지는 번호가 안 읽히는 창 — 번호 2 는 거부가 아니다(앞 판은 「2. No」 하나만 보고 통과시켰다).
+    let quoted = |w: &str| {
+        w.replace("\n Do you want to proceed?", "\n 2. No\n\n Do you want to proceed?").replace(" ❯ No\n   Yes\n", " ❯ 1. Yes\n   Yes, always\n")
+    };
+    let three = |w: &str| w.replace(" ❯ No\n   Yes\n", " ❯ 1. Yes\n   2. Yes, always\n   3. No\n");
+    let fx = fx("r5standing");
+    let _c = cast(&fx);
+    let tok = fx.token();
+    let t = fx.seat("worker-1", "claude", T);
+    let passed = [
+        ("거부 · Esc", M, standing.clone(), "Escape", &b"\x1b"[..]),
+        ("거부 · No 를 고른 Return", M, standing.clone(), "Return", b"\r"),
+        ("거부 · No 의 번호", M, numbered(&standing), "2", b"2"),
+        ("거부 · 선택지가 셋인 창의 No 번호", M, three(&standing), "3", b"3"),
+        ("한 번만 허락하는 창", M, on_yes(ONCE), "Return", b"\r"),
+        ("한 번만 허락하는 창 · 번호", M, numbered(ONCE), "1", b"1"),
+        ("바깥 셸의 사람", OUT, on_yes(&standing), "Return", b"\r"),
+    ];
+    for (what, pid, window, key, want) in &passed {
+        show(&t, window);
+        let r = fx.answer(*pid, &t, key, &tok);
+        assert_eq!(r["ok"], json!(true), "{what}: {r}");
+        assert_eq!(fx.bytes(&t), *want, "{what}");
+    }
+    for (what, pid, window, key) in [
+        ("master · Yes 를 고른 Return", M, on_yes(&standing), "Return"),
+        ("cso · Yes 를 고른 Return", C, on_yes(&standing), "Return"),
+        ("별칭 C-m", M, on_yes(&standing), "C-m"),
+        ("번호 1", M, numbered(&standing), "1"),
+        ("명령 글에 섞인 2. No", M, quoted(&standing), "2"),
+        ("셋 가운데 둘째", M, three(&standing), "2"),
+        ("선택 옮기기", M, standing.clone(), "Down"),
+        ("뜻을 모르는 키", M, standing.clone(), "Tab"),
+    ] {
+        show(&t, &window);
+        let r = fx.answer(pid, &t, key, &tok);
+        refused_clean(&fx, &t, &r, what);
+        let msg = r["error"]["message"].as_str().unwrap_or("").to_string();
+        assert!(msg.contains("대신 허락하지 말고") && !msg.contains("--operator"), "{what}: {msg}");
+    }
+    let whys: Vec<Value> = fx.events("approval_gate.refused").iter().map(|e| e["payload"]["reason"].clone()).collect();
+    assert_eq!(whys, vec![json!("standing_allow"); 8]);
+    // 사용자가 앱에서 누른 키.
+    show(&t, &on_yes(&standing));
+    let r = fx.text(OUT, &t, "\r", json!({"human": true}));
+    assert_eq!(r["ok"], json!(true), "사람의 키를 막았다: {r}");
+    assert_eq!(fx.bytes(&t), b"\r");
+}
+
 /// 사람이 방금 자판을 썼으면 `--operator` 도 거절 · 큐로 가지 않는다.
 #[test]
 fn r5_operator_yields_to_a_human_who_just_typed_without_queueing() {

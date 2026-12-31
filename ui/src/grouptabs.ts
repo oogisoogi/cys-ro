@@ -191,6 +191,21 @@ export function gridColumns(n: number, areaW: number, areaH: number, minW: numbe
   }
   return best;
 }
+/** (1.1.30 S1 · TICKET=cysr1130-vendpack-1230) 좁은 창 접기 — 묶음이 하나라 탭이 없는 화면에서, 한 칸이 이 글자 수 아래로 내려갈 때만 아래 줄로 접는다.
+ *  44 = 데몬이 화면을 읽는 시험 견본의 가장 좁은 폭(src/bin/cysd/testdata 의 …_44x24). 탭 화면의 바닥(GRID_MIN_COLS 40)은 바꾸지 않는다. */
+export const NARROW_MIN_COLS = 44;
+export const NARROW_FOLD_KEY = "cys-narrow-fold";
+/** 기본 켜짐 — "0" 일 때만 끈다(꺼지면 1.1.29 처럼 언제나 한 줄). */
+export function narrowFoldOn(raw: string | null): boolean {
+  return raw !== "0";
+}
+/** 한 줄에 둘 좌석 수 — 44칸이 되면 n(그대로) · 모자라면 gridColumns 의 고른 격자 · 재료를 못 쟀으면 n(그대로).
+ *  padW 는 잴 때 한 칸 미만의 자투리가 섞인다 → 그만큼 너그럽게 봐서 44칸인 창을 접지 않는다(43칸짜리 하나가 남을 수 있음). */
+export function narrowColumns(n: number, areaW: number, areaH: number, cellW: number, padW: number, minH: number): number {
+  if (n <= 1 || !(areaW > 0 && areaH > 0 && cellW > 0 && minH > 0)) return n;
+  if (areaW / n >= (NARROW_MIN_COLS - 1) * cellW + padW) return n;
+  return gridColumns(n, areaW, areaH, NARROW_MIN_COLS * cellW + padW, minH);
+}
 const evenSplit = (nodes: LayoutNode[], dir: "row" | "col"): LayoutNode => {
   let acc = nodes[nodes.length - 1];
   for (let i = nodes.length - 2; i >= 0; i--) acc = { type: "split", dir, ratio: 1 / (nodes.length - i), a: nodes[i], b: acc };

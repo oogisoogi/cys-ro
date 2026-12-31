@@ -130,6 +130,7 @@ describe("B-230 ① render() — 다시 붙인 뒤 보이는 pane 마다 resyncV
       restoreKeyboardAfterRender: () => {}, // (codex 2R #4) 다시 붙인 뒤 포커스 되돌림 — 이 검체의 축과 무관
       paneTitleEditing: () => false, renderHeld: "no", viewByUser: false, // (codex 3R blocking 1) 좌석 이름 편집 중 render 미룸 — 이 검체의 축과 무관
       tabPillarMemo: null, gridCell: null, recomputeTabPillar: () => {}, // (2b-3) 기둥 몫 재측정 — 이 검체의 축과 무관
+      narrowNow: "", lastNarrow: new Map(), recheckNarrow: () => {}, // (1.1.30 S1) 좁은 창 접기 — 이 검체의 축과 무관
       nodeShown: () => true,
       holeShownFor: () => new Set(),
       // ★1.1.11 편입: 우리 판 render() 는 루트 직계의 인라인 flex 를 지운다(top.style.flex = "" · v116-ui-close X-1) — 대역 노드에 style 칸을 둔다.

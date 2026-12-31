@@ -300,6 +300,16 @@ jobs:
           }
           Write-Host "VERSIONINFO 게이트 통과: 3종 전부 수치 버전 == $expected"
 
+      # ★(1.1.30 N12 · TICKET=cysr1130-vendpack-1230) 주 스레드 스택 8MiB 가 세 산출물에 정말 실렸는가 + 데몬이 기본 스택으로 켜지는가(--version).
+      #   데몬의 실제 첫 켜기는 바로 아래 「자기완결 검증」 뒤 설치 단계들이 named pipe 응답으로 잰다.
+      - name: 윈도우 스택 예약 게이트 (cys·cysd·cys-app ≥ 8MiB)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/win_stack_reserve.py --self-test
+          python scripts/win_stack_reserve.py src-tauri/binaries/cys-x86_64-pc-windows-msvc.exe src-tauri/binaries/cysd-x86_64-pc-windows-msvc.exe target/release/cys-app.exe
+          src-tauri/binaries/cysd-x86_64-pc-windows-msvc.exe --version
+
       - name: 자기완결 검증 (silent install → 동봉 bash·python3 실행)
         shell: pwsh
         run: |

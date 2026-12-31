@@ -1193,6 +1193,20 @@ jobs:
           set -euo pipefail
           cd ui && bun test
 
+      # ★(1.1.30 N7 · TICKET=cysr1130-vendpack-1230) 데몬은 부른 프로그램의 부모 사슬로 좌석을 찾는다. 원작자는 Git Bash 의 timeout.exe 가 그 사슬을
+      #   끊는다고 적었고(0.15.9 · 0.15.10), 우리 훅도 같은 timeout 으로 감싼다. 진짜 Git Bash · 진짜 .exe 로 재는 자리는 여기뿐이다.
+      #   끊김이면 붉다(차단). 「기록」 두 줄(timeout 프로그램 / 셸 감시)이 고칠 방향을 말한다 — 셸 감시만 이어지면 그 두 호출을 셸 감시로 보낸다.
+      - name: 훅이 부른 cys 의 부모 사슬이 좌석까지 이어지는가 (Windows Git Bash · 진짜 timeout.exe)
+        shell: bash
+        timeout-minutes: 5
+        run: python cysjavis-pack/bin/tests/test_hook_caller_chain.py
+
+      # ★(1.1.30 N8 · 같은 티켓) 큰 지우기 막이 — 집 폴더 표기(C:\Users · /c/Users · ~)가 윈도우에서도 같은 자리로 읽히는가. 어떤 rm 도 실행하지 않는다.
+      - name: 큰 지우기 막이 (Windows 경로 표기 · 글자만 넣음)
+        shell: bash
+        timeout-minutes: 5
+        run: python cysjavis-pack/bin/tests/test_big_delete_gate.py
+
       - name: 결과 업로드 (기계 판독 JSON)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4

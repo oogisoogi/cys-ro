@@ -289,8 +289,8 @@ describe("호출부 핀 — 복원·3초 틱·탭 화면", () => {
     const next = main.slice(at, at + 400);
     expect(next).toContain("migrateCsoSeatWs(w)) layoutChanged = true;");
   });
-  it("탭 화면의 고정 기둥 판정 2곳(탭 머리 줄 · 보기 트리 격자) = pillarSids(model.fixed)", () => {
-    expect((main.match(/pillarSids\(model\.fixed\)/g) || []).length).toBe(2);
+  it("고정 기둥 판정 3곳(탭 머리 줄 · 보기 트리 격자 · 1.1.30 좁은 창 접기) = pillarSids(model.fixed)", () => {
+    expect((main.match(/pillarSids\(model\.fixed\)/g) || []).length).toBe(3);
     expect(main.includes("model.fixed.filter((r) => !r.named).map((r) => r.sid)")).toBe(false);
     expect(main.includes("model.fixed.filter((x) => !x.named).map((x) => x.sid)")).toBe(false);
   });

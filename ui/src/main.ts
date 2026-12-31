@@ -342,7 +342,7 @@ import { SurfaceListTransport, type ListArrival } from "./surfacelist"; // ★F-
 import { approvalAsks, approvalSeatKeys, blockedPillText, buildSeatRows, namedSeatInputs, seatApprovalItems, seatDot, seatInputOf, stateAgeSecs, type SeatInput } from "./seatrows"; // (tabs-sidebar 조각1) 좌석 줄 판정·묶음
 import { approveBadge } from "./statusboard"; // (1122 E#7) 부서 탭 승인 배지 — 따로 한 줄(③ ui-main 의 peek import 줄과 겹치지 않게)
 import { paintSeatRows, pruneSeatHosts, seatHost, setSeatSelection } from "./seatrowsdom"; // (tabs-sidebar 조각1) 좌석 줄 그리기
-import { fixedColumnSplit, GRID_MIN_COLS, GRID_MIN_ROWS, gridColumns, gridView, GROUP_TABS_KEY, groupTabsOn, normalizeTabState, pillarSids, reconcileTabs, tabPillarShare, viewTree, zoomKeyOf, type TabState, type TabView } from "./grouptabs";
+import { fixedColumnSplit, GRID_MIN_COLS, GRID_MIN_ROWS, gridColumns, gridView, GROUP_TABS_KEY, groupTabsOn, NARROW_FOLD_KEY, narrowColumns, narrowFoldOn, normalizeTabState, pillarSids, reconcileTabs, tabPillarShare, viewTree, zoomKeyOf, type TabState, type TabView } from "./grouptabs";
 import { buildTabBar } from "./tabbar";
 import { cleanGroupName, effectiveGroup, forgetSeatGroup, parseSeatGroups, SEAT_GROUP_KEY, syncSeatGroupsFromList, uniqueKeys, type SeatGroups } from "./seatgroup"; // (tabs-sidebar 2d) 옮긴 묶음 기록 // (tabs-sidebar 2b) 탭 머리 줄 // (tabs-sidebar 조각2) 묶음 탭 판정
 import type { SeatRowsModel } from "./seatrows";
@@ -2175,6 +2175,7 @@ function currentTabPillarShare(): number {
 }
 // 창 크기·글자 크기가 바뀌면 탭 화면이 떠 있는 동안만 다시 그린다(기둥 열 수·격자 칸 수를 다시 잼) — 탭 화면이 아니면 아무것도 안 한다(노브 끔 = 1.1.14 그대로).
 function recomputeTabPillar(): void {
+  recheckNarrow();
   if (dividerDragActive || lastTabPillarShare === null) return;
   const ws = workspaces[activeWs];
   if (!ws || !(lastTabView.get(ws.id)?.hidden.length)) return;
@@ -4998,7 +4999,9 @@ function render() {
   for (const rt of panes.values()) rt.el.remove();
   root.innerHTML = "";
   const ws = current();
+  narrowNow = "";
   const tree = ws ? wsViewTree(ws) : null; // (tabs-sidebar 조각2) 묶음 탭 = ws.tree 에서 숨길 좌석을 뺀 보기 트리(숨김 0 이면 ws.tree 그대로)
+  if (ws) lastNarrow.set(ws.id, narrowNow); // (1.1.30 S1) 이번에 그린 모양
   if (tree) {
     const top = renderNode(tree);
     // ★(v116-ui-close · X-1) 루트 직계는 스타일시트(#root > * {flex:1})가 폭을 정한다. 그런데 pane 요소는
@@ -5029,6 +5032,7 @@ function render() {
     // (2b-3) 탭 화면 기둥 몫을 글꼴 폭 추정으로 정했으면 방금 맞춘 실제 칸(gridCell)으로 한 번만 다시 그린다 — 첫 탭 클릭에 크기 재전송이 몰리지 않게.
     //   gridCell 이 있을 때만(다음 계산이 실측이 되어 표지가 서므로 되풀이 없음).
     if (tabPillarMemo && !tabPillarMemo.measured && gridCell) recomputeTabPillar();
+    else recheckNarrow(); // (1.1.30 S1) 첫 그림은 글꼴 폭 추정으로 정했다 — 실제 칸으로 달라질 때만 한 번 더
   });
   saveLayout();
 }
@@ -5237,6 +5241,7 @@ function attachDividerDrag(
         const rt = panes.get(paneKey(sid, current()?.socket));
         if (rt) fitPane(rt);
       }
+      setTimeout(recheckNarrow, 0); // (1.1.30 S1) 마스터 폭을 끌어 오른쪽 칸 수가 달라졌으면 — 끈 폭이 저장된 뒤에
     };
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", up);
@@ -5644,7 +5649,11 @@ function tabPick(ws: Workspace): (key: string) => void {
 function mountTabBar(ws: Workspace, tree: Node, top: HTMLElement): void {
   const v = lastTabView.get(ws.id);
   const model = seatModels.get(ws.id);
-  if (!v || !model || v.tabs.length === 0) return;
+  if (!v || !model) return;
+  if (v.tabs.length === 0) {
+    if (v.zoom === null) keepPillarDrag(ws, tree, top); // (1.1.30 S1) 접힌 화면도 같은 되쓰기
+    return;
+  }
   const fixed = pillarSids(model.fixed); // (cysr-1122-cso-seat) 고정 기둥 = master 계열만 · cso 는 오른쪽 영역 맨 끝 칸
   const split = fixedColumnSplit(tree, fixed);
   const right = split ? (top.lastElementChild as HTMLElement | null) : top;
@@ -5656,6 +5665,11 @@ function mountTabBar(ws: Workspace, tree: Node, top: HTMLElement): void {
   right.style.flex = "1 1 0%";
   const bar = buildTabBar(v.tabs, model, v.zoom === null ? v.active : null, tabPick(ws), tabDisplayActive(v));
   area.append(bar, right);
+  keepPillarDrag(ws, tree, top);
+}
+// 보기 트리의 고정 기둥 경계를 끌면 그 폭을 ws.tree 에 되쓴다 — 보기 트리는 파생이라 되쓰지 않으면 다음 그림에 끈 폭이 사라진다.
+function keepPillarDrag(ws: Workspace, tree: Node, top: HTMLElement): void {
+  const split = fixedColumnSplit(tree, pillarSids(seatModels.get(ws.id)?.fixed ?? []));
   if (split && tree !== ws.tree && tree.type === "split" && ws.tree?.type === "split") {
     const div = top.querySelector(":scope > .divider");
     const src = ws.tree;
@@ -5759,7 +5773,8 @@ function wsViewTree(ws: Workspace): Node | null {
   ws.tabs = r.state;
   lastTabView.set(ws.id, r.view);
   lastTabViewSig.set(ws.id, tabViewSig(r.view));
-  if (r.view.hidden.length === 0) return ws.tree; // 탭 없음(묶음 1개 · 노브 끔) = 지금 화면 그대로(설계 §8)
+  // 탭 없음(묶음 1개 · 노브 끔) = 지금 화면 그대로(설계 §8) · 단 한 칸이 44칸 아래로 내려가면 아래 줄로 접어 보인다(1.1.30 S1 · 저장된 배치는 그대로).
+  if (r.view.hidden.length === 0) return narrowView(ws, model);
   // (2b-3) 탭 화면의 고정 기둥 = 64~96열 규칙(사람이 끈 폭이 있으면 그 폭 — autoArrange 가 leftAuto 표지 없는 몫을 지킨다).
   lastTabPillarShare = currentTabPillarShare();
   const vt = viewTree(ws.tree, arrangeRolesBySocket.get(ws.socket ?? ""), r.view.hidden, lastTabPillarShare) as Node | null;
@@ -5768,9 +5783,45 @@ function wsViewTree(ws: Workspace): Node | null {
   const g = gridArea(vt, fixed);
   return gridView(vt, fixed, (n) => gridColumns(n, g.w, g.h, g.minW, g.minH)) as Node | null;
 }
+// (1.1.30 S1 · TICKET=cysr1130-vendpack-1230) 좁은 창 접기 — 탭이 없는 화면의 보이는 모양만 바꾼다(ws.tree · 저장 배치 무변경).
+//   한 번 정한 줄 수는 재료(창 크기·글자·마스터 폭·좌석 수)가 같으면 그대로 쓴다 — 그림마다 다시 재면 칸 여백의 자투리 때문에 경계에서 흔들린다.
+const narrowMemo = new Map<number, { key: string; cols: number; measured: boolean }>();
+const lastNarrow = new Map<number, string>(); // 마지막으로 **그린** 모양(render 만 적는다 — 묻기만 하는 wsViewTree 호출이 덮지 않게)
+let narrowNow = ""; // 방금 정한 모양 — "" = 접지 않음 · "9/3" = 아홉 칸을 셋씩
+function narrowView(ws: Workspace, model: SeatRowsModel): Node | null {
+  narrowNow = "";
+  let view = ws.tree;
+  if (!groupTabs || !narrowFoldOn(localStorage.getItem(NARROW_FOLD_KEY))) narrowMemo.delete(ws.id);
+  else {
+    const fixed = pillarSids(model.fixed);
+    const g = gridArea(ws.tree, fixed);
+    view = gridView(ws.tree, fixed, (n) => {
+      const key = [Math.round(g.w), Math.round(g.h), fontSize, fontFace ?? "", n].join("|");
+      let m = narrowMemo.get(ws.id);
+      if (!m || m.key !== key || (!m.measured && gridCell)) {
+        m = { key, cols: narrowColumns(n, g.w, g.h, g.cw, g.padW, g.minH), measured: gridCell !== null };
+        narrowMemo.set(ws.id, m);
+      }
+      narrowNow = m.cols < n ? `${n}/${m.cols}` : "";
+      return m.cols;
+    }) as Node | null;
+  }
+  return view;
+}
+// 창·글자 크기나 마스터 폭이 바뀐 뒤 — 한 줄에 둘 수가 달라졌을 때만 다시 그린다(그대로면 아무것도 안 함).
+function recheckNarrow(): void {
+  const ws = current();
+  const model = ws && seatModels.get(ws.id);
+  if (!ws || !model || dividerDragActive || !lastNarrow.has(ws.id) || lastTabView.get(ws.id)?.hidden.length !== 0) return;
+  narrowView(ws, model);
+  if (narrowNow !== lastNarrow.get(ws.id)) render();
+}
 // 격자 재료 — 오른쪽 영역 가로·세로(px) · 칸 최소 폭(40열)·높이(12줄) px. ★render() 는 그리기 전에 창을 모두 떼므로 여기서는 잴 수 없다 —
 //   fitPane 이 맞출 때 기억한 글자 칸(gridCell)을 쓰고, 아직 없으면 글꼴로 잰 폭 · 높이 = 글자 크기 × 1.25 · 창 테두리 근사(첫 그림 1회).
 let gridCell: { cw: number; ch: number; padW: number; padH: number } | null = null;
+// (1.1.30 S1) 칸 여백에는 그 창 폭의 자투리(글자 한 칸 미만)가 섞인다 — 좌석마다 달라서 그대로 쓰면 같은 창 폭도 거쳐 온 길에 따라 접히거나 펴진다.
+//   같은 글자 칸에서 본 가장 작은 여백을 쓴다(값이 한 방향으로만 가서 문턱이 오가지 않는다).
+let narrowPad: { cw: number; padW: number } | null = null;
 function noteGridCell(rt: PaneRuntime): void {
   const sr = (rt.termHost.querySelector(".xterm-screen") as HTMLElement | null)?.getBoundingClientRect();
   const pr = rt.el.getBoundingClientRect();
@@ -5779,8 +5830,10 @@ function noteGridCell(rt: PaneRuntime): void {
   //   다음 그림의 격자가 한 번 2열로 틀어졌다(2786 좌석 3) — 여백이 200px 이상이면 기억하지 않는다(measuredPaneMetrics 와 같은 가드).
   if (pr.width - sr.width >= 200 || pr.height - sr.height >= 200) return;
   gridCell = { cw: sr.width / rt.term.cols, ch: sr.height / rt.term.rows, padW: pr.width - sr.width, padH: pr.height - sr.height };
+  const same = narrowPad !== null && Math.abs(narrowPad.cw - gridCell.cw) < 0.05;
+  narrowPad = { cw: gridCell.cw, padW: same ? Math.min(narrowPad!.padW, gridCell.padW) : gridCell.padW };
 }
-function gridArea(vt: Node | null, fixed: number[]): { w: number; h: number; minW: number; minH: number } {
+function gridArea(vt: Node | null, fixed: number[]): { w: number; h: number; minW: number; minH: number; cw: number; padW: number } {
   const r = root.getBoundingClientRect();
   const w = vt && vt.type === "split" && fixedColumnSplit(vt, fixed) ? r.width * (1 - (vt.ratio ?? 0.5)) : r.width;
   let c = gridCell;
@@ -5796,7 +5849,7 @@ function gridArea(vt: Node | null, fixed: number[]): { w: number; h: number; min
       c = null;
     }
   }
-  return c ? { w, h: r.height, minW: GRID_MIN_COLS * c.cw + c.padW, minH: GRID_MIN_ROWS * c.ch + c.padH } : { w, h: r.height, minW: 0, minH: 0 };
+  return c ? { w, h: r.height, minW: GRID_MIN_COLS * c.cw + c.padW, minH: GRID_MIN_ROWS * c.ch + c.padH, cw: c.cw, padW: gridCell && narrowPad ? narrowPad.padW : c.padW } : { w, h: r.height, minW: 0, minH: 0, cw: 0, padW: 0 };
 }
 // 좌석 줄을 누르면 = 그 부서로 전환 + 그 좌석 포커스(조각2 에서 「그 좌석만 넓게」로 확장).
 function pickSeat(ws: Workspace, sid: number): void {

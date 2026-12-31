@@ -174,6 +174,41 @@ describe("F6 — 대화 화면에서 연 컨트롤 센터의 「이동」 은 �
   });
 });
 
+describe("1.1.30 G4 — 대화 화면의 파일 목록 메뉴가 안 보이는 좌석 입력줄에 글을 넣지 않는다(TICKET=cysr1130-join2-1231)", () => {
+  const world = (view: string, peek = false) => {
+    const sent: string[] = [], said: string[] = [], items: Any[] = [];
+    const rt: Any = { sid: 3, socket: "/t/base", peek, el: { classList: { add: () => {}, remove: () => {} } }, titleEl: { textContent: "마스터" } };
+    const cw = { id: 1, socket: "/t/base", tree: { type: "pane", sid: 3 } };
+    const f = load(["ftContextMenu", "injectRawToPane", "paneShownNow", "visibleSids"], {
+      viewsBoot: { registry: { current: view } }, current: () => cw, panes: new Map([[paneKey(3, "/t/base"), rt]]), paneKey, seatModels: new Map(), collectSids: sids, focusedSid: 3,
+      seatVisible: () => true, shellQuote: (p: string) => `'${p}'`, navigator: { userAgent: "Mac" }, setTimeout: () => 0, invoke: async (c: string, a: Any) => void (c === "send_input" && sent.push(a.data)),
+      injectPathsToPane: (r: Any, p: string[]) => f.injectRawToPane(r, p.join(" ")), showCtxMenu: (_x: number, _y: number, m: Any[]) => void items.push(...m), toast: (_k: string, name: string, detail: string) => void said.push(`${name}: ${detail}`),
+    });
+    f.ftContextMenu({ clientX: 0, clientY: 0 }, "/w/폴더", true);
+    const pick = async (s: string) => { items.find((i) => i.label.includes(s)).action(); await flush(); };
+    return { sent, said, pick, f, cw };
+  };
+  test("대화 화면 = 경로 · cd 어느 쪽도 넣지 않고 까닭을 말한다 · 작업 화면 = 종전대로 넣는다", async () => {
+    const c = world("chat");
+    await c.pick("경로 삽입");
+    await c.pick("cd 텍스트 삽입");
+    expect(c.sent).toEqual([]);
+    expect(c.said.length).toBe(2);
+    for (const s of c.said) expect(s).toMatch(/^삽입 안 함: .*대화 화면.*작업 화면/);
+    const w = world("work");
+    await w.pick("경로 삽입");
+    await w.pick("cd 텍스트 삽입");
+    expect(w.sent).toEqual(["/w/폴더", "cd '/w/폴더'"]);
+    expect(w.said.every((s) => s.startsWith("경로 삽입됨"))).toBe(true);
+  });
+  test("보기 칸의 까닭은 그대로 먼저 말하고 · 닫기와 나누기가 쓰는 보이는 좌석 셈은 대화 화면에서도 안 바뀐다", async () => {
+    const p = world("chat", true);
+    await p.pick("경로 삽입");
+    expect([p.sent.length, p.said[0].includes("읽기 전용")]).toEqual([0, true]);
+    expect(p.f.visibleSids(p.cw)).toEqual([3]);
+  });
+});
+
 describe("F6 — 저절로 열린 승인 창이 덮은 대화 입력칸에서 글이 나가지 않는다", () => {
   test("방치 경보 = 대화 화면 안의 칸이면 자판을 뗌 · 그 밖의 칸(피드백 창 등)은 그대로", () => {
     for (const inside of [true, false]) {

@@ -8097,6 +8097,8 @@ async function injectRawToPane(rt: PaneRuntime, data: string) {
     notePeekDrop("inject");
     return toast("watchdog", "삽입 안 함", "그 좌석은 지금 대화 화면에서 읽기 전용으로 보고 있어요 — 작업 화면에서 다시 넣어 주세요.");
   }
+  // (1.1.30 · TICKET=cysr1130-join2-1231 G4) 대화 화면 = 작업 화면이 통째로 숨음 — 아래 판정은 탭으로 숨긴 것만 본다(닫기·나누기도 쓰는 셈이라 여기서 따로 본다).
+  if (viewsBoot?.registry.current === "chat") return toast("watchdog", "삽입 안 함", "지금은 대화 화면이라 그 좌석이 안 보여서 넣지 않았어요 — 작업 화면으로 바꾼 뒤 다시 넣어 주세요.");
   if (!paneShownNow(rt)) return toast("watchdog", "삽입 안 함", "그 좌석이 화면에 없어서 넣지 않았어요 — 좌석이 보일 때 다시 해 주세요.");
   try {
     await invoke("send_input", { socket: rt.socket, surfaceId: rt.sid, data, machineOrigin: true });

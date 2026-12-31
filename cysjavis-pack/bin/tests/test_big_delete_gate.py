@@ -24,7 +24,8 @@ GATE = os.path.join(os.path.dirname(os.path.dirname(SELF)), "hooks", "role-capab
 TOP = os.path.realpath(tempfile.mkdtemp(prefix="cys-bigdel-"))
 HOME = os.path.join(TOP, "users", "kim")
 WORK = os.path.join(HOME, "work", "app")
-for d in (".cache/uv", ".npm/_cacache", ".cargo/registry", ".rustup", ".codex", "Library/Caches/x", "work/app/build"):
+for d in (".cache/uv", ".npm/_cacache", ".cargo/registry", ".rustup", ".codex", "Library/Caches/x", "work/app/build",
+          ".cys/pack", ".claude/projects"):
     os.makedirs(os.path.join(HOME, *d.split("/")))
 
 # (이름, 역할, 명령) — 거절해야 하는 것
@@ -49,6 +50,15 @@ DENY = [
     ("따옴표 안의 ${HOME}", "worker", 'rm -rf "${HOME}/.cache"'),
     ("따옴표 안의 빈 ${변수}", "worker", 'rm -rf "${NEVER_SET_BIGDEL}"/*'),
     ("감싼 명령", "worker", "sudo rm -r --force ~/.cache"),
+    ("대화와 기억(~/.claude)", "worker", "rm -rf ~/.claude"),
+    ("팩과 기억(~/.cys) 안의 것 전부", "master", "rm -rf ~/.cys/*"),
+    ("제거 안내의 명령을 좌석이 대신 침", "master", "rm -rf ~/.cys ~/.local/state/cys"),
+    ("비면 멈추는 꼴 ${HOME:?}", "worker", 'rm -rf "${HOME:?}/.cache"'),
+    ("비면 멈추는 꼴 · 따옴표 없음", "worker", "rm -rf ${HOME:?}/.npm"),
+    ("비면 멈추는 꼴 · 까닭 글", "worker", 'rm -rf "${HOME:?집 폴더가 비었음}/.cache"'),
+    ("비면 멈추는 꼴 · 정한 변수", "worker", 'D=~/.cache; rm -rf "${D:?}"'),
+    ("비면 멈추는 꼴 · 쌍점 없음", "worker", 'rm -rf "${HOME?}/.claude"'),
+    ("비면 멈추는 꼴 · 셸 안의 셸", "worker", """bash -c 'rm -rf "${HOME:?}/.cache"'"""),
 ]
 # 통과해야 하는 것
 PASS_ = [
@@ -73,6 +83,14 @@ PASS_ = [
     ("셸 안의 셸에서 따옴표 안의 별표", "worker", """bash -c 'rm -rf "$HOME/.cache/*"'"""),
     ("홑따옴표 안의 ${HOME} = 글자 그대로", "worker", "rm -rf '${HOME}/.cache'"),
     ("이름이 ~ 인 폴더", "worker", "rm -rf './~'"),
+    ("제거 안내 그대로 · 사람의 창", "", "rm -rf ~/.cys ~/.local/state/cys"),
+    ("~/.claude 안의 폴더 하나", "worker", "rm -rf ~/.claude/projects/old"),
+    ("~/.cys 안의 폴더 하나", "worker", "rm -rf ~/.cys/pack/round/tmp"),
+    ("이름이 비슷한 폴더", "worker", "rm -rf ~/.claude-backup ~/.cys-old"),
+    ("비면 멈추는 꼴 · 빈 변수(셸이 멈춤)", "worker", 'S=""; rm -rf "${S:?}"/*'),
+    ("비면 멈추는 꼴 · 정한 적 없는 변수(셸이 멈춤)", "worker", 'rm -rf "${NEVER_SET_BIGDEL:?}"/*'),
+    ("비면 멈추는 꼴 · 캐시 안의 폴더 하나", "worker", 'rm -rf "${HOME:?}/.cache/uv"'),
+    ("홑따옴표 안의 ${HOME:?} = 글자 그대로", "worker", "rm -rf '${HOME:?}/.cache'"),
 ]
 
 

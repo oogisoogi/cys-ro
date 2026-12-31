@@ -3579,13 +3579,13 @@ def emit_deny(reason):
 
 
 # ── 큰 지우기 막이(1.1.30 N8 · TICKET=cysr1130-vendpack-1230) ─────────────────────────────────────
-#   역할이 있는 좌석이 `rm -r` 로 **집 폴더 통째 · 디스크 뿌리 · 공용 캐시 통째**를 지우려 하면 묻지 않고 거절한다.
+#   역할이 있는 좌석이 `rm -r` 로 **집 폴더 통째 · 디스크 뿌리 · 공용 캐시 통째 · 대화와 기억이 든 폴더(`~/.cys` · `~/.claude`) 통째**를 지우려 하면 묻지 않고 거절한다.
 #   그 안의 폴더 하나는 막지 않는다(`~/.cache/uv` 통과). 해석하지 못한 명령은 통과한다 — 이 층은 실수를 막는 것이지
 #   악의를 막는 벽이 아니다. 못 보는 것: 따옴표로 담은 별표를 뒤에서 펼치는 변수(zsh 는 안 펼침) · 스크립트 파일 안의 명령 · `find -delete` · 다른 언어의 지우기 · 다른 컴퓨터(ssh).
 #   비용: `rm` 이라는 낱말이 없는 호출은 정규식 한 번으로 끝난다.
 BD_CACHES = (".cache", ".cargo", ".rustup", ".npm", ".codex", "Library/Caches")
+BD_MEMORY = (".cys", ".claude")     # 제거 안내(docs/INSTALL.md)의 `rm -rf ~/.cys …` 는 사람이 자기 창에서 치는 명령(INST-DENY-03) — 역할 없는 창은 이 훅이 보지 않는다
 BD_WORD = re.compile(r"\brm\b")
-BD_VAR = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
 BD_ALL_NAMES = ("*", ".*", "**", ".[!.]*", ".[^.]*", ".??*", "{*,.*}", "{.*,*}")   # 「안의 것 전부」 를 뜻하는 마지막 칸
 BD_KEYWORDS = {"then", "do", "else", "elif", "if", "while", "until", "!", "{", "export", "local", "readonly"}
 BD_MAX_WORDS = 64                                                                  # 펼친 낱말 수 상한(넘으면 앞쪽만 본다)
@@ -3594,13 +3594,16 @@ BD_MAX_WORDS = 64                                                               
 # 따옴표나 역슬래시로 막힌 `*?[{}` 는 글자 그대로다 — 펼치는 것과 섞이지 않게 표식으로 바꿔 두고, 자리를 볼 때와 안쪽 셸에 넘길 때 되돌린다.
 BD_LIT = {c: chr(0xE0B0 + i) for i, c in enumerate("*?[{}")}
 BD_UNLIT = {ord(v): k for k, v in BD_LIT.items()}
+# `$이름` · `${이름}` · `${이름:?까닭}`(비었으면 셸이 멈추는 꼴 — 비어 있지 않은 값만 지우기에 닿는다)
+BD_STOP = r"(:?[?%s][^${}`]*)?" % BD_LIT["?"]
+BD_VAR = re.compile(r"\$(?:\{([A-Za-z_]\w*)%s\}|([A-Za-z_]\w*))" % BD_STOP)
 
 
 def _bd_mark(command):
     cleaned, mask = scan_shell(command)
     out = "".join(BD_LIT.get(c, c) if m != "u" else c for c, m in zip(cleaned, mask))
     # `"${이름}"` 의 중괄호는 변수 표기다(홑따옴표 안이면 `$` 자체가 뒤에서 글자로 바뀐다)
-    return re.sub(r"\$%s(\w+)%s" % (BD_LIT["{"], BD_LIT["}"]), r"${\1}", out)
+    return re.sub(r"\$%s(\w+)%s%s" % (BD_LIT["{"], BD_STOP, BD_LIT["}"]), lambda m: "${%s%s}" % (m.group(1), m.group(2) or ""), out)
 
 
 def _bd_native(p):
@@ -3640,6 +3643,7 @@ def _bd_guarded():
             continue
         out.append((h, "집 폴더 통째", "your whole home folder"))
         out += [(os.path.join(h, *c.split("/")), "공용 캐시 통째", "a whole shared cache") for c in BD_CACHES]
+        out += [(os.path.join(h, c), "대화와 기억이 든 폴더 통째", "the whole folder that holds conversations and memory") for c in BD_MEMORY]
     return out
 
 
@@ -3651,7 +3655,7 @@ def _bd_braces(w):
 
 
 def _bd_big_delete(command, cur, env, whole=None, depth=0):
-    """거절 사유(집 폴더·뿌리·공용 캐시 통째)를 (자리, 한국어, 영어)로 · 아니면 None. env: 이름 → [값] 또는 None(모름)."""
+    """거절 사유(집 폴더·뿌리·공용 캐시·대화와 기억 통째)를 (자리, 한국어, 영어)로 · 아니면 None. env: 이름 → [값] 또는 None(모름)."""
     whole = whole or command
     prepared, err = cso_prepare(_bd_mark(heredoc_blank(command)[0]))
     tokens = None if err else _tokenize(prepared)
@@ -3674,8 +3678,10 @@ def _bd_big_delete(command, cur, env, whole=None, depth=0):
         out = [""]
         at = 0
         for m in BD_VAR.finditer(tok):
-            vals = value(m.group(1) or m.group(2))
-            if vals is None:
+            vals = value(m.group(1) or m.group(3))
+            if vals and (m.group(2) or "").startswith(":"):
+                vals = [v for v in vals if v]
+            if not vals:
                 return []
             out = [o + tok[at:m.start()] + v for o in out for v in vals][:BD_MAX_WORDS]
             at = m.end()
@@ -3814,9 +3820,9 @@ def big_delete_reason(tool, tool_input, roles, cwd=None):
         return None
     where, ko, en = hit
     return ("[큰 지우기 막이] 이 명령은 %s(%s)를 지웁니다. 되돌릴 수 없어 막았습니다. 지울 폴더 하나의 이름을 끝까지 적어 "
-            "다시 하세요(예: rm -rf ~/.cache/폴더이름). 변수를 썼다면 비어 있지 않은지 먼저 확인하세요.\n"
+            "다시 하세요(예: rm -rf ~/.cache/폴더이름). 변수를 썼다면 비어 있지 않은지 먼저 확인하세요. 꼭 통째로 지워야 하면 사람이 직접 하도록 알리세요.\n"
             "[Large delete blocked] This command would remove %s (%s), and that cannot be undone. Name the one folder to "
-            "delete in full (for example rm -rf ~/.cache/folder-name). If you used a variable, check that it is not empty."
+            "delete in full (for example rm -rf ~/.cache/folder-name). If you used a variable, check that it is not empty. If the whole folder really must go, ask the person to do it themselves."
             % (ko, where, en, where))
 
 

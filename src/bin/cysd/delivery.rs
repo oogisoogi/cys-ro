@@ -473,21 +473,35 @@ pub(crate) fn record_queue_drop(
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d); // 실패는 아래 append 가 같은 사유로 다시 낸다
     }
+    if !save_dropped_text(daemon, surface_id, role, entries, reason, at) {
+        return (false, false);
+    }
+    (true, record_queue_tombstone_rows(daemon, surface_id, entries, reason, at))
+}
+
+/// 본문 사본만(묘비 없음). 못 남기면 알리고 false.
+pub(crate) fn save_dropped_text(
+    daemon: &crate::state::Daemon,
+    surface_id: u64,
+    role: Option<&str>,
+    entries: &[crate::state::QueueEntry],
+    reason: &str,
+    at: f64,
+) -> bool {
     let text_file = crate::dropped_text::path(&daemon.socket_path, role);
     let saved = {
         let _lk = ledger_lock();
         crate::dropped_text::save_locked(&text_file, surface_id, role, entries, reason, at)
     };
-    if let Err(why) = saved {
+    if let Err(why) = &saved {
         daemon.bus.publish(
             "delivery.record_failed",
             "system",
             Some(surface_id),
             json!({"origin": Origin::QueueTombstone.as_str(), "path": text_file.display().to_string(), "error": why}),
         );
-        return (false, false);
     }
-    (true, record_queue_tombstone_rows(daemon, surface_id, entries, reason, at))
+    saved.is_ok()
 }
 
 /// 묘비 줄만(글 남기기 없음) — 위 함수의 뒤 절반이고, 글을 못 남겼어도 어차피 지우는 길(`governance::record_active_drain`)이 따로 부른다.

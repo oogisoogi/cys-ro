@@ -1344,16 +1344,7 @@ fn parked_digest_head_char(c: char) -> Option<char> {
     if c.is_control() || c.is_whitespace() {
         return Some(' ');
     }
-    let invisible_format = matches!(c,
-        '\u{00AD}' | '\u{061C}' | '\u{180E}'
-        | '\u{200B}' | '\u{200E}' | '\u{200F}'
-        | '\u{202A}'..='\u{202E}'
-        | '\u{2060}'..='\u{2064}'
-        | '\u{2066}'..='\u{206F}'
-        | '\u{FEFF}'
-        | '\u{FFF9}'..='\u{FFFB}'
-        | '\u{E0001}' | '\u{E0020}'..='\u{E007F}');
-    if invisible_format { None } else { Some(c) }
+    if crate::dropped_text::invisible(c) { None } else { Some(c) }
 }
 
 /// ★(TICKET=cysr-1122-slowhooks F2) 주차 만기 알림 본문. 알림 항목(`PARKED_EXPIRED_DIGEST_ORIGIN`)은 세지도 나열하지도
@@ -8427,7 +8418,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         // 새 좌석이 그사이 닫히거나 끝났으면 사라진 큐에 넣지 않고 역할 이름으로 주차한다 — 역할은 이미 구 좌석을 떠나
                         // 거기 두면 다음 좌석이 물려받지 못한다.
                         let live = surfaces.get(&s.id).is_some_and(|x| Arc::ptr_eq(x, &s)) && migration_target_live(&s);
-                        let prev_s = surfaces.get(&prev).cloned();
+                        // 그사이 구 좌석이 다른 역할을 받았으면 그 역할과 글은 건드리지 않는다.
+                        let prev_s = surfaces.get(&prev).filter(|p| p.role.lock().unwrap().as_deref() == Some(role_for_announce.as_str())).cloned();
                         if let Some(prev_s) = prev_s.as_ref().filter(|_| !live) {
                             *prev_s.role.lock().unwrap() = None;
                             *prev_s.caps.lock().unwrap() = crate::caps::Caps::for_role(None);
@@ -42208,6 +42200,28 @@ mod ui_caller_tests {
 #[cfg(test)]
 mod queue_45_seat_tests {
     use super::*;
+
+    /// 앞 판은 이름과 Bearer 가 겹치거나 숨은 글자가 끼면 머리글에 비밀값이 남는다.
+    #[test]
+    fn cysr_1131_47_digest_secret_shapes() {
+        use crate::governance::queue_45_tests::fixture;
+        fixture(|d, _| {
+            let tail = " 뒤에 남길 평범한 문장입니다. 확인해 주세요. 천천히 보셔도 됩니다.";
+            let mut bodies = vec![format!("token: Bearer EXAMPLEEXAMPLE01{tail}")];
+            for c in ['\u{00AD}', '\u{061C}', '\u{180E}', '\u{200B}', '\u{2060}', '\u{FEFF}', '\u{FFF9}', '\u{E0020}'] {
+                bodies.push(format!("s{c}k-EXAMPLEEXAMPLE01{tail}"));
+            }
+            for body in bodies {
+                let text = parked_expired_digest_text(7, &[d.next_queue_entry(body.clone(), None, "send")]).unwrap();
+                assert!(!text.contains("EXAMPL"), "{body:?} → {text}");
+                assert!(!crate::dropped_text::scrub(&body).contains("EXAMPL"), "{body:?}");
+            }
+            // 짝: Bearer 가 아닌 첫 낱말만 지우는 규칙과 이음 글자는 그대로다.
+            assert!(crate::dropped_text::scrub("token: abcdef 다음 문장").contains("다음 문장"));
+            let family = "👩\u{200D}💻 화면을 고쳐 주세요. 급하지 않습니다. 천천히 보셔도 됩니다.";
+            assert!(parked_expired_digest_text(7, &[d.next_queue_entry(family.into(), None, "send")]).unwrap().contains("👩\u{200D}💻"));
+        });
+    }
 
     /// 앞 판은 종료된 후임에게 주차분과 만기 안내를 넣고 주차분을 비운다.
     #[test]

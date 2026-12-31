@@ -7625,7 +7625,9 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     // 보존소에 먼저 선 글 다음에 활성 글을 합친다. 인계 확정분은 배달 결판에 맡긴다.
     let mut dropped = owner_dropped;
     let waiting = drain_active_except_inflight(&surface);
-    dropped.extend(take_settled_holds(daemon, &surface));
+    let settled = take_settled_holds(daemon, &surface, role.as_deref());
+    let settled_ids: Vec<String> = settled.iter().map(|e| e.id.clone()).collect();
+    dropped.extend(settled);
     dropped.extend(waiting);
     record_active_drain(daemon, id, role.as_deref(), &dropped, "surface_closed");
     drop(disk);
@@ -7670,6 +7672,10 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     changed |= park_expired_to_restored(daemon, &surface) > 0;
     if changed {
         daemon.persist_queue_state(); // 닫기 한 번에 한 번만, 활성·복원·만료분을 모두 반영한다.
+    }
+    if !settled_ids.is_empty() && daemon.queue_wal_durable() {
+        daemon.write_holds.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, _| !settled_ids.contains(id));
+        daemon.persist_write_holds();
     }
     // 시간이 걸리는 sysinfo refresh·프로세스 킬은 락 밖에서 수행
     let mut sys = System::new();
@@ -15891,16 +15897,20 @@ pub(crate) fn drain_active_except_inflight(
 }
 
 /// 닫는 좌석에 남은 글 가운데 **쓰다 멈춘 채 이미 결판난** 것(`write_holds`)을 꺼낸다. 결판이 끝나 배달 쪽이 다시
-/// 빼 가지 않으므로, 두고 닫으면 대기 파일에서도 사본에서도 빠진다. 아직 쓰는 중인 글은 표지가 없어 그대로 둔다.
-fn take_settled_holds(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>) -> Vec<crate::state::QueueEntry> {
-    let mut q = s.pending_queue.lock().unwrap();
-    let mut holds = daemon.write_holds.lock().unwrap_or_else(|e| e.into_inner());
-    let (held, rest): (Vec<_>, Vec<_>) = q.drain(..).partition(|e| holds.remove(&e.id).is_some());
-    q.extend(rest);
-    drop(holds);
-    drop(q);
-    if !held.is_empty() {
-        daemon.persist_write_holds();
+/// 빼 가지 않으므로, 두고 닫으면 대기 파일에서도 사본에서도 빠진다. 표지는 여기서 지우지 않는다 — 대기 파일에서
+/// 글이 빠진 것을 확정한 뒤에 지운다(앞이면 그 사이 꺼질 때 그 글이 보통 글로 되살아나 다시 써진다).
+/// 아직 쓰는 중인 글(표지 없음)은 결판이 배달 기록을 맡으므로 두고, 본문만 사본에 남긴다 — 좌석이 목록에서 빠져
+/// 결판이 미배달이어도 되돌아갈 곳이 없다.
+fn take_settled_holds(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>, role: Option<&str>) -> Vec<crate::state::QueueEntry> {
+    let (held, writing): (Vec<_>, Vec<_>) = {
+        let mut q = s.pending_queue.lock().unwrap();
+        let holds = daemon.write_holds.lock().unwrap_or_else(|e| e.into_inner());
+        let (held, rest): (Vec<_>, Vec<_>) = q.drain(..).partition(|e| holds.contains_key(&e.id));
+        q.extend(rest.iter().cloned());
+        (held, rest)
+    };
+    if !writing.is_empty() {
+        crate::delivery::save_dropped_text(daemon, s.id, role, &writing, "closed_while_writing", now_epoch());
     }
     held
 }

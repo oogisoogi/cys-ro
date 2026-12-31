@@ -44,6 +44,19 @@ pub(crate) fn scrub_if_secret(text: &str) -> Option<String> {
     masked.then_some(out)
 }
 
+/// 화면에 안 보이는 서식 글자(알림 머리글에서 빼는 것). 이음 글자 U+200C · U+200D 는 철자와 이모지를 이루므로 여기 없다.
+pub(crate) fn invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{061C}' | '\u{180E}'
+        | '\u{200B}' | '\u{200E}' | '\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206F}'
+        | '\u{FEFF}'
+        | '\u{FFF9}'..='\u{FFFB}'
+        | '\u{E0001}' | '\u{E0020}'..='\u{E007F}')
+}
+
 fn scrub_with_status(text: &str) -> (String, bool) {
     static PATS: OnceLock<Vec<regex::Regex>> = OnceLock::new();
     let pats = PATS.get_or_init(|| {
@@ -64,7 +77,8 @@ fn scrub_with_status(text: &str) -> (String, bool) {
         .collect()
     });
     // 보이지 않는 글자로 쪼갠 비밀값도 잡히게 먼저 걷는다(없으면 원문 그대로).
-    let hidden = |c: char| matches!(c, '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}');
+    // 알림이 빼는 글자는 여기서도 빼고 본다 — 목록이 다르면 여기서 놓친 비밀값이 머리글에서 도로 붙는다.
+    let hidden = |c: char| invisible(c) || matches!(c, '\u{200C}' | '\u{200D}' | '\u{2065}');
     let mut out = if text.contains(hidden) { text.replace(hidden, "") } else { text.to_string() };
     let mut masked = false;
     for (i, re) in pats.iter().enumerate() {
@@ -106,7 +120,12 @@ fn mask_named(text: &str, masked: &mut bool) -> String {
 /// 낱말뿐이다(멀쩡한 문장까지 지우지 않게). 글 속에 옮겨 적은 JSON 은 따옴표 앞에 역빗금이 붙는다: 여는 쪽이 `k` 개면 닫는 쪽은 `k` 개이거나 거기에 값 끝의
 /// 역빗금(`2(k+1)` 개씩)이 더 붙은 것이고, 그 밖의 수는 값 안의 따옴표다.
 fn secret_len(value: &str, same_line: bool) -> usize {
-    let word = value.find(char::is_whitespace).unwrap_or(value.len());
+    let mut word = value.find(char::is_whitespace).unwrap_or(value.len());
+    if same_line && value[..word].eq_ignore_ascii_case("bearer") {
+        // `token: Bearer 값` — Bearer 만 지우면 뒤의 Bearer 규칙이 못 알아보고 값이 남는다.
+        let rest = value[word..].trim_start_matches([' ', '\t']);
+        word = value.len() - rest.len() + rest.find(char::is_whitespace).unwrap_or(rest.len());
+    }
     let k = value.len() - value.trim_start_matches('\\').len();
     let Some(open) = value[k..].chars().next().filter(|_| same_line) else { return word };
     let close = match open { '"' | '\'' | '`' => open, '“' => '”', '‘' => '’', _ => return word };

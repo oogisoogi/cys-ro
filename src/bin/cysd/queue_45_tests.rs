@@ -355,6 +355,10 @@ fn cysr_1131_46_close_keeps_inflight() {
         owner_close(d, s.id);
         assert!(s.pending_queue.lock().unwrap().iter().any(|e| e.id == id));
         assert!(!d.bus.tail(200).iter().any(|e| e["name"] == "queue.dropped"));
+        // 결판이 미배달이어도 되돌아갈 좌석이 없으므로 본문은 사본에 남는다.
+        let copy = std::fs::read_to_string(crate::dropped_text::path(&d.socket_path, Some("worker"))).unwrap_or_default();
+        assert!(copy.contains("쓰는 중인 글") && copy.contains("closed_while_writing"), "{copy}");
+        assert!(!crate::delivery::tombstone_ids_for_test(d, "surface_closed").contains(&id));
     });
 }
 
@@ -410,5 +414,56 @@ fn cysr_1131_46_vacant_exited_is_not_full() {
         let full: Vec<_> = (0..100).map(|_| d.next_queue_entry("찬 글".into(), None, "send")).collect();
         s.pending_queue.lock().unwrap().extend(full);
         assert_eq!(send(), super::SeatInject::HeldVacant(None));
+    });
+}
+
+/// 앞 판은 표지를 먼저 지워, 대기 파일을 못 쓴 채 꺼지면 이미 쓴 글이 보통 글로 되살아난다.
+#[test]
+fn cysr_1131_47_hold_mark_outlives_a_failed_snapshot() {
+    fixture(|d, root| {
+        let target = seat(d, "worker");
+        let s = &target.0;
+        let e = d.next_queue_entry("쓰다 멈춘 글".into(), None, "send");
+        let id = e.id.clone();
+        s.pending_queue.lock().unwrap().push_back(e);
+        d.write_holds.lock().unwrap().insert(id.clone(), serde_json::from_value(json!({
+            "request_id": "r-47", "entry_ids": [id], "kind": "partial_unknown", "reason": "journal", "body_offset": 3, "held_at": now_epoch()
+        })).unwrap());
+        d.persist_write_holds();
+        let wal = root.path().join("queue-state.json");
+        let _ = std::fs::remove_file(&wal);
+        std::fs::create_dir(&wal).unwrap(); // 대기 파일을 못 쓰게
+        owner_close(d, s.id);
+        assert!(!d.queue_wal_durable(), "전제: 대기 파일을 못 썼다");
+        let marks = std::fs::read_to_string(root.path().join(crate::state::WRITE_HOLDS_FILE)).unwrap();
+        assert!(d.write_holds.lock().unwrap().contains_key(&id) && marks.contains(&id), "{marks}");
+    });
+}
+
+/// 앞 판은 승계가 끝나기 앞에 구 좌석이 다른 역할을 받아도 그 역할을 내리고 그 글을 가져간다.
+#[test]
+fn cysr_1131_47_takeover_leaves_a_reassigned_seat() {
+    fixture(|d, _| {
+        for exits in [true, false] {
+            let old = seat(d, "master");
+            old.0.seat_agent_cache.store(false, Ordering::Relaxed);
+            let e = d.next_queue_entry("새 역할의 글".into(), None, "send");
+            let id = e.id.clone();
+            old.0.pending_queue.lock().unwrap().push_back(e);
+            let (dd, prev) = (d.clone(), old.0.clone());
+            before_lock(move || {
+                *prev.role.lock().unwrap() = Some("worker-9".into());
+                let sid = dd.roles.lock().unwrap()["master"];
+                dd.get_surface(sid).unwrap().exited.store(exits, Ordering::Relaxed);
+            });
+            let cwd = crate::state::state_dir(&d.socket_path).to_string_lossy().into_owned();
+            let r = rpc(d, "surface.create", json!({"cwd": cwd, "role": "master", "takeover_empty_seat": true}));
+            assert_eq!(r["ok"], true, "{r}");
+            let next = Seat(d.get_surface(r["result"]["surface_id"].as_u64().unwrap()).unwrap());
+            assert_eq!(old.0.role.lock().unwrap().as_deref(), Some("worker-9"));
+            assert!(old.0.pending_queue.lock().unwrap().iter().any(|e| e.id == id));
+            assert!(next.0.pending_queue.lock().unwrap().is_empty() && !d.parked_queues.lock().unwrap().contains_key("master"));
+            d.roles.lock().unwrap().remove("master");
+        }
     });
 }

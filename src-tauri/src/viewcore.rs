@@ -46,6 +46,9 @@ const PRE_WRITE_REFUSALS: &[&str] = &[
     //   (넣은 뒤의 결과는 이 응답에 오지 않는다 · `sent:true` 가 「넣었다」). 그래서 「확인 중」이 아니라 「못 보냄 + 다시 보내기」.
     "write_stalled",
     "write_failed",
+    // (1.1.30 · TICKET=cysr1130-join2-1231) 느낌표로 시작하는 글 거절 — handlers.rs `surface.send_text` 의 :8743~8751 = 본문·좌석·끝남·ACL 확인 바로 뒤,
+    //   정비 보류(:8755)·승인 창 관문(:8775)·큐·`try_write` 보다 앞에서 `reject_send`(알림과 기록 줄만 남김)로 돌아간다 = 바이트 0 · 큐 0.
+    cys::shell_sign::CODE,
 ];
 /// 세션 기록 한 번에 읽는 상한(바이트) — 넘으면 다음 호출이 `next_offset` 부터 잇는다(잘림 없음 · 레코드 경계까지만 소비).
 pub(crate) const TRANSCRIPT_READ_MAX: u64 = 2 * 1024 * 1024;
@@ -1634,6 +1637,14 @@ mod tests {
         // (조각 5 · S1-8) 쓰기 줄에 넣지 못함 = 바이트 0 → 못 보냄 + 다시 보내기
         assert_eq!(err("write_stalled")["outcome"], "failed");
         assert_eq!(err("write_failed")["outcome"], "failed");
+        // (1.1.30 · TICKET=cysr1130-join2-1231) 느낌표 글 거절 = 쓰기 앞 → 못 보냄(「전달 확인 중」 이 아님). 그 거절이 쓰기보다 앞에 서 있는지도 원천으로 본다.
+        assert_eq!(err(cys::shell_sign::CODE)["outcome"], "failed");
+        let h = include_str!("../../src/bin/cysd/handlers.rs");
+        let send = &h[h.find("\n        \"surface.send_text\" => {").expect("글 보내기 갈래")..];
+        let refuse = send.find("shell_sign_refused(daemon, &surface").expect("느낌표 거절");
+        for write in ["update_hold::divert(", "try_write(", "enqueue"] {
+            assert!(send.find(write).is_some_and(|at| at > refuse), "{write} 가 느낌표 거절보다 앞이다");
+        }
         assert_eq!(err("")["outcome"], "uncertain", "코드 없음 = 쓰기 0 근거 아님");
         assert_eq!(err("something_new")["outcome"], "uncertain");
         assert_eq!(classify_send(Ok(json!({})))["outcome"], "uncertain", "ok 칸 없음");

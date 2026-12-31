@@ -39265,7 +39265,12 @@ mod reflect_queue_tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert_eq!(parked_ids(&daemon), ids, "EOF 경로가 활성 큐를 보존소(역할 주차)로 옮기지 않았다");
-        let evs = drain_bus(&mut rx);
+        // 알림은 옮긴 것을 디스크에 적은 **뒤**에 나온다(1.1.30 N4) — 옮긴 것이 보인 순간에 바로 걷으면 아직 없을 수 있어 올 때까지 모은다.
+        let mut evs = drain_bus(&mut rx);
+        while !evs.iter().any(|e| e["name"] == "queue.parked") && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            evs.extend(drain_bus(&mut rx));
+        }
         assert!(
             evs.iter().any(|e| e["name"] == "queue.parked"),
             "EOF 주차 사실(queue.parked)이 발행되지 않았다: {evs:?}"

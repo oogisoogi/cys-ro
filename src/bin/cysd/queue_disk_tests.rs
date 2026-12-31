@@ -233,12 +233,15 @@ fn cysr_1131_31_reader_exit() {
         .0;
     let at = |needle: &str| exit.find(needle).unwrap_or_else(|| panic!("{needle}"));
     let drain = at("drain_active_except_inflight(&surf)");
-    let park = at("park_queue_for_role(&daemon");
-    let expired = at("drop_parked_expired(&daemon, None, &expired, disk)");
+    let park = at("park_and_publish(&daemon, role, surf.id, dropped, disk);");
     let no_role = at("\"process_exited\");");
     assert!(at("let disk = daemon.hold_queue_disk();") < drain && drain < park);
-    assert!(park < at("\"parked_overflow\");") && at("\"parked_overflow\");") < expired);
-    assert!(expired < at("daemon.persist_queue_state();"));
+    // 주차 · 넘침 · 만기 · 확정의 차례는 승계 길과 함께 쓰는 함수 안에 있다(잠금은 인자로 넘어간다).
+    let body = src.split_once("pub(crate) fn park_and_publish(").unwrap().1.split_once("\n}\n").unwrap().0;
+    let of = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle}"));
+    let expired = of("drop_parked_expired(daemon, None, &expired, disk)");
+    assert!(of("park_queue_for_role(daemon") < of("\"parked_overflow\");") && of("\"parked_overflow\");") < expired);
+    assert!(expired < of("daemon.persist_queue_state();"));
     assert!(no_role < at("drop(disk);"));
     assert!(at("drop(disk);") < exit.rfind("daemon.bus.publish(").unwrap());
 }

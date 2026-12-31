@@ -89,6 +89,7 @@ DENY = [
     ("case · 다음 갈래로 이어 돎(;&)", "worker", 'case "$1" in a) cd ~;& b) rm -rf *;; esac'),
     ("case · 낱말이 $( … ) · 괄호 안", "worker", '(case $(uname -s) in Linux) exit 0;; esac; rm -rf *)', HOME),
     ("case · ;; 없이 끝난 갈래", "worker", 'case "$1" in a) exit;; b) cd ~\nesac\nrm -rf *'),
+    ("case · 괄호 안에서 무늬가 $( … ) 여도 막이가 꺼지지 않음", "worker", '( case "$1" in $(echo a)) echo x;; esac ); rm -rf ~/.cys'),
     ("|| 뒤에서 줄을 바꿈", "worker", "cd build ||\n  rm -rf *", HOME),
     ("안 돈 갈래 뒤에도 자리가 남음", "worker", "if ! cd work/..; then ls; fi && if ! cd /nope/x; then rm -rf *; fi", HOME),
     ("괄호 안의 set -e 는 밖에 안 남음", "worker", "( set -e ); cd build; rm -rf *", HOME),

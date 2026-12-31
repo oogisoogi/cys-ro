@@ -3951,7 +3951,7 @@ def _bd_big_delete(command, places, env, whole=None, depth=0):
                     state, conn = run, ";"
             elif op == ")":
                 while any(f[0] in ("(", "$(") for f in frames) and not func:    # `( … )` 안에서 옮긴 자리·정한 이름·set -e 는 밖으로 나오지 않는다
-                    kind, rest, run, _, outer = frames.pop()
+                    kind, rest, run, _, outer = frames.pop()[:5]
                     if kind in ("(", "$("):
                         env, errexit = outer
                         state = rest if kind == "$(" else list(dict.fromkeys([(p, ok) for p, _ in run for ok in (True, False)] + rest))

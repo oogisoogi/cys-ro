@@ -66,7 +66,10 @@ for _ in range(32):                       # 데몬의 워크와 같은 상한 ·
         break
     cur = p
 with open(os.environ["CHAIN_LOG"], "a", encoding="utf-8") as f:
-    f.write(json.dumps({"argv": a, "ok": bool(chain) and chain[-1].split(":")[0] == str(root), "chain": chain}) + "\n")
+    f.write(json.dumps({"argv": a, "ok": bool(chain) and chain[-1].split(":")[0] == str(root), "chain": chain,
+                        "kind": os.environ.get("CYS_TIMEOUT_KIND", "")}) + "\n")
+if "--source" in a and os.environ.get("CHAIN_RC2"):
+    sys.exit(2)
 if a[:1] == ["reclaim-role"]:
     print("role=\nreason=no_candidate\nenv_role=unknown\ndetail=")
 elif a[:1] == ["--version"]:
@@ -155,8 +158,9 @@ def calls(env):
         return []
 
 
-def hook(top, name, source, cutter=False, ostype=None):
+def hook(top, name, source, cutter=False, ostype=None, more=None):
     hooks, env = lab(top, name, cutter, ostype)
+    env.update(more or {})
     raw = json.dumps({"source": source, "transcript_path": "/u/x/.claude/projects/-p/22222222-2222-4222-8222-222222222222.jsonl"}) + "\n"
     r = subprocess.run([BASH, os.path.join(hooks, "session-start.sh")], input=raw, capture_output=True, text=True, encoding="utf-8",
                        errors="replace", env=env, timeout=120)
@@ -221,9 +225,16 @@ def main():
                 for ostype, want in (("msys", True), ("darwin27", False), ("linux-gnu", False)):
                     _, got = hook(top, "w-%s-%s" % (src, ostype), src, cutter=True, ostype=ostype)
                     c = pick(got, *head)
-                    ok = c is not None and c["ok"] is want
+                    ver = pick(got, "--version")            # 바로 뒤의 다른 부름은 어느 쪽이든 종전 실행기로 돌아와 있어야 한다
+                    ok = (c is not None and c["ok"] is want and (c["kind"] == "sh") is want
+                          and (src != "clear" or "--source" in c["argv"]) and (ver is None or ver["kind"].startswith("k:")))
                     say("PASS" if ok else "FAIL", "%s · OSTYPE=%s + 끊는 timeout = %s" % (name, ostype, "이어져야 함" if want else "종전 길(끊김) 그대로"), c)
                     fails += not ok
+            _, got = hook(top, "w-rc2", "clear", cutter=True, ostype="msys", more={"CHAIN_RC2": "1"})
+            two = [c for c in got if c["argv"][:1] == ["usage-register"]]
+            ok = len(two) == 2 and all(c["ok"] for c in two) and "--source" in two[0]["argv"] and "--source" not in two[1]["argv"]
+            say("PASS" if ok else "FAIL", "옛 cys(rc 2)면 플래그 없이 한 번 더 · 둘 다 이어져야 함(부름 %d번)" % len(two), two[-1] if two else None)
+            fails += not ok
         for name, src, head in (("/clear 뒤 대화 등록(usage-register --source clear)", "clear", ("usage-register",)),
                                 ("빈 창의 역할 이어받기(reclaim-role --auto)", "startup", ("reclaim-role", "--auto"))):
             rc, got = hook(top, "p-" + src, src)

@@ -50,8 +50,10 @@ cys_ss_chain_on() {
   { _cys_to_shkey && _cys_to_grp_ok; } 2>/dev/null || return 0
   CYS_TIMEOUT_KIND=sh; CYS_TIMEOUT_KIND_PATH="$_cys_shk:${PATH:-}"; export CYS_TIMEOUT_KIND CYS_TIMEOUT_KIND_PATH
 }
-cys_ss_chain_off() {
-  case "${OSTYPE:-}" in msys*|cygwin*) CYS_TIMEOUT_KIND="${_cys_ss_tk:-}"; CYS_TIMEOUT_KIND_PATH="${_cys_ss_tp:-}" ;; esac
+cys_ss_chain_off() {   # 처음에 없던 값은 빈 값이 아니라 없는 채로 돌려놓는다
+  case "${OSTYPE:-}" in msys*|cygwin*) ;; *) return 0 ;; esac
+  if [ -n "${_cys_ss_tk:-}" ]; then CYS_TIMEOUT_KIND="$_cys_ss_tk"; CYS_TIMEOUT_KIND_PATH="${_cys_ss_tp:-}"
+  else unset CYS_TIMEOUT_KIND CYS_TIMEOUT_KIND_PATH; fi
 }
 
 # T5 사용량 관측: hook stdin JSON의 transcript_path를 pane에 결정론 등록 —

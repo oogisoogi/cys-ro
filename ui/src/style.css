@@ -1063,7 +1063,7 @@ body.pane-dragging .pane .pane-title { cursor: grabbing; }
 body:has(.modal-overlay) #toasts { bottom: auto; top: 56px; max-height: calc(50vh - 72px); }
 body.modal-open #toasts { bottom: auto; top: 56px; max-height: calc(50vh - 72px); }
 /* (1.1.25 · ui-voice-1224 묶음 3) 대화 화면 = 보내기 단추·입력칸 위로 비켜 선다(종전 = 단추를 누르면 알림이 눌렸다). 확인 창이 떠 있을 때는 위 두 규칙이 이긴다. */
-body.view-chat:not(.modal-open):not(:has(.modal-overlay)) #toasts { bottom: calc(150px + var(--hold-note-h, 0px)); max-height: calc(40vh - 138px); }
+body.view-chat:not(.modal-open):not(:has(.modal-overlay)) #toasts { bottom: calc(150px + var(--hold-note-h, 0px)); max-height: max(96px, calc(40vh - 138px)); } /* (1.1.30 · 11-2) 높이 534 에서 76px 라 보통 알림(83px)이 잘렸다 */
 /* ★(0.14.42 리뷰 F2) 위 회피는 창의 아래쪽 절반만 지킨다 — 피드백·입력·업데이트·삭제 확인 창처럼 **위쪽**에 조작부
    (닫기 ×·입력칸)가 있는 창은 좁은 창(1024×700 실측)에서 토스트가 그 조작부를 덮어 클릭을 가로챘다. 그래서 위에
    남는 것은 확인 창(confirmModal · .confirm-overlay — 본문 + 아래 버튼 줄뿐)일 때뿐이고, 그 밖의 창이 하나라도

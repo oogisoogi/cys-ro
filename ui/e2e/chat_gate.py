@@ -12,7 +12,7 @@ E 전환: 초안 왕복 같음 · 최소 계약 4칸 + 공통 전환 단추 · �
 F 가용: 새 설치(좌석 0)·마스터 꺼짐 → 흐림 0 / cys 밖 마스터(이름 보고 최근) ∧ cys 마스터 없음 → 전환 0 + 까닭 띠
 H 다시 켬: 저장된 화면이 대화 화면 → 대화 화면 보임 · 작업 화면 숨김 · 단추 눌림 = 대화 · 바로 보내기 1(VERIFY 지적 2)
 I 보낸 말 단계 전부(조각 3 · TICKET=cysr-ui-slice3-1118): 여러 줄 → 전달됨 · 응답 없이 3초 → 확인 중(단추 0) · 쓰기 직전 거부 사건 → 확인 중 + 안내(부서 데몬 사건 무시)
-  · 같은 말 겹침 → 쓰기 0 · 단추 0 → 앞 말 전달 뒤 「한 번 더 보내기」 1회 · 120초 → 오래 걸려요 + 마스터 상태 · 전달 뒤 마스터 일함 → 답하는 중 · 매 장면 「모든 말에 단계 글」(M2)
+  · 같은 말 겹침 → 쓰기 0 · 단추 0 → 앞 말 전달 뒤 「한 번 더 보내기」 1회 · 120초 → 모름 + 단추(재전송 0) · 전달 뒤 마스터 일함 → 답하는 중 · 매 장면 「모든 말에 단계 글」(M2)
 G 경합(기록): 「보내는 중 승인 창」 — 승인 창이 누름 전후 −1.5~+1.5초(100ms 간격) 중 한 시각에 뜰 때, 화면 문턱·데몬 거부·새는 경우의 비율(대역 시각 주입 · 데몬 Enter 직전 재판정 없음 가정 = 0.5 M2-c)
 실행: CHROME_PATH=<chrome-headless-shell> cys run -- <playwright python3> ui/e2e/chat_gate.py
 """
@@ -231,9 +231,10 @@ def main() -> int:
         pg.evaluate("() => { window.__CHAT.sendOutcome = { outcome: 'failed', code: 'not_found', message: 'gone' }; }")
         say(pg, "여섯")
         check(last_step(pg) == "못 보냄" and pg.evaluate("() => !!document.querySelector('.cv-retry')"), f"확정 실패 → 못 보냄 + 다시 보내기 ({last_step(pg)})")
-        pg.click(".cv-retry")
+        pg.click(".cv-retry:has-text('다시 보내기')")
         pg.clock.run_for(50)
-        check(writes(pg) == 8 and pg.evaluate("() => document.querySelectorAll('.cv-retry').length") == 0, f"다시 보내기 1회 → 쓰기 +1 · 더 없음 ({writes(pg)})")
+        # (1.1.30 · sentmsg) 못 보낸 말도 저장에 남으므로 「보내지 않기」 는 있다 — 세는 것은 「다시 보내기」 뿐
+        check(writes(pg) == 8 and pg.evaluate("() => [...document.querySelectorAll('.cv-retry')].filter((b) => b.textContent === '다시 보내기').length") == 0, f"다시 보내기 1회 → 쓰기 +1 · 더 없음 ({writes(pg)})")
         pg.evaluate("() => { window.__CHAT.sendOutcome = { outcome: 'written', result: { sent: true } }; }")
 
         print("== E 전환 왕복 · 초안")
@@ -398,7 +399,7 @@ def main() -> int:
         check(b3["step"] == "확인 못 함" and b4["btns"] == ["보내지 않기"] and "확인 못 함" in b4["note"], f"불명 앞 말에 같은 글 기록 → 「확인 못 함」 · 겹친 말 「한 번 더 보내기」 0 ({b3['step']} · {b4['btns']} · {b4['note']})")
         check(writes(pg) == n0, f"확인 못 함 동안 같은 글 쓰기 0 ({writes(pg) - n0})")
         pg.clock.run_for(40_000)
-        # 120초 → 오래 걸려요 + 마스터 상태
+        # (1.1.30 · sentmsg 규칙 2) 쉬는 마스터의 기록을 끝까지 읽어도 120초 동안 없음 → 「모름」 과 단추 · 저절로는 다시 보내지 않음
         pg.evaluate("() => { window.__CHAT.sendOutcome = { outcome: 'uncertain', code: 'transport_uncertain' }; }")
         n0 = writes(pg)
         say(pg, "느린 말")
@@ -409,7 +410,7 @@ def main() -> int:
             ok_all = ok_all and every_step(pg)
         pg.clock.run_for(3_500)  # 120초 뒤 첫 3초 조회에서 바뀜(조회 박자 ≤ 3초)
         b = bubble(pg, last)
-        check(b["step"] == "확인이 오래 걸려요" and "마스터 상태:" in b["note"] and b["btns"] == [] and writes(pg) == n0 + 1, f"120초 → 오래 걸려요 + 마스터 상태 · 다시 보내기 0 · 재전송 0 ({b})")
+        check(b["step"] == "전해지지 않았을 수 있어요" and b["btns"] == ["다시 보내기", "보내지 않기"] and writes(pg) == n0 + 1, f"120초 → 모름 + 단추 · 재전송 0 ({b})")
         check(ok_all and every_step(pg), "120초 동안 5초 표본 모두 「모든 말에 단계 글」(M2)")
         if not ok_all or b["step"] != "확인이 오래 걸려요":
             print("  (진단) 말 목록:", pg.evaluate("() => [...document.querySelectorAll('.cv-me')].map((li) => li.querySelector('.cv-text').textContent + ' = ' + li.querySelector('.cv-step').textContent)"))
@@ -427,14 +428,14 @@ def main() -> int:
         pg.evaluate("() => { window.__CHAT.sendOutcome = { outcome: 'failed', code: 'not_found', message: 'gone' }; }")
         say(pg, "같은 글")
         pg.clock.run_for(100)
-        check(bubble(pg, 0)["btns"] == ["다시 보내기"], f"확정 실패 X = 다시 보내기 단추 ({bubble(pg, 0)})")
+        check(bubble(pg, 0)["btns"] == ["다시 보내기", "보내지 않기"], f"확정 실패 X = 다시 보내기 단추 ({bubble(pg, 0)})")
         pg.evaluate("() => { window.__CHAT.sendOutcome = { outcome: 'written', result: { sent: true } }; }")
         n0 = writes(pg)
         say(pg, "같은 글")
         pg.evaluate("""() => { const C = window.__CHAT; C.file.push({ uuid: 'j1', parent: 'p0', role: 'user', text: '같은 글', ts: new Date(Date.now()).toISOString() }); }""")
         pg.clock.run_for(1_100)
         bx, by = bubble(pg, 0), bubble(pg, 1)
-        check(by["step"] == "전달됨" and bx["btns"] == [] and "이미 전달됐어요" in bx["note"] and writes(pg) == n0 + 1, f"같은 글 Y 전달됨 → X 다시 보내기 거둠 + 안내 ({bx} · {by['step']})")
+        check(by["step"] == "전달됨" and bx["btns"] == ["보내지 않기"] and "이미 전달됐어요" in bx["note"] and writes(pg) == n0 + 1, f"같은 글 Y 전달됨 → X 다시 보내기 거둠 + 안내 ({bx} · {by['step']})")
         pg.clock.run_for(40_000)
         # B: 고리를 지나 답이 그 말에 붙음 · 안 묶인 답은 시각순
         t_mid = pg.evaluate("() => Date.now()")

@@ -11,7 +11,7 @@
   --cv-attn: #a33a0c;
   --cv-err: #a61e2a;
   --cv-line: #d5dae3;
-  --cv-me: #eef3ff;
+  --cv-me: #d3e0ff; /* (1.1.30 · 묶음 6) 바탕과의 대비 1.11 → 1.32 — 내 말이 어디까지인지 보인다 · 안의 글 모두 4.5 위 */
   --cv-master: #f4f5f7;
 }
 
@@ -53,12 +53,17 @@ body.view-chat #view-switch .vs-band { color: var(--cv-attn); } /* (1.1.29) 작�
 .cv-msg { max-width: 80%; padding: 10px 14px; border-radius: 12px; white-space: pre-wrap; word-break: break-word; }
 .cv-me { align-self: flex-end; background: var(--cv-me); }
 .cv-master { align-self: flex-start; background: var(--cv-master); }
-.cv-who { font-size: 18px; color: var(--cv-sub); }
+.cv-who { font-size: 18px; font-weight: 700; color: var(--cv-accent); } /* (1.1.30 · 묶음 6) 답이 시작되는 자리 */
 .cv-step { font-size: 18px; color: var(--cv-sub); margin-top: 4px; }
 .cv-me.step-held .cv-step, .cv-me.step-checking .cv-step, .cv-me.step-slow .cv-step, .cv-me.step-queued_hold .cv-step { color: var(--cv-wait); }
 .cv-me.step-failed .cv-step { color: var(--cv-err); }
 .cv-me.step-delivered .cv-step, .cv-me.step-replied .cv-step { color: var(--cv-accent); }
 .cv-note { font-size: 18px; color: var(--cv-wait); margin-top: 4px; }
+.cv-twice { font-size: 18px; color: var(--cv-sub); margin: 0 8px; }
+.cv-question { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; font-size: 18px; color: var(--cv-attn); }
+.cv-question[hidden] { display: none; }
+.cv-question .cv-retry { margin-top: 0; }
+@media (max-width: 600px) { .cv-question > span { display: none; } } /* 좁은 창 = 머리의 「마스터가 고르기를 기다려요」 가 같은 말을 한다 */
 .cv-retry { min-height: 44px; min-width: 44px; margin-top: 6px; font-size: 18px; }
 
 .cv-live { font-size: 18px; color: var(--cv-sub); padding: 6px 0; }
@@ -93,7 +98,7 @@ body.view-chat #view-switch .vs-band { color: var(--cv-attn); } /* (1.1.29) 작�
     --cv-attn: #ff9b6b;
     --cv-err: #ff8a93;
     --cv-line: #343a46;
-    --cv-me: #1f2a44;
+    --cv-me: #273860; /* (1.1.30 · 묶음 6) 1.25 → 1.54 */
     --cv-master: #222630;
   }
 }
@@ -109,7 +114,7 @@ body.view-chat #view-switch .vs-band { color: var(--cv-attn); } /* (1.1.29) 작�
 .cvb-item { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
 .cvb-text { font-size: 18px; overflow-wrap: anywhere; } /* (ui-voice-1224 묶음 3) 물음은 자르지 않고 줄을 바꾼다 */
 .cvb-item button, .cvb-nav button, .cv-answering button { min-height: 44px; min-width: 44px; padding: 0 16px; font-size: 18px; border-radius: 8px; border: 1px solid var(--cv-line); background: var(--cv-bg); color: var(--cv-ink); cursor: pointer; align-self: flex-start; }
-.cvb-actions { display: flex; gap: 10px; }
+.cvb-actions { display: flex; flex-wrap: wrap; gap: 10px; position: sticky; bottom: -10px; padding: 6px 0 10px; background: color-mix(in srgb, var(--cv-attn) 6%, var(--cv-bg)); } /* (1.1.30 · 11-2) 물음이 길어 띠가 스크롤되어도 단추는 띠 바닥에 남는다(바탕 = .cv-band 와 같은 값 · -10px = 띠의 아래 여백까지 덮어 글이 비치지 않게) */
 .cvb-allow { border-color: var(--cv-accent) !important; }
 .cvb-allow.cvb-dim { opacity: 0.45; cursor: not-allowed; }
 .cvb-detail { border-top: 1px solid var(--cv-line); padding-top: 8px; font-size: 18px; color: var(--cv-sub); }
@@ -230,9 +235,9 @@ body.view-chat #view-switch .vs-band { color: var(--cv-attn); } /* (1.1.29) 작�
 @media (prefers-reduced-motion: reduce) { .cv-prog.live .cv-prog-caret { animation: none; } }
 .cv-steps { margin: 4px 0 0; padding: 0 0 0 1.1em; list-style: none; max-height: 16em; overflow-y: auto; }
 .cv-stepi { display: flex; gap: .5em; align-items: baseline; min-width: 0; }
-.cv-stepi-at { flex: none; font-variant-numeric: tabular-nums; opacity: .7; }
+.cv-stepi-at { flex: none; font-variant-numeric: tabular-nums; } /* (1.1.30 · 묶음 6) 흐림 .7 을 걷음 — 풍선 위 대비가 종전 3.44 · 새 바탕이면 3.12 라 4.5 에 못 미침 */
 .cv-stepi-label { flex: none; }
-.cv-stepi-hint { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .85; }
+.cv-stepi-hint { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ───── (TICKET=cysr-1119-s5) 대화 화면 틀 — CV-RAIL · CV-EX3(V10) · V2 · V3 · V6 · V8 · V11 · 값 = VISUAL-STUDY §4 카드 · mock/after.css(.cv 폭 = 920 그대로 · DESIGN §4-1 ⑥) ───── */
 :root { --cv-focus: #2d5bcb; --cv-focus-bar: #7ea2ff; }
@@ -289,7 +294,7 @@ body.view-chat #view-switch .vs-group button[aria-pressed="true"] { background: 
 .cv-health[data-health="ready"], .cv-health[data-health="busy"] { color: var(--cv-ink); }
 .cv-health[data-health="ready"]::before, .cv-health[data-health="busy"]::before { background: var(--cv-accent); }
 .cv-health[data-health="busy"]::before { animation: cv-breathe 1.6s ease-in-out infinite; }
-.cv-health[data-health="off"]::before, .cv-health[data-health="none"]::before, .cv-health[data-health="gate"]::before { background: var(--cv-wait); }
+.cv-health[data-health="off"]::before, .cv-health[data-health="none"]::before, .cv-health[data-health="gate"]::before, .cv-health[data-health="question"]::before { background: var(--cv-wait); }
 @keyframes cv-breathe { 50% { opacity: .35; } }
 .cv-guide-btn { border-color: transparent; background: transparent; color: var(--cv-sub); }
 .cv-limit-bar { display: none; }
@@ -497,3 +502,7 @@ body.view-chat #topbar :focus-visible { outline-color: var(--cv-focus); }
      (e2e seatrows_gate 「이름이 잘리면 최소 6글자 폭」 935 붉음 실측). 좁은 막대는 넘칠 때 한 번 밀리는 쪽을 택한다. */
 #wsbar:has(.ws-seats.calm) { container: wsbar / inline-size; }
 @container wsbar (min-width: 300px) { #ws-tabs:has(.calm) { scrollbar-gutter: stable; } }
+
+/* (1.1.30 · 11-7) 대화 화면의 파일 목록 — 작업 화면(#body-row)이 통째로 숨으므로 그 밖에 띄운다(자리 옮김 = views/index.ts placeFilePanel). 왼쪽 칸 위를 덮고 × 로 닫는다 · 층은 알림·메뉴·확인 창 아래 */
+body.view-chat #ft-panel { position: fixed; top: var(--topbar-h); bottom: 0; left: 0; width: min(320px, 100%); z-index: var(--z-restore-brief); box-shadow: 4px 0 16px rgba(0, 0, 0, 0.18); }
+body.view-chat #ft-panel[hidden] { display: none; }

@@ -276,3 +276,9 @@ export class Sim {
     return this.calls.filter((c) => c.cmd === "chat_send").length;
   }
 }
+
+/** (sentmsg-1130) 저장소의 상자에서 자리마다의 글 — 「noted」 = 아직 안 나간 말. */
+export function savedTexts(mem: ReadonlyMap<string, string>, place?: string): string[] {
+  const o = JSON.parse(mem.get("cys-chat-out") ?? '{"recs":[]}') as { recs: { text: string; place: string }[] };
+  return o.recs.filter((r) => place === undefined || r.place === place).map((r) => r.text);
+}

@@ -178,6 +178,7 @@ export function bootViews(deps: BootDeps): { core: ChatCore; registry: Registry<
     //   작업 화면 어댑터의 내리기(자리 풀기)가 불리지 않았다 → 대화 화면이 숨은 자리 안에 떠서 조회만 돌았다. 작업 화면 밖 화면이
     //   켜지면 여기서 자리를 보이고 작업 화면을 숨긴다(작업 화면 자신은 어댑터가 반대로 한다 · 같은 전환 안 · 두 화면 동시 노출 0).
     onShown: (id) => {
+      placeFilePanel(id, bodyRow, host);
       if (id === "work") return;
       host.hidden = false;
       bodyRow.style.display = "none";
@@ -200,6 +201,15 @@ export function bootViews(deps: BootDeps): { core: ChatCore; registry: Registry<
     const t = setInterval(() => void step().then((done) => done && clearInterval(t)), CHAT_NOTICE_POLL_MS);
   }
   return booted;
+}
+
+/** (1.1.30 · 11-7) 파일 목록 칸은 #body-row 안에 있어 대화 화면에서는 열어도 안 보였다 → 대화 화면이 켜지면 밖으로, 작업 화면이 켜지면 제자리(#root 앞)로. 작업 화면만 쓰면 아무것도 안 옮긴다. */
+function placeFilePanel(id: string, bodyRow: HTMLElement, host: HTMLElement): void {
+  const ft = document.getElementById("ft-panel");
+  if (!ft) return;
+  const home = ft.parentElement === bodyRow;
+  if (id !== "work" && home) host.after(ft);
+  else if (id === "work" && !home) bodyRow.insertBefore(ft, document.getElementById("root"));
 }
 
 /** (조각 5 · §6-3) 작업 화면 위 관문 안내 1줄 + 「대화 화면으로」 · 닫기. text=null 이면 숨김. 대화 화면으로 가면 닫힌다. textContent 만. */

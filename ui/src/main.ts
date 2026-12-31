@@ -6818,6 +6818,19 @@ function openThemePopover(anchor: HTMLElement) {
   bgCtl.append(mkBg("하얀 바탕", WHITE_BG), mkBg("처음 색", null), picker);
   row.appendChild(bgCtl);
 
+  // (1.1.30 · 묶음 9) 터미널 글자 크기 — 종전에는 ⌘+ ⌘− 뿐이고 화면에 안내가 없었다. 같은 applyZoom(8 ~ 32 · 저장) · 모양은 「왼쪽 목록 글자 크기」 와 같다.
+  const termFontRow = document.createElement("div"); termFontRow.className = "theme-pop-row"; termFontRow.textContent = "터미널 글자 크기";
+  const termFontCtl = document.createElement("span"); termFontCtl.className = "sp-wsfont";
+  const termFontNow = document.createElement("span"); termFontNow.className = "sp-wsfont-pct";
+  const syncTermFont = () => { termFontNow.textContent = String(fontSize); };
+  const mkTermFont = (glyph: string, dir: number, tip: string) => {
+    const b = document.createElement("button"); b.type = "button"; b.textContent = glyph; b.title = tip; b.setAttribute("aria-label", tip);
+    b.addEventListener("click", () => { applyZoom(dir); syncTermFont(); }); return b;
+  };
+  termFontCtl.append(termFontNow, mkTermFont("A−", -1, "터미널 글자 축소"), mkTermFont("A＋", +1, "터미널 글자 확대"));
+  syncTermFont();
+  termFontRow.appendChild(termFontCtl);
+
   // 폰트 선택(오너 요청 2026-07-12) — 선택지=appearance.ts FONT_CHOICES, 변경 즉시 전 pane 적용.
   const fontRow = document.createElement("label");
   fontRow.className = "theme-pop-row";
@@ -6900,6 +6913,7 @@ function openThemePopover(anchor: HTMLElement) {
   const resetLook = () => {
     applyBgColor(null);
     picker.value = DEFAULT_BG;
+    applyZoom(null); syncTermFont();
     applyFontFace(null);
     fontSel.value = "";
     applyTitleSize(null); tsInp.value = "20";
@@ -6916,7 +6930,7 @@ function openThemePopover(anchor: HTMLElement) {
 
   // ① 글자·배경 — 종전 「테마」 항목 전부 그대로.
   const look = mkSection("look", "글자·배경");
-  look.body.append(ccOpenRow, row, fontRow, titleSizeRow, titleWeightRow, titleColorRow, groupTabsRow, boardPosRow, calmRow, termWeightRow, menuWeightRow, menuSizeRow, wsFontRow,
+  look.body.append(row, termFontRow, fontRow, titleSizeRow, titleWeightRow, titleColorRow, groupTabsRow, boardPosRow, calmRow, termWeightRow, menuWeightRow, menuSizeRow, wsFontRow, ccOpenRow,
     mkReset("이 구획만 기본값으로", resetLook));
 
   // ② 상단 단추 — 줄 = [≡ 끌기 손잡이] [이름] [▲] [▼] [켬/끔]. 목록의 위 → 아래 = 상단의 왼쪽 → 오른쪽.
@@ -6996,7 +7010,7 @@ function openThemePopover(anchor: HTMLElement) {
     mkNote("끈 단추는 상단에서만 숨겨집니다 — 여기서 다시 켜면 바로 보이고, 단축키는 그대로 됩니다."),
     tbList,
     tbUnsaved,
-    mkNote("「화면 설정」은 끌 수 없습니다(순서만 바꿀 수 있어요). Control Center 는 끄면 「컨트롤 센터 열기」(맨 위 줄)로 엽니다. 목록의 위쪽이 상단의 왼쪽입니다."),
+    mkNote("「화면 설정」은 끌 수 없습니다(순서만 바꿀 수 있어요). Control Center 는 끄면 「컨트롤 센터 열기」(「글자·배경」 의 맨 아래 줄)로 엽니다. 목록의 위쪽이 상단의 왼쪽입니다."),
     mkReset("이 구획만 기본값으로", resetBar),
   );
 
@@ -7795,12 +7809,14 @@ function setFtOpen(open: boolean) {
 // 포커스된 surface의 현재 경로를 트리 루트로 — 포커스 이동·cd 모두 추적.
 // 수동 핀(ftPinned) 중엔 정지 — 다음 틱의 live_cwd 추종이 수동 이동을 되돌리는 경합 차단(F5).
 async function updateFtRoot() {
-  if (!ftOpen || focusedSid == null || ftPinned) return;
+  // (1.1.30 · 11-7) 대화 화면에는 고른 창이 없다 → 고른 창이 없으면 마스터의 폴더
+  const noFocus = focusedSid == null;
+  if (!ftOpen || (noFocus && viewsBoot?.registry.current !== "chat") || ftPinned) return;
   try {
     const r = (await invoke("list_surfaces", { socket: current()?.socket })) as {
-      surfaces: { surface_id: number; live_cwd: string | null }[];
+      surfaces: { surface_id: number; live_cwd: string | null; role?: string | null }[];
     };
-    const cwd = r.surfaces.find((s) => s.surface_id === focusedSid)?.live_cwd ?? null;
+    const cwd = r.surfaces.find((s) => (noFocus ? s.role === "master" : s.surface_id === focusedSid))?.live_cwd ?? null;
     if (cwd && cwd !== ftRoot) {
       ftRoot = cwd;
       ftExpanded.clear();
@@ -7960,13 +7976,15 @@ function copyPath(s: string) {
 /** (1.1.25 · sweep-cysui-1224 F31) 좌석에서 고른 글을 복사한다 — 반환 = 복사로 다뤘는가(거짓 = 고른 글 없음 → 멈춤).
  *  고른 표시는 결과를 기다리지 않고 **바로** 푼다: 클립보드가 거절하거나 답이 없어도 다음 Ctrl+C 는 멈춤이어야 한다(독립 검증 큼 1).
  *  글자 없는 곳을 끈 것은 고른 글이 아니다 — hasSelection() 은 참이지만 복사하면 클립보드의 다른 글을 빈 글로 덮는다(큼 2). */
+const SEAT_COPIED_TOAST = "seat-copied";
 function copySeatSelection(term: Terminal): boolean {
   const text = term.getSelection();
   if (text.trim() === "") return false;
   term.clearSelection();
   const fail = () => toast("watchdog", "복사하지 못했습니다", "글을 다시 골라 Ctrl+C 를 눌러 주세요. 고르지 않고 누르면 하던 일을 멈춥니다.");
   if (!navigator.clipboard?.writeText) fail();
-  else navigator.clipboard.writeText(text).catch(fail);
+  // (1.1.30 · 11-1) 된 것도 말한다 — 고른 줄을 잊고 멈추려 누른 사람에게 「한 번 더」 를 알린다. 거절·실패 = 종전 안내.
+  else navigator.clipboard.writeText(text).then(() => stickyToast(SEAT_COPIED_TOAST, "feed", "복사했어요", "고른 글을 복사했습니다. 멈추려던 것이면 한 번 더 누르면 하던 일을 멈춥니다."), fail);
   return true;
 }
 
@@ -10809,6 +10827,14 @@ function appInFront(): boolean {
   return document.visibilityState === "visible" && document.hasFocus();
 }
 
+// (1.1.30 · 묶음 8) 「마스터 창 응답 없음」 을 누름 = 대화 화면을 잠깐 엶(visit — 고른 화면으로 저장하지 않음 · 다음에 켜면 종전 화면으로 시작). 컨트롤 센터가 열려 있으면 화면을 가리므로 닫는다.
+const MASTER_DEADMAN_TOAST = "master-deadman";
+function openChatFromAlert(): void {
+  dismissToast(MASTER_DEADMAN_TOAST);
+  if (ccOpen) setCcOpen(false);
+  void viewsBoot?.registry.visit("chat");
+}
+
 function onDaemonEvent(event: Record<string, unknown>) {
   const name = String(event.name ?? "");
   viewsIngest(event, defaultSocketSlug); // (cysr-1116-s2 · integ I3·S4-3) 화면 공통층 사건 단일 입구 — 앱의 daemon-event 구독은 이 하나(대화 화면이 꺼져 있어도 장부가 받음)
@@ -10978,7 +11004,12 @@ function onDaemonEvent(event: Record<string, unknown>) {
     // 폴백이 양 버전을 모두 흡수한다(governance.rs). reason 은 verbatim 표시라 신규값
     // ("shell process dead"/"agent process dead" 등)도 자연 수용 — 핸들러 무변경(W3-B).
     const c = deadmanCopy(no, ap); // 축(axis) → 사람 말 · 데몬 사유 원문은 「자세히」 안쪽
-    daemonToast("alert", c.title, c.body, undefined, c.raw);
+    // (1.1.30 · 묶음 8) 본부 마스터 = 60초 동안 두고(8초면 자리를 비운 사이 사라진다 · 아직 멈춰 있으면 데몬이 300초마다 다시 낸다 = 같은 장 갱신) 누르면 대화 화면.
+    //   부서 마스터의 사건도 role 이 master 다 → 본부 장부로 풀린 것만. 못 풀면 종전 8초.
+    if (evWatch === masterWatch && (payload.role === undefined || payload.role === "master")) {
+      const h = deadmanCopy(no, ap, true);
+      daemonStickyToast(MASTER_DEADMAN_TOAST, "alert", h.title, h.body, openChatFromAlert, h.raw);
+    } else daemonToast("alert", c.title, c.body, undefined, c.raw);
     daemonOsBanner(c.title, c.body); // B4 OS 배너(고우선)
     return;
   }
@@ -12667,11 +12698,12 @@ async function openFeedbackModal() {
   ov.className = "modal-overlay";
   ov.innerHTML =
     `<div class="modal feedback-modal"><h3>피드백 보내기</h3>` +
+    `<p class="modal-label fb-who">만든 운영팀이 읽는 자리예요. 마스터에게 시킬 일은 이 창을 닫고 마스터에게 적어 주세요.</p>` + // (1.1.30 · 묶음 7)
     `<p class="modal-label">제목</p><input class="modal-input fb-title" type="text" />` +
     `<p class="modal-label">내용 — 아쉬운 점이나 문제를 적어 주세요</p>` +
     `<textarea class="modal-input fb-body" rows="6"></textarea>` +
     `<p class="modal-label">연락처(선택) — 답을 받고 싶으시면 적어 주세요</p>` +
-    `<input class="modal-input fb-contact" type="text" />` +
+    `<input class="modal-input fb-contact" type="text" placeholder="비워 두시면 답을 드릴 수 없어요" />` +
     `<label class="feedback-row fb-capture-row"><input type="checkbox" class="fb-capture" /> 지금 화면을 캡처해 함께 보내기</label>` +
     `<div class="feedback-row"><button type="button" class="fb-pick">사진·영상 붙이기</button>` +
     `<span class="fb-limit">사진 5장(한 장 5MB)·영상 1개(95MB)까지</span>` +

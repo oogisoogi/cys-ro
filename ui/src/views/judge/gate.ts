@@ -67,6 +67,8 @@ export interface MasterRow {
   /** (1.1.19 · TICKET=cysr-1119-s3 · F29) 좌석에 결속된 세션 id(org.status `registered_session_id` · 3초 조회 원문) — 글만 · 없음·빈칸·꼴 틀림 = null.
    *  대화 화면 기록 watch 가 이 값으로 걸고(P3 v4 §3-7 C-1) 바뀌면 다시 건다(C-3). */
   registered_session_id?: string | null;
+  /** (1.1.30) 카드가 안 서는 선택지 창이 떠 있는가(org.status `question_open`) — 칸이 없는 옛 데몬 = undefined(모름 · 문턱을 막지 않고 알리지도 않는다). */
+  question_open?: boolean;
 }
 
 export interface GateInput {
@@ -86,6 +88,7 @@ export type GateCode =
   | "agent_dead"
   | "gate_pending"
   | "approval"
+  | "question"
   | "approval_unknown"
   | "draft"
   | "input_unknown"
@@ -99,7 +102,8 @@ const MSG: Record<GateCode, string> = {
   no_master: "마스터가 아직 없어요 — 마스터가 준비되면 보낼게요.",
   agent_dead: "마스터가 꺼져 있거나 상태를 알 수 없어요 — 마스터가 준비되면 보낼게요.",
   gate_pending: "마스터가 시작 확인을 기다리고 있어요 — 작업 화면에서 답해 주시면 그다음에 보낼게요.",
-  approval: "마스터 창에 확인할 것이 떠 있어요 — 작업 화면에서 답해 주세요. 그 확인이 끝나면 보낼게요.",
+  approval: "마스터 창에 확인할 것이 떠 있어요 — 작업 화면에서 답하고 대화 화면으로 돌아오시면 보낼게요.",
+  question: "마스터 창에 고를 것이 떠 있어요 — 작업 화면에서 고르고 대화 화면으로 돌아오시면 보낼게요.",
   approval_unknown: "확인할 것이 있는지 살펴보는 중이에요 — 확인되면 보낼게요.",
   draft: "마스터 창에 쓰다 만 글이 있어요 — 그 글을 지우지 않으려고 기다려요. 작업 화면에서 그 글을 보내거나 지우면 보낼게요.",
   input_unknown: "마스터 입력줄 상태를 확인하는 중이에요 — 확인되면 보낼게요.",
@@ -118,6 +122,7 @@ export function sendGate(g: GateInput): GateVerdict {
   if (m.gate_pending !== null && m.gate_pending !== undefined) return verdict("gate_pending");
   if (g.approvalSeats === null) return verdict("approval_unknown");
   if (g.approvalSeats.includes(m.surface_id)) return verdict("approval");
+  if (m.question_open === true) return verdict("question");
   if (m.pending_input_bytes === null || m.pending_input_human_bytes === null || m.input_paste_open === null || m.human_idle_secs === undefined) return verdict("input_unknown");
   if (m.pending_input_human_bytes > 0 || m.pending_input_bytes > 0 || m.input_paste_open) return verdict("draft");
   if (m.human_idle_secs !== null && m.human_idle_secs < HUMAN_QUIET_SECS && !ownLastHumanInput(m, g.ownHumanStamp)) return verdict("human_recent");
@@ -179,6 +184,7 @@ export function masterRowOf(org: unknown, working: (row: Record<string, unknown>
     agent_seen: bool(r.agent_seen),
     seat: typeof r.seat === "string" ? r.seat : null,
     registered_session_id: typeof r.registered_session_id === "string" && r.registered_session_id !== "" ? r.registered_session_id : null,
+    ...(typeof r.question_open === "boolean" ? { question_open: r.question_open } : {}),
   };
 }
 

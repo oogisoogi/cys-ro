@@ -11,7 +11,8 @@
 
 import { composeOutbound } from "./judge/outbound";
 import { approvalSeatsOf, masterRowOf, noOtherHumanInputSince, sendGate, type GateVerdict, type MasterRow } from "./judge/gate";
-import { outsideLine, applyRecords, applyRefusedAtWrite, applyRefusedById, canRetry, confirmWritten, mergeOutcome, ACCEPTED_NOTE, QUEUE_LOST, queueEnded, queueLost, waitingInQueue, READ_AFTER_MS, rematchPending, SENDING_SILENT_MS, settleSteps, SLOW_MS, stepFromOutcome, TS_SKEW_MS, viewStep, type Msg, type PendingRec, type Rec, type Reply, type Step, type ViewStep } from "./judge/msgstep";
+import { outsideLine, applyRecords, applyRefusedAtWrite, applyRefusedById, canRetry, confirmWritten, mergeOutcome, ACCEPTED_NOTE, QUEUE_GAP_NOTE, QUEUE_LOST, QUEUE_LOST_NOTE, QUEUE_NORECORD_NOTE, QUEUE_REMOVED, QUEUE_REMOVED_NOTE, UNSURE, UNSURE_NOTE, READ_AFTER_MS, rematchPending, SENDING_SILENT_MS, settleSteps, SLOW_MS, stepFromOutcome, TS_SKEW_MS, viewStep, type Msg, type PendingRec, type Rec, type Reply, type Step, type ViewStep } from "./judge/msgstep";
+import { autoNext, dump, emptyBox, findTry, fromOld, gapsOf, load, masterFree, next, OUT_KEY, risky, standOf, UNKNOWN_AFTER_MS, wantsRead, type Box, type OutEvent, type OutRec } from "./judge/outbox"; // (sentmsg-1130) 보낸 말이 어디 있는지 — 여기 한 곳
 import { applyQueueEvent, autoHoldRemainingMs, queueEventOf, type AutoMsg } from "./judge/autostep";
 import { ConfirmBook } from "./confirm";
 import { ResultBook } from "./results"; // (s79 조각 7) 결과 받기 장부
@@ -19,6 +20,7 @@ import { ReviveBook } from "./revive";
 import { RailBook } from "./rail";
 import { addDropped, withDroppedFiles } from "./judge/dropfiles"; // (TICKET=cysr-1119-s11 · TC3) 끌어 놓은 파일 칩 · 보낼 때 @경로
 
+/** 1.1.29 까지의 두 열쇠 — 첫 켬에 새 열쇠(OUT_KEY)로 옮기고, 새 저장이 확인되면 지운다. */
 const QUEUED_KEY = "cys-chat-queued";
 export const HOLD_KEY = "cys-chat-hold";
 /** 붙잡은 말 상한(설계 §5-3 · 넘으면 새 말을 받지 않고 안내). */
@@ -102,9 +104,29 @@ const AFTER_PREV = "after_prev";
  *  자동으로 보내지 않는다 — 앞 말이 끝난 뒤 사람이 「한 번 더 보내기」를 눌러야 나간다(같은 말 두 번 방지 · NFR-R1 · 「불명 = 다시 보내기 0」). */
 export const DUP = "dup_pending";
 
+const WORK_VIEW_NOTE = "작업 화면으로 옮겨서 아직 쓰지 않았어요 — 대화 화면으로 돌아오면 보낼게요.";
+const AFTER_PREV_NOTE = "앞 말이 전해진 뒤 이어서 보낼게요 — 그대로 두시면 돼요.";
+/** (sentmsg-1130 · 규칙 4) 거부된 앞 말 — 뒤 말이 먼저 갔거나, 뒤 말이 갔는지 아직 모른다. */
+const NEWER = "newer";
+const NEWER_NOTE = "뒤에 쓰신 말이 먼저 전달됐어요. 이 말도 보내려면 「이 말 보내기」를 눌러 주세요.";
+const ORDER_WAIT = "order_wait";
+const ORDER_WAIT_NOTE = "앞뒤 차례를 확인하고 있어요 — 그대로 두시면 돼요.";
+const REFUSED = "refused_before_paste";
+const REFUSED_NOTE = "마스터 창에 확인할 것이 떠 있어서 쓰지 않았어요 — 작업 화면에서 답하고 대화 화면으로 돌아오시면 보낼게요.";
+const RESTORED_NOTE = "앱을 다시 켜기 전에 아직 보내지 않은 말이에요 — 보내려면 「이 말 보내기」를 눌러 주세요.";
+const SEEKING_NOTE = "앱을 다시 켜기 전에 보낸 말이에요 — 마스터가 받았는지 기록에서 찾고 있어요.";
+/** 두 번 갈 수 있는 말은 마스터가 쉬고 기록을 다 본 때에만 다시 보낸다. */
+export const NOT_FREE_NOTICE = "마스터가 일하고 있거나 확인할 것이 떠 있어서 지금은 다시 보내지 않았어요 — 이 말로 일하는 중일 수도 있으니, 마스터가 쉰 뒤에도 받은 흔적이 없으면 다시 눌러 주세요.";
+const LOOK_FAILED_NOTE = "마스터의 기록을 끝까지 읽지 못해 두 번 가지 않게 쓰지 않았어요 — 잠시 뒤 다시 눌러 주세요.";
+const UNSURE_AGAIN_NOTE = "마스터 기록에 같은 글이 있어요 — 이미 받았을 거예요. 답이 없을 때만 「다시 보내기」를 눌러 주세요(필요 없으면 「보내지 않기」).";
+const STORE_FAILED = "store_failed";
+const DISK_NOTICE = "앱 저장소에 쓸 수 없어요 — 지금 앱을 끄면 아직 안 보낸 말이 사라질 수 있어요.";
+/** 상자가 정한 까닭 코드 — 까닭이 풀리면 이 글도 거둔다. */
+const BOX_CODES: ReadonlySet<string | undefined> = new Set([RESTORED, NEWER, ORDER_WAIT, QUEUE_LOST, QUEUE_REMOVED, UNSURE, "no_answer_yet"]);
+
 /** 사람이 눌러야만 나가는 붙잡은 말(다시 켠 뒤 복원 · 10분 넘음 · 같은 말 겹침). */
 export function needsClick(m: Msg): boolean {
-  return m.step === "held" && (m.code === RESTORED || m.code === STALE || m.code === DUP || m.code === STATUS_SLOW);
+  return m.step === "held" && m.hand !== undefined;
 }
 /** 상태 확인 늦음 계열 붙잡힘(재조회 시간 초과 · 쓰기 직전 관측 낡음). */
 function slowHeld(m: Msg): boolean {
@@ -117,7 +139,7 @@ const UNRESOLVED: ReadonlySet<ViewStep> = new Set<ViewStep>(["sending", "injecte
 
 /** (조각 3) 이 글과 같은 글의 앞 말이 아직 끝나지 않았는가(exceptId = 자기 자신 제외). 순수. */
 export function dupPending(msgs: readonly Msg[], text: string, exceptId?: string): boolean {
-  return msgs.some((m) => m.id !== exceptId && m.text === text && ((UNRESOLVED.has(viewStep(m)) && !queueEnded(m)) || autoHeld(m))); // (kfix ④) 대기에서 빠짐 = 종결 — 같은 글 새 말을 막지 않음
+  return msgs.some((m) => m.id !== exceptId && m.text === text && ((UNRESOLVED.has(viewStep(m)) && m.code !== QUEUE_REMOVED) || autoHeld(m))); // (kfix ④) 대기에서 빠짐 = 안 갔음이 확정 — 같은 글 새 말을 막지 않음. (sentmsg-1130) 갔는지 모르는 말은 막는다 — 경고 없이 두 번 가는 길
 }
 /** (TICKET=cysr-1121-ui-kfix2 ②) 같은 글을 막는 앞 말 가운데 「확인 못 함」이 있는가 — 그 말은 저절로 끝나지 않으니 「앞 말이 끝나면」이라고 약속하지 않는다. 순수. */
 export function dupByUnsure(msgs: readonly Msg[], text: string, exceptId?: string): boolean {
@@ -131,10 +153,14 @@ export function shownNote(msgs: readonly Msg[], m: Msg): string | undefined {
   if (m.code === DUP && m.step === "held") return dupByUnsure(msgs, m.text, m.id) ? DUP_UNSURE_NOTE : DUP_NOTE;
   return m.note;
 }
+/** (sentmsg-1130) 사람 손을 기다리는 말 — 「확인 못 함」 은 답이 이미 붙었으면 끝난 것으로 친다(단추 0). */
+export function waitsForHand(m: Msg): boolean {
+  return m.hand !== undefined && (m.step === "held" || m.step === "checking" || (m.hand === UNSURE && m.replies.length === 0));
+}
 /** 문턱이 열리면 자동으로 나갈 붙잡은 말. */
 /** (1.1.25 ㉯) 「이 말 보내기」 를 누를 수 있는가 — 눌러야만 나가는 말 + 마스터가 쉬기를 기다리는 말(오래 바쁜 마스터에게 지금 보내고 싶을 때) + 한 번 더 살피는 중인 말(최대 1분). */
 export function canSendNow(m: Msg): boolean {
-  return (m.step === "checking" && m.code === QUEUE_LOST) || needsClick(m) || (m.step === "held" && (m.code === AGED_REST || m.code === AGED_RECHECK));
+  return waitsForHand(m) || (m.step === "held" && (m.code === AGED_REST || m.code === AGED_RECHECK));
 }
 function autoHeld(m: Msg): boolean {
   return m.step === "held" && !needsClick(m);
@@ -270,13 +296,14 @@ export interface LimitView {
   stale?: boolean;
 }
 
-export type Health = "unknown" | "none" | "off" | "gate" | "busy" | "ready";
+export type Health = "unknown" | "none" | "off" | "gate" | "question" | "busy" | "ready";
 
 export const HEALTH_LABEL: Record<Health, string> = {
   unknown: "마스터 상태 확인 중",
   none: "마스터 준비 중",
   off: "마스터가 꺼져 있어요",
   gate: "마스터가 시작 확인을 기다려요",
+  question: "마스터가 고르기를 기다려요",
   busy: "마스터가 답하는 중",
   ready: "마스터가 듣고 있어요",
 };
@@ -308,6 +335,7 @@ export function healthOf(m: MasterRow | null | undefined): Health {
   if (m.agent_alive === false) return "off";
   if (m.agent_alive !== true) return "unknown"; // null = 등록 없는 좌석 등 · 「꺼져 있어요」라 말하지 않음(VERIFY 지적 11)
   if (m.gate_pending !== null && m.gate_pending !== undefined) return "gate";
+  if (m.question_open === true) return "question";
   return m.working ? "busy" : "ready";
 }
 
@@ -453,8 +481,7 @@ export class ChatCore {
   readonly transcriptArgs = (surfaceId: number, afterOffset: number, fromEnd: boolean): Record<string, unknown> => ({ socket: null, surfaceId, afterOffset, fromEnd });
 
   constructor(private readonly d: Deps) {
-    this.loadHold();
-    this.loadQueued();
+    this.loadBox();
     this.confirm = new ConfirmBook({ invoke: d.invoke, now: d.now, store: d.store, onChat: this.onChatScreen, transcriptArgs: this.transcriptArgs }, () => this.set({}));
     this.rail = new RailBook({ invoke: d.invoke, now: d.now, setTimeout: d.setTimeout, clearTimeout: d.clearTimeout, store: d.store, working: d.working }, () => this.set({}));
     this.results = new ResultBook({ invoke: d.invoke, now: d.now, store: d.store, onChat: this.onChatScreen }, () => this.set({}));
@@ -670,15 +697,9 @@ export class ChatCore {
 
   private applyRefusal(rid: string, beforePaste: boolean): boolean {
     if (beforePaste) {
-      const i = this.s.msgs.findIndex((x) => x.requestId === rid);
-      if (i < 0) return false;
-      const m = this.s.msgs[i];
-      if (["sending", "injected", "checking", "slow"].includes(m.step) && !m.queuedSeen && !m.userUuid && !queueEnded(m)) {
-        const held = { ...m, ...this.refusalHold("refused_before_paste") };
-        // 뒤 말이 이미 나갔거나 지금 나가는 길(재조회 · 응답 전)이면 옛 말이 그 뒤에 저절로 들어가지 않게 — 누르기.
-        const passed = this.overtaken(m) || this.s.msgs.slice(i + 1).some((x) => this.writing || x.sentAt !== null || x.step === "sending");
-        this.patchMsg(m.id, passed ? this.lost(held, "newer") : held);
-      }
+      const f = findTry(this.box, rid);
+      if (!f) return this.s.msgs.some((x) => x.requestId === rid); // 이미 읽힌 말의 늦은 사건 = 그대로
+      if (this.tell({ t: "answer", ...f, out: "refused" })) this.patchMsg(f.id, this.boxRec(f.id)?.place === "noted" ? this.refusalHold(REFUSED) : {});
       return true;
     }
     const [next, found] = applyRefusedById(this.s.msgs, rid);
@@ -687,7 +708,7 @@ export class ChatCore {
   }
 
   private refusalHold(code: string | undefined): Partial<Msg> {
-    return { step: "held", sentAt: null, code, notBefore: this.d.now() + HELD_REFUSED_BACKOFF_MS, note: "마스터 창에 확인할 것이 떠 있어서 쓰지 않았어요 — 작업 화면에서 답해 주세요. 그 확인이 끝나면 보낼게요." };
+    return { step: "held", sentAt: null, code, notBefore: this.d.now() + HELD_REFUSED_BACKOFF_MS, note: REFUSED_NOTE };
   }
 
   /**
@@ -756,78 +777,169 @@ export class ChatCore {
     this.d.goView?.(id);
   }
 
-  // ---------- 저장소(붙잡은 말만 원문 · §5-3 cys-chat-hold) ----------
+  // ---------- 보낸 말의 상자(judge/outbox · 저장 열쇠 하나) ----------
+  // 말이 어디 있고 사람이 눌러야 하는지는 상자만 안다. 화면의 말(Msg)에는 옮겨 적기만 한다(project).
 
-  private loadHold(): void {
-    let raw: string | null = null;
-    try {
-      raw = this.d.store.get(HOLD_KEY);
-    } catch {
-      return;
-    }
-    if (raw === null) return;
-    try {
-      const o = JSON.parse(raw) as { v?: unknown; items?: unknown };
-      if (o.v !== 1 || !Array.isArray(o.items)) return;
-      const msgs: Msg[] = [];
-      for (const it of o.items) { // (codex r1 4) 상한을 넘겨 저장된 말도 조용히 버리지 않는다(새 말은 상한 아래로 내려올 때까지 안 받음)
-        const x = it as { text?: unknown; at?: unknown };
-        if (typeof x.text !== "string" || typeof x.at !== "number") continue;
-        // ★저장소 글은 자동으로 보내지 않는다(codex 1R blocking — 저장소 변조·손상 글이 사람 표지를 달고 원장 무기록 오너 입력이 되는 길).
-        //   사람이 「이 말 보내기」를 눌러야(신뢰 클릭) 다듬기(composeOutbound)부터 다시 거쳐 새 말로 간다.
-        // 저장소 id 는 믿지 않는다 — 새 말 id(`m…`)와 겹칠 수 없는 내부 id(`r…`)를 준다(codex 2R blocking: 같은 id 로 복원 /clear 가 새 말 대신 선택되던 길).
-        msgs.push({ id: `r${msgs.length + 1}`, text: x.text, createdAt: x.at, sentAt: null, step: "held", code: RESTORED, note: "앱을 다시 켜기 전에 아직 보내지 않은 말이에요 — 보내려면 「이 말 보내기」를 눌러 주세요.", thread: [], replies: [] });
+  private box: Box = emptyBox();
+  /** 마지막으로 저장한 글(null = 열쇠 없음). */
+  private disk: string | null = null;
+  /** 켤 때 저장소를 못 읽었다 — 거기 남은 말을 덮어쓰지 않는다(이번 실행에서는 쓰지도 않는다). */
+  private blind = false;
+  /** 저장소에 들어 있는 말(id). 여기 없는 말은 앱을 끄면 사라지지만, 다시 켤 때 「아직 안 보낸 말」 로 나오지도 않는다. */
+  private stored = new Set<string>();
+  /** 새 열쇠로 옮긴 것이 확인되기 전까지 남겨 둔 옛 열쇠와, 거기 「아직 안 보낸 말」 로 적혀 있는 말(id). */
+  private oldKeys: string[] = [];
+  private oldIds: ReadonlySet<string> = new Set();
+
+  private boxRec(id: string): OutRec | undefined {
+    return this.box.recs.find((r) => r.id === id);
+  }
+
+  /** 상자에 일어난 일을 넣는다 — 받아들였으면 true. 저장과 화면은 뒤따르는 putMsgs 가 한다. */
+  private tell(...events: OutEvent[]): boolean {
+    const was = this.box;
+    this.box = events.reduce(next, was);
+    return this.box !== was;
+  }
+
+  private loadBox(): void {
+    const unread = new Set<string>();
+    const get = (k: string): string | null => {
+      try {
+        return this.d.store.get(k);
+      } catch {
+        unread.add(k);
+        return null;
       }
-      this.s = { ...this.s, msgs };
-    } catch {
-      /* 깨진 값은 읽지 않는다(지우지도 않는다) */
+    };
+    const raw = get(OUT_KEY);
+    this.blind = unread.has(OUT_KEY);
+    this.disk = raw;
+    this.box = load(raw) ?? emptyBox();
+    // ★저장소 글은 자동으로 보내지 않는다(codex 1R blocking — 저장소 변조·손상 글이 사람 표지를 달고 나가는 길) — load 가 모두 「눌러야」 로 읽고, 누르면 다듬기부터 다시 거친다.
+    const old = fromOld(get(HOLD_KEY), get(QUEUED_KEY)); // 옛 판의 말(되돌아갔다 온 때 포함)은 뒤에 잇는다
+    if (old.recs.length) {
+      const base = this.box.last;
+      const has = (r: OutRec) => this.box.recs.find((x) => x.text === r.text && x.at === r.at); // 지난번에 옮겼는데 옛 열쇠를 못 지웠다 — 같은 말을 두 줄로 만들지 않는다
+      const again = old.recs.flatMap((r) => has(r)?.id ?? []);
+      const recs = old.recs.filter((r) => !has(r)).map((r) => ({ ...r, no: r.no + base, id: `r${r.no + base}` }));
+      this.box = { ...this.box, last: base + old.last, recs: [...this.box.recs, ...recs] };
+      this.oldKeys = [HOLD_KEY, QUEUED_KEY].filter((x) => !unread.has(x));
+      this.oldIds = new Set([...again, ...recs.map((r) => r.id)]);
     }
+    this.stored = new Set(this.box.recs.map((r) => r.id)); // 옛 열쇠에 있는 말도 저장소에 있는 말이다
+    if (old.recs.length) this.saveBox();
+    const msgs = this.box.recs.map((r) => this.project({ id: r.id, text: r.text, createdAt: r.at, sentAt: null, step: "held", thread: [], replies: [] }));
+    this.s = { ...this.s, msgs: msgs.sort((a, b) => a.createdAt - b.createdAt) };
   }
 
-  /** 붙잡은 말만 저장 · 성공 여부를 돌려준다(쓰기 직전 「보내는 중」 영속 확인에 씀). */
-  private saveHold(msgs: readonly Msg[]): boolean {
-    const items = msgs.filter((m) => m.step === "held").map((m) => ({ id: m.id, text: m.text, at: m.createdAt }));
-    try {
-      if (items.length === 0) this.d.store.remove(HOLD_KEY);
-      else this.d.store.set(HOLD_KEY, JSON.stringify({ v: 1, items }));
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  // (F05) 이미 쓴 말은 옛 앱에서도 붙잡음으로 읽히지 않게 따로 둔다.
-  private hasQueued = false;
-  private loadQueued(): void {
-    try {
-      const o = JSON.parse(this.d.store.get(QUEUED_KEY) ?? "null");
-      if (o?.v !== 1 || !Array.isArray(o.items)) return;
-      const msgs: Msg[] = [];
-      for (const x of o.items) {
-        if (typeof x?.text !== "string" || !x.text.trim() || typeof x.sid !== "string" || !x.sid.trim() || typeof x.lost !== "boolean") continue;
-        if (![x.at, x.sentAt, x.seat, x.off].every((n) => Number.isSafeInteger(n) && n >= 0)) continue;
-        const m: Msg = { id: `h${msgs.length + 1}`, text: x.text, createdAt: x.at, sentAt: x.sentAt, seat: x.seat,
-          queue: { sid: x.sid, off: x.off, restored: "pending" }, step: "accepted", note: ACCEPTED_NOTE, queuedSeen: true, wrote: true, thread: [], replies: [] };
-        msgs.push(x.lost ? queueLost(m) : m);
+  /** 상자를 저장한다 — 참 = 저장소가 상자와 같다(한 번도 못 들어간 말은 빼고).
+   *  (sentfix-1230 S7) 다 안 들어가면 아직 저장소에 없는 말을 큰 것부터 빼고 나머지를 저장한다 — 큰 글 하나가 다른 말의 저장을 막지 않게.
+   *  drop = 저장소에 있는 이 말까지 뺀다(forget). */
+  private saveBox(drop?: string): boolean {
+    if (this.blind) return false;
+    const out = new Set([drop]);
+    const spare = this.box.recs.filter((r) => !this.stored.has(r.id) && r.id !== drop).sort((a, b) => b.text.length - a.text.length);
+    for (;;) {
+      const recs = this.box.recs.filter((r) => !out.has(r.id));
+      if (this.write(dump({ ...this.box, recs }))) {
+        this.stored = new Set(recs.map((r) => r.id));
+        break;
       }
-      this.hasQueued = msgs.length > 0;
-      if (msgs.length) this.s = { ...this.s, msgs: [...this.s.msgs, ...msgs].sort((a, b) => a.createdAt - b.createdAt) }; // 두 열쇠의 말을 쓴 차례대로
-    } catch { /* 깨진 값 · 읽기 실패 */ }
-  }
-
-  private saveQueued(msgs: readonly Msg[]): boolean {
-    const items = msgs.flatMap((m) => {
-      if (!m.queue || (!waitingInQueue(m) && m.code !== QUEUE_LOST)) return [];
-      return [{ text: m.text, at: m.createdAt, sentAt: m.sentAt, seat: m.seat, sid: m.queue.sid, off: m.queue.off, lost: m.code === QUEUE_LOST }];
+      const big = spare.shift();
+      if (!big) return false;
+      out.add(big.id);
+    }
+    this.oldKeys = this.oldKeys.filter((k) => {
+      try {
+        this.d.store.remove(k);
+        return false;
+      } catch {
+        return true; // 못 지우면 다음에 한 번 더 옮긴다 — 어느 쪽이든 눌러야 나간다
+      }
     });
+    if (this.oldKeys.length === 0) this.oldIds = new Set();
+    for (const id of this.oldIds) this.stored.add(id);
+    return true;
+  }
+
+  private write(s: string | null): boolean {
+    if (s === this.disk) return true;
     try {
-      if (items.length) this.d.store.set(QUEUED_KEY, JSON.stringify({ v: 1, items }));
-      else if (this.hasQueued) this.d.store.remove(QUEUED_KEY);
-      this.hasQueued = items.length > 0;
+      if (s === null) this.d.store.remove(OUT_KEY);
+      else this.d.store.set(OUT_KEY, s);
+      this.disk = s;
       return true;
     } catch {
       return false;
     }
+  }
+
+  /** 「보내는 중」 을 저장하지 못한 말을 써도 되는가 — 저장소에 「아직 안 보낸 말」 로 남아 있지 않을 때만(남으면 다시 켤 때 이미 간 말을 또 보내라고 권한다). 남아 있으면 먼저 뺀다. */
+  private forget(id: string): boolean {
+    return !this.stored.has(id) || (this.saveBox(id) && !this.stored.has(id));
+  }
+
+  private holdStore(id: string): void {
+    this.patchMsg(id, { step: "held", sentAt: null, code: STORE_FAILED, note: "앱 저장소에 쓸 수 없어 보내지 않았어요(같은 말이 두 번 가는 것을 막으려고) — 잠시 뒤 다시 해 볼게요.", notBefore: this.d.now() + HELD_REFUSED_BACKOFF_MS });
+  }
+
+  /** 상자의 자리와 손을 화면의 말에 옮겨 적는다. 상자에 없는 말(읽힘 · 못 받음)은 세션 기록이 정한 단계 그대로. */
+  private project(m: Msg): Msg {
+    const r = this.boxRec(m.id);
+    if (!r) {
+      const x: Msg = m.step === "checking" && m.note === SEEKING_NOTE ? { ...m, step: "slow", note: undefined } : m; // 볼 기록이 없어 찾기를 그만둔 말
+      return x.hand === undefined && !x.tried && !x.risk ? x : { ...x, hand: undefined, tried: undefined, risk: undefined };
+    }
+    const s = standOf(this.box, r);
+    const why = s.hand === "click" ? s.why : undefined;
+    const t = r.tries.at(-1);
+    const tried = r.tries.filter((x) => x.result !== "refused" && (x.sid === null || this.sessionId === null || x.sid === this.sessionId)).map((x) => ({ at: x.at, from: x.from, text: x.sent }));
+    const gone = r.tries.some((x) => x.result !== "refused" && x.result !== "dropped");
+    const p: Msg = { ...m, hand: why, risk: risky(r) || undefined, tried, wrote: r.tries.some((x) => x.result === "written") || undefined, queuedSeen: (gone && r.q) || undefined };
+    if (r.place === "noted") {
+      Object.assign(p, { requestId: undefined, sentText: undefined, unsure: undefined });
+      if (m.userUuid || m.thread.length) Object.assign(p, { userUuid: undefined, thread: [], replies: [], steps: undefined, stepsDropped: undefined, tail: undefined, turnClosed: undefined, absorbed: undefined, withNext: undefined }); // 그 기록은 이 말의 것이 아니었다
+      if (why === "failed") return { ...p, step: "failed", note: m.step === "failed" ? m.note : "보내지 못했어요." };
+      if (why === "dropped") return { ...p, step: "checking", code: QUEUE_REMOVED, note: QUEUE_REMOVED_NOTE };
+      if (!(m.step === "sending" && m.sentAt === null)) Object.assign(p, { step: "held", sentAt: null }); // 쓰기 직전 확인 중 = 「보내는 중」 그대로
+      if (why === "gap") return { ...p, code: QUEUE_LOST, note: LOOK_FAILED_NOTE };
+      if (why !== undefined && p.risk) return { ...p, step: "checking", code: QUEUE_LOST, note: this.lostNote(why) }; // 앞 시도가 갔을 수 있는 말에 「아직 안 보냈다」 고 하지 않는다
+      if (why === "restarted") return { ...p, code: RESTORED, note: RESTORED_NOTE };
+      if (why === NEWER) return { ...p, code: NEWER, note: NEWER_NOTE };
+      if (s.hand === "none" && s.wait) return { ...p, code: ORDER_WAIT, note: ORDER_WAIT_NOTE };
+      if (why !== undefined) return { ...p, code: why };
+      if (!BOX_CODES.has(m.code)) return p;
+      return r.tries.length && !gone ? { ...p, code: REFUSED, note: REFUSED_NOTE } : { ...p, code: AFTER_PREV, note: AFTER_PREV_NOTE };
+    }
+    Object.assign(p, { sentAt: t?.at ?? null, seat: t?.seat, requestId: t?.rid, sentText: t?.sent ?? m.text });
+    const keep = (...steps: Msg["step"][]) => steps.includes(m.step);
+    const refusedAtEnter = m.step === "checking" && m.code === "refused_at_write";
+    if (r.seen === "read") {
+      if (!r.old && keep("delivered", "replying", "replied")) return p; // 답이 붙은 채 「확인 못 함」
+      return r.place === "writing" ? { ...p, step: "sending" } : { ...p, step: "checking", code: UNSURE, note: this.recordMissing ? QUEUE_NORECORD_NOTE : UNSURE_AGAIN_NOTE, unsure: true }; // 다시 켠 뒤에는 거둘 길을 준다
+    }
+    if (r.place === "writing") return refusedAtEnter || keep("accepted") || r.seen === "dropped" ? p : { ...p, step: "sending" };
+    if (r.place === "put") return t?.result === "daemon" ? { ...p, step: "queued_hold" } : refusedAtEnter || keep("slow") ? p : { ...p, step: "injected", ...(BOX_CODES.has(m.code) ? { code: undefined, note: undefined } : {}) };
+    if (r.place === "queued" || (why === undefined && r.q)) return keep("slow") ? p : { ...p, step: "accepted", code: undefined, note: p.unsure ? UNSURE_NOTE : ACCEPTED_NOTE };
+    if (why !== undefined) return { ...p, step: "checking", code: QUEUE_LOST, note: this.lostNote(why) };
+    return keep("slow") ? p : { ...p, step: "checking", ...(BOX_CODES.has(m.code) && m.code !== "no_answer_yet" ? { code: undefined, note: SEEKING_NOTE } : m.note === undefined && r.old ? { note: SEEKING_NOTE } : {}) };
+  }
+
+  /** 갔는지 모르는 말의 안내 — 여기서 답을 볼 수 없으면 「답이 없을 때만」 이라고 하지 않는다. */
+  private lostNote(why: string): string {
+    return why === "norecord" || this.recordMissing ? QUEUE_NORECORD_NOTE : why === "gap" ? QUEUE_GAP_NOTE : QUEUE_LOST_NOTE;
+  }
+
+  /** 기록 짝짓기가 바꾼 것 → 상자에 일어난 일. */
+  private evidence(before: readonly Msg[], after: readonly Msg[]): OutEvent[] {
+    const read = (m: Msg) => m.step === "delivered" || m.step === "replying" || m.step === "replied";
+    return after.flatMap((m, i): OutEvent[] => {
+      const b = before[i];
+      if (read(m) && !read(b)) return [...(m.queuedSeen && !b.queuedSeen ? [{ t: "queued" as const, id: m.id }] : []), { t: "read", id: m.id }];
+      if (m.code === QUEUE_REMOVED && b.code !== QUEUE_REMOVED) return [...(m.queuedSeen && !b.queuedSeen ? [{ t: "queued" as const, id: m.id }] : []), { t: "dropped", id: m.id }];
+      return m.queuedSeen && !b.queuedSeen ? [{ t: "queued", id: m.id }] : [];
+    });
   }
 
   private putMsgs(msgs: Msg[], extra: Partial<ChatState> = {}): boolean {
@@ -838,6 +950,7 @@ export class ChatCore {
       this.pendingUser = this.pendingUser.filter((p) => now - p.seenAt <= SLOW_MS);
       const rm = rematchPending(kept, this.pendingUser);
       if (rm.changed) {
+        this.tell(...this.evidence(kept, rm.msgs));
         kept = rm.msgs;
         this.pendingUser = rm.pool;
         for (const m of kept) if (m.userUuid) this.consumed.add(m.userUuid);
@@ -847,19 +960,19 @@ export class ChatCore {
       const done = new Set(["replied", "failed"]);
       let drop = kept.length - LOG_MAX;
       // (1.1.21 · 통합 codex K 4R ②) 끝난 말 판정 = viewStep — 「확인 못 함」(내부 단계가 답함이어도)은 지우지 않는다(같은 글 막힘 근거 유지).
-      kept = kept.filter((m) => !(drop > 0 && done.has(viewStep(m)) && drop-- > 0));
+      kept = kept.filter((m) => !(drop > 0 && done.has(viewStep(m)) && !this.boxRec(m.id) && drop-- > 0));
     }
-    const saved = this.saveHold(kept);
-    this.saveQueued(kept); // 실패해도 쓰기 직전 붙잡음 저장 판정과 무관
-    this.set({ msgs: kept, ...extra });
+    const saved = this.saveBox();
+    const shown = kept.map((m) => this.project(m));
+    // 저장소에 못 들어간 말이 아직 안 나갔을 때만 알린다 — 이미 나간 말에 「안 보낸 말」 이라고 하면 같은 말을 또 치게 된다.
+    const unsafe = shown.some((m) => m.step !== "sending" && this.boxRec(m.id)?.place === "noted" && !this.stored.has(m.id));
+    const notice = unsafe ? (this.s.notice ?? DISK_NOTICE) : this.s.notice === DISK_NOTICE ? null : this.s.notice;
+    this.set({ msgs: shown, notice, ...extra });
     return saved;
   }
 
   private patchMsg(id: string, patch: Partial<Msg>): boolean {
-    // (TICKET=cysr-1121-ui K R1) 붙잡음으로 돌아가면 이번 시도의 보낸 글을 지운다 — 다음 시도는 원문에서 표지를 새로 만든다(표지 겹침 0).
-    //   (kfix ②·④) 이번 시도의 「썼음」·출처 불명·대기 들어감 표지도 시도와 함께 지운다.
-    const p = patch.step === "held" ? { ...patch, requestId: undefined, sentText: undefined, wrote: undefined, unsure: undefined, queuedSeen: undefined, queue: undefined } : patch;
-    return this.putMsgs(this.s.msgs.map((m) => (m.id === id ? { ...m, ...p } : m)));
+    return this.putMsgs(this.s.msgs.map((m) => (m.id === id ? { ...m, ...patch } : m)));
   }
 
   // ---------- 데몬 무리 ----------
@@ -946,20 +1059,32 @@ export class ChatCore {
     this.revive.observe(m, f.org); // (조각 5)
     const confirms = f.approvals === null || !m ? (f.approvals === null ? null : 0) : f.approvals.filter((x) => x === m.surface_id).length;
     const working = m ? m.working : null;
-    // masterRowOf 는 종료한 행을 거른다. 유효한 조회에서 그 좌석의 종료가 명시된 때만 근거로 쓴다.
-    const rows = (f.org as { surfaces?: unknown } | null)?.surfaces;
-    const msgs = settleSteps(this.s.msgs, this.d.now(), working).map((x) => {
-      if (!waitingInQueue(x) || m === undefined) return x;
-      if (!m) return Array.isArray(rows) && rows.some((r) => r?.role === "master" && r.surface_id === x.seat && r.exited === true) ? queueLost(x) : x;
-      if (m.surface_id !== x.seat || m.agent_alive === false || m.exited) return queueLost(x);
-      if (x.queue?.sid && m.registered_session_id && m.registered_session_id !== x.queue.sid) return queueLost(x);
-      const unreadable = !m.working && x.queue?.restored === "pending" && this.transcriptNone?.seat === m.surface_id; // 기록을 못 여는 좌석 = 읽혔는지 확인할 길이 없다
-      if (m.agent_alive === null) return unreadable && this.d.now() - (x.sentAt as number) >= SLOW_MS ? { ...x, step: "slow" as Step } : x; // 생존을 모름(손으로 띄운 마스터 등) = 「오래 걸려요」 까지만(종전 그대로)
-      if (!m.working && x.queue?.restored === "checked" && x.step === "slow") return queueLost(x);
-      if (unreadable) return queueLost(x);
-      return x;
-    });
+    const now = this.d.now();
+    const free = masterFree(m, f.approvals);
+    this.tell({ t: "free", seat: free ? (m as MasterRow).surface_id : null, at: now }, ...this.seatEvents(m, f.org), ...this.silentEvents(now));
+    // 쉬지 않는 것을 알면(일하는 중 · 확인할 것 · 고를 것) 「오래 걸려요」 의 120초도 멈춘다. 모르면(생존 미상 · 조회 실패) 종전처럼 보낸 때부터.
+    const occupied = !!m && (m.working || (confirms ?? 0) > 0 || m.question_open === true || (m.gate_pending !== null && m.gate_pending !== undefined));
+    const msgs = settleSteps(this.s.msgs, now, working, occupied ? null : (this.box.free?.since ?? 0));
     this.putMsgs(msgs, { master: m, health: healthOf(m), confirms, pollFailed: m === undefined });
+  }
+
+  /** 조회 값에서 본 좌석의 끝과 세션 바뀜. masterRowOf 는 종료한 행을 거른다 — 그 좌석의 종료가 적혀 있을 때만 근거로 쓴다. */
+  private seatEvents(m: MasterRow | null | undefined, org: unknown): OutEvent[] {
+    if (m === undefined) return [];
+    const seats = [...new Set(this.box.recs.flatMap((r) => r.tries.map((t) => t.seat)))];
+    if (m === null) {
+      const rows = (org as { surfaces?: unknown } | null)?.surfaces;
+      const ended = (seat: number) => Array.isArray(rows) && rows.some((r) => r?.role === "master" && r.surface_id === seat && r.exited === true);
+      return seats.filter(ended).map((seat) => ({ t: "ended", seat }));
+    }
+    const out: OutEvent[] = seats.filter((seat) => seat !== m.surface_id || m.agent_alive === false).map((seat) => ({ t: "ended", seat }));
+    if (m.registered_session_id) out.push({ t: "session", seat: m.surface_id, sid: m.registered_session_id });
+    return out;
+  }
+
+  /** 응답 없이 3초 넘은 쓰기 = 답을 모름. 응답이 오면 그 응답으로 바뀐다. */
+  private silentEvents(now: number): OutEvent[] {
+    return this.box.recs.filter((r) => r.place === "writing" && now - r.tries[r.tries.length - 1].at >= SENDING_SILENT_MS).map((r) => ({ t: "answer", id: r.id, n: r.tries.length - 1, out: "lost" }));
   }
 
   /** 사람이 보내기를 누름(또는 Enter) — 받아들였으면 true(화면이 입력칸을 비움) · 막혔으면 false(입력칸 그대로 · 안내 1줄).
@@ -1129,19 +1254,19 @@ export class ChatCore {
     this.screenDrop(); // (skydive-1a M1) 마스터에게 말을 보내면 남은 카드 = 거절
     this.yieldAged(); // (1.1.25 ㉯) 같은 말 겹침·줄 서기 판정보다 먼저 — 옛 말은 이제 눌러야 나가므로 새 말을 막지 않는다
     // (조각 3) 같은 글의 앞 말이 아직 끝나지 않았으면 이 말은 자동으로 보내지 않는다(사람이 같은 말을 다시 친 경우 · 불명 응답 뒤 다시 누름 포함).
+    const now = this.d.now();
+    const id = `m${now}-${++this.seq}`;
+    this.s = { ...this.s, notice: null };
     if (dupPending(this.s.msgs, text)) {
-      const dup: Msg = { id: `m${this.d.now()}-${++this.seq}`, text, createdAt: this.d.now(), sentAt: null, step: "held", code: DUP, note: dupByUnsure(this.s.msgs, text) ? DUP_UNSURE_NOTE : DUP_NOTE, thread: [], replies: [] };
-      this.s = { ...this.s, notice: null };
-      this.putMsgs([...this.s.msgs, dup]);
+      this.tell({ t: "add", id, text, at: now, ask: DUP });
+      this.putMsgs([...this.s.msgs, { id, text, createdAt: now, sentAt: null, step: "held", code: DUP, note: dupByUnsure(this.s.msgs, text) ? DUP_UNSURE_NOTE : DUP_NOTE, thread: [], replies: [] }]);
       return;
     }
     // 앞 말을 쓰는 중이거나 **앞서 붙잡힌(자동으로 나갈) 말이 있으면** 이 말은 그 뒤에 줄 선다 — 사람 지시의 앞뒤가 뒤집히지 않게(VERIFY 지적 1).
     //   ★(1.1.25 ㉯) 단 10분 넘은 말은 새 말을 막지 않는다(위 yieldAged) — 급히 하는 말(「멈춰」)이 옛 말 뒤에 서면 안 된다.
     const behind = this.writing || this.nextHeld(this.s.master) !== undefined;
-    const msg: Msg = behind
-      ? { id: `m${this.d.now()}-${++this.seq}`, text, createdAt: this.d.now(), sentAt: null, step: "held", code: AFTER_PREV, note: "앞 말이 전해진 뒤 이어서 보낼게요 — 그대로 두시면 돼요.", thread: [], replies: [], ...this.holdBase() }
-      : { id: `m${this.d.now()}-${++this.seq}`, text, createdAt: this.d.now(), sentAt: null, step: "sending", thread: [], replies: [], ...this.holdBase() };
-    this.s = { ...this.s, notice: null };
+    const msg: Msg = { id, text, createdAt: now, sentAt: null, thread: [], replies: [], ...this.holdBase(), ...(behind ? { step: "held", code: AFTER_PREV, note: AFTER_PREV_NOTE } : { step: "sending" }) };
+    this.tell({ t: "add", id, text, at: now });
     this.putMsgs([...this.s.msgs, msg]);
     if (!behind) await this.deliver(msg.id);
     else if (!this.writing) await this.pump();
@@ -1170,20 +1295,21 @@ export class ChatCore {
   /** (1.1.25 ㉯ · 독립 검증 굵은 것 2) 사용자가 새 말을 보냈다(새로 씀·이 말 보내기) → 기다리던 10분 넘은 말은 저절로 보내지 않는다.
    *  새 말의 뜻(「멈춰」 인지)은 알아맞히지 않는다 — 가장 새로운 말 뒤에 옛 지시가 들어가지 않게만 한다. */
   private yieldAged(): void {
-    const old = (m: Msg) => autoHeld(m) && this.aged(m);
-    if (this.s.msgs.some(old)) this.putMsgs(this.s.msgs.map((m) => (old(m) ? this.lost(m, "newer") : m)));
+    const old = this.s.msgs.filter((m) => autoHeld(m) && this.aged(m));
+    for (const m of old) this.lose(m.id, "newer");
   }
 
-  /** (1.1.25 ㉯) 이 말보다 늦게 받아들인 말이 ⑴ 먼저 쓰였거나(앞질러 감) ⑵ 이 말이 10분을 넘긴 뒤에 온 것인가.
-   *  yieldAged 가 못 잡는 때 = 새 말을 받을 때는 10분 안이었는데 그 뒤 앞질러짐 · 실패한 말 다시 보내기 · 쓰는 중이었다가 쓰기 직전 거절로 돌아옴. */
-  private overtaken(m: Msg): boolean {
-    const i = this.s.msgs.findIndex((x) => x.id === m.id);
-    return i >= 0 && this.s.msgs.slice(i + 1).some((x) => (x.sentAt !== null && x.step !== "sending") || x.createdAt - m.createdAt > HELD_MAX_AGE_MS);
+  /** (1.1.25 ㉯) 이 말이 10분을 넘긴 뒤에 받아들인 새 말이 있는가 — 실패한 말 다시 보내기 · 쓰기 직전 거절로 돌아온 말. 먼저 나간 뒤 말은 상자가 안다(standOf). */
+  private newerCame(m: Msg): boolean {
+    const no = this.boxRec(m.id)?.no ?? 0;
+    return this.box.recs.some((r) => r.no > no && r.at - m.createdAt > HELD_MAX_AGE_MS);
   }
 
-  private lost(m: Msg, why: AgedLoss): Msg {
-    this.agedRechecks.delete(m.id);
-    return { ...m, code: STALE, notBefore: undefined, note: AGED_LOSS_NOTE[why] };
+  /** 저절로 보낼 자격을 잃음 → 눌러야 나간다. */
+  private lose(id: string, why: AgedLoss): void {
+    this.agedRechecks.delete(id);
+    this.tell({ t: "ask", id, why: STALE });
+    this.patchMsg(id, { step: "held", sentAt: null, code: STALE, notBefore: undefined, note: AGED_LOSS_NOTE[why] });
   }
 
   /** (1.1.25 ㉯) 보내기 바로 앞에서 「모름」 → 다음 조회에 다시 본다 · AGED_UNKNOWN_MAX_MS 넘게 이어지면 누르기. */
@@ -1192,8 +1318,13 @@ export class ChatCore {
     const p = this.agedRechecks.get(id);
     const since = p && now - p.last <= AGED_UNKNOWN_GAP_MS ? p.since : now;
     this.patchMsg(id, { step: "held", sentAt: null, code: AGED_RECHECK, note: AGED_RECHECK_NOTE, notBefore: undefined, slowHolds: undefined });
-    if (now - since > AGED_UNKNOWN_MAX_MS) this.putMsgs(this.s.msgs.map((m) => (m.id === id ? this.lost(m, "unknown") : m)));
+    if (now - since > AGED_UNKNOWN_MAX_MS) this.lose(id, "unknown");
     else this.agedRechecks.set(id, { since, last: now });
+  }
+
+  /** (sentfix-1230 S1) 보내기 길에서 기다리는 사이 이 말이 끝났는가(읽힘 · 거둠) — 그 뒤로는 이 말에 아무것도 덧쓰지 않는다. */
+  private settled(id: string): boolean {
+    return this.boxRec(id)?.place !== "noted";
   }
 
   /** (1.1.25 ㉯) 보내기 길에서 기다리는 사이 이 말이 저절로 갈 자격을 잃었는가(새 말을 보냄 · 3초 조회가 세션 바뀜을 봄) — 그러면 손대지 않고 물러난다. */
@@ -1203,8 +1334,14 @@ export class ChatCore {
   }
 
   /** 다음에 문턱에 걸 붙잡은 말 = 가장 오래된 자동 말. 마스터가 쉬기를 기다리는 말은 건너뛴다(뒤 말을 막지 않음). */
-  private nextHeld(master: MasterRow | null | undefined): Msg | undefined {
-    return this.s.msgs.find((m) => autoHeld(m) && !this.waitsForRest(m, master));
+  private nextHeld(master: MasterRow | null | undefined, skip: (m: Msg) => boolean = () => false): Msg | undefined {
+    const msg = (r: OutRec) => this.s.msgs.find((m) => m.id === r.id);
+    const r = autoNext(this.box, (x) => {
+      const m = msg(x);
+      const stuck = m?.code === STORE_FAILED && (m.notBefore ?? 0) > this.d.now(); // 저장소를 기다리는 말은 뒤 말을 막지 않는다
+      return !m || stuck || this.waitsForRest(m, master) || skip(m);
+    });
+    return r && msg(r);
   }
 
   /** (1.1.25 ㉯) 보내기 바로 앞(이 판정과 쓰기 사이에 기다림 없음) — 세션 기록에 아직 모르는 것이 남았는가.
@@ -1218,7 +1355,7 @@ export class ChatCore {
    *  "unknown" = 이번 조회로는 모름(늦음·실패·행 없음) — 자격을 잃은 것이 아니다. 다음에 알게 된 값이 받아들일 때와 같은지로 다시 판정한다. */
   private agedVerdict(m: Msg, master: MasterRow | null | undefined): "ok" | AgedLoss {
     if (!(this.d.agedAutoSend ?? AGED_AUTO_SEND)) return "stale"; // (1.1.21 B안) 끔 = 10분 넘은 말은 늘 클릭
-    if (this.overtaken(m)) return "newer";
+    if (this.newerCame(m)) return "newer";
     if (!master) return "unknown";
     if (m.heldSeat === undefined) return "stale";
     // ★(독립 검증 굵은 것 1) 결속 세션을 받아들일 때 값과 견준다 — 세션 바뀜은 3초 조회만이 아니라 1초 조회·쓰기 직전 재조회에 먼저 실려 온다. 비어 있음(모름) = 다름.
@@ -1271,32 +1408,30 @@ export class ChatCore {
       if (v === "ok") return null;
       return v === "unknown" && now - (this.masterUnknownSince ?? now) <= AGED_UNKNOWN_MAX_MS ? null : v; // 조회가 늦은 것뿐이면 그대로 두고 다음 조회에서 다시
     };
-    const rest = (m: Msg) => autoHeld(m) && m.code !== AGED_REST && this.waitsForRest(m, this.s.master);
-    if (!this.s.msgs.some((m) => loss(m) !== null || rest(m))) return;
-    this.putMsgs(
-      this.s.msgs.map((m) => {
-        const why = loss(m);
-        if (why !== null) return this.lost(m, why);
-        if (!rest(m)) return m;
+    for (const m of this.s.msgs) {
+      const why = loss(m);
+      if (why !== null) this.lose(m.id, why);
+      else if (autoHeld(m) && m.code !== AGED_REST && this.waitsForRest(m, this.s.master)) {
         this.agedRechecks.delete(m.id);
-        return { ...m, code: AGED_REST, notBefore: undefined, note: AGED_REST_NOTE, slowHolds: undefined };
-      }),
-    );
+        this.patchMsg(m.id, { code: AGED_REST, notBefore: undefined, note: AGED_REST_NOTE, slowHolds: undefined });
+      }
+    }
   }
 
   /** (K-2) 사람이 붙잡은 말을 거둔다(「보내지 않기」) — 붙잡은 말(자동·클릭 대기 모두)만 · 쓰기 0 · 저장소에서도 지움. 같은 id 가 둘 이상이면 고르지 않는다. */
   discardHeld(id: string): void {
-    const hits = this.s.msgs.filter((x) => x.id === id);
-    if (hits.length !== 1 || (hits[0].step !== "held" && hits[0].code !== QUEUE_LOST)) return;
-    const next = this.s.msgs.filter((x) => x.id !== id);
-    // (TICKET=cysr-1121-ui K R1) 저장소에서 지운 것이 확인돼야 화면에서도 지운다 — 못 쓰면 말을 그대로 두고 알림(다시 켤 때 RESTORED 로 되살아나던 길).
-    const saved = hits[0].code === QUEUE_LOST ? this.saveQueued(next) : this.saveHold(next);
-    if (!saved) {
+    if (this.s.msgs.filter((x) => x.id === id).length !== 1) return;
+    const was = this.box;
+    if (!this.tell({ t: "discard", id })) return;
+    // (TICKET=cysr-1121-ui K R1) 저장소에서 지운 것이 확인돼야 화면에서도 지운다 — 못 쓰면 말을 그대로 두고 알림(다시 켤 때 되살아나던 길).
+    this.saveBox();
+    if (this.stored.has(id)) {
+      this.box = was;
       this.set({ notice: DISCARD_FAILED_NOTE });
       return;
     }
     this.agedRechecks.delete(id);
-    this.putMsgs(next);
+    this.putMsgs(this.s.msgs.filter((x) => x.id !== id));
   }
 
   /** (K-2) 말을 받아들일 때의 마스터 좌석·사람 입력 표지·결속 세션(마지막 조회 값) — 모르면 빈 칸(= 10분 뒤 사람 클릭). */
@@ -1306,29 +1441,54 @@ export class ChatCore {
     return { heldSeat: m.surface_id, heldStamp: m.human_input_stamp ?? "", heldSession: m.registered_session_id ?? undefined };
   }
 
-  /** 사람 클릭이 필요한 붙잡은 말(다시 켠 뒤 복원 · 10분 넘음) — 「이 말 보내기」를 눌렀을 때만(다듬기부터 다시 · 새 번호 · 지금 시각). 막히면 그 말은 그대로 둔다. */
+  /** 사람이 「이 말 보내기」·「다시 보내기」 를 누름 — 새 말을 만들지 않는다: 같은 기록에 시도를 하나 더한다(다듬기부터 다시). 막히면 그 말은 그대로 둔다. */
   async confirmHeld(id: string): Promise<void> {
     const hits = this.s.msgs.filter((x) => x.id === id);
     if (hits.length !== 1) return; // 같은 id 가 둘 이상이면 고르지 않는다
     const m = hits[0];
     if (!canSendNow(m)) return;
-    // 붙잡음을 대체할 때만 상한을 건너뛴다(상한 20 교착). 대기 말은 새 말처럼 상한도 본다.
-    const text = this.admit(m.text, m.step === "held");
+    const lost = m.step !== "held";
+    // 붙잡음은 상한을 건너뛴다(상한 20 교착). 갔는지 모르는 말은 새 말처럼 상한도 본다.
+    const text = this.admit(m.text, !lost);
     if (text === null) return;
-    if (m.code === QUEUE_LOST && sameTextDelivered(this.s.msgs, text, m.id)) {
+    if (lost && sameTextDelivered(this.s.msgs, text, m.id)) {
       this.set({ notice: SAME_DELIVERED_NOTE });
       return;
     }
-    if ((m.code === DUP || m.code === QUEUE_LOST) && dupPending(this.s.msgs, text, m.id)) {
+    const others = lost ? this.s.msgs.filter((x) => x.code !== QUEUE_LOST) : this.s.msgs; // 갔는지 모르는 같은 말 둘이 서로를 막지 않게
+    if ((m.code === DUP || lost) && dupPending(others, text, m.id)) {
       this.set({ notice: dupByUnsure(this.s.msgs, text, m.id) ? DUP_UNSURE_NOTICE : "같은 말이 아직 확인 중이에요 — 앞 말이 끝나면 보낼 수 있어요." });
       return;
     }
-    this.agedRechecks.delete(id);
-    this.putMsgs(this.s.msgs.filter((x) => x.id !== id));
-    await this.accept(text);
+    if (m.hand === undefined) this.tell({ t: "ask", id, why: STALE }); // 쉬기를 기다리던 말을 지금 보냄
+    await this.press(id, text);
   }
 
-  /** 확정 실패한 말을 사람이 다시 보냄(1회 · 새 번호). */
+  /** 누름을 상자에 넣고 차례가 되면 쓴다. 두 번 갈 수 있는 말은 마스터가 쉴 때만, 못 읽은 구간을 한 번 더 읽은 뒤에만 받는다. */
+  private async press(id: string, text: string): Promise<void> {
+    const rec = this.boxRec(id);
+    if (!rec) return;
+    if (risky(rec) && this.box.free === null) {
+      this.set({ notice: NOT_FREE_NOTICE });
+      return;
+    }
+    const looked = gapsOf(this.box, rec).length > 0;
+    if (looked) await this.scanGaps();
+    this.screenDrop(); // (skydive-1a M1) 마스터에게 말을 보내면 남은 카드 = 거절
+    this.agedRechecks.delete(id);
+    this.yieldAged();
+    const now = this.d.now();
+    if (!this.tell({ t: "press", id, at: now, looked, text })) return; // 읽는 사이 읽힌 것을 봤거나 마스터가 다시 바빠짐
+    const m = this.s.msgs.find((x) => x.id === id) as Msg;
+    const behind = this.writing || this.nextHeld(this.s.master)?.id !== id;
+    const again: Msg = { ...m, text, createdAt: now, sentAt: null, notBefore: undefined, slowHolds: undefined, userUuid: undefined, ...this.holdBase(), ...(behind ? { step: "held", code: AFTER_PREV, note: AFTER_PREV_NOTE } : { step: "sending", code: undefined, note: undefined }) };
+    this.s = { ...this.s, notice: null };
+    this.putMsgs([...this.s.msgs.filter((x) => x.id !== id), again]); // 지금 보내는 말이므로 화면에서는 맨 아래로(차례 번호는 그대로)
+    if (!behind) await this.deliver(id);
+    else if (!this.writing) await this.pump();
+  }
+
+  /** 확정 실패한 말을 사람이 다시 보냄(1회). */
   async retry(id: string): Promise<void> {
     const m = this.s.msgs.find((x) => x.id === id);
     if (!m || !canRetry(m) || this.writing) return;
@@ -1341,9 +1501,10 @@ export class ChatCore {
       this.set({ notice: dupByUnsure(this.s.msgs, m.text, m.id) ? DUP_UNSURE_NOTICE : "같은 말이 아직 확인 중이에요 — 그 말이 끝나면 다시 보낼 수 있어요." }); // (kfix2 ②) 확인 못 함 = 저절로 안 끝남
       return;
     }
-    const msg: Msg = { id: `m${this.d.now()}-${++this.seq}`, text: m.text, createdAt: this.d.now(), sentAt: null, step: "sending", thread: [], replies: [], retried: true, ...this.holdBase() };
-    this.putMsgs([...this.s.msgs.map((x) => (x.id === id ? { ...x, retried: true } : x)), msg]);
-    await this.deliver(msg.id);
+    const text = this.admit(m.text, true); // 저장소에서 되살린 말일 수 있다 — 다듬기부터
+    if (text === null) return;
+    this.patchMsg(id, { retried: true });
+    await this.press(id, text);
   }
 
   /** (TICKET=cysr-chat-held-win · ⓑ) 상태 확인 늦음으로 붙잡는다(바이트 0) — 연속 SLOW_HOLDS_MAX 회째면 자동 전송을 멈추고 사람 클릭 대기(STATUS_SLOW).
@@ -1352,6 +1513,7 @@ export class ChatCore {
     const cur = this.s.msgs.find((x) => x.id === id);
     if (cur && this.aged(cur)) return this.agedAgain(id); // (1.1.25 ㉯) 10분 넘은 말은 횟수가 아니라 이어진 시간으로(1분)
     const n = (cur?.slowHolds ?? 0) + 1;
+    if (n >= SLOW_HOLDS_MAX) this.tell({ t: "ask", id, why: STATUS_SLOW });
     if (n >= SLOW_HOLDS_MAX) this.patchMsg(id, { step: "held", sentAt: null, code: STATUS_SLOW, note: STATUS_SLOW_NOTE, notBefore: undefined, slowHolds: n });
     else this.patchMsg(id, { step: "held", sentAt: null, code, note, slowHolds: n });
   }
@@ -1379,7 +1541,7 @@ export class ChatCore {
         fresh = init === "stale" ? { master: undefined, approvals: null, obsAt: this.d.now(), timedOut: true } : await this.freshBounded();
         this.applyFresh(fresh);
       }
-      if (this.lostMeanwhile(id)) return;
+      if (this.settled(id) || this.lostMeanwhile(id)) return;
       if (fresh.timedOut) {
         // 아직 안 썼다(바이트 0) → 「확인 중」이 아니라 붙잡음 · 다시 확인되면 poll 이 문턱에 다시 건다.
         this.holdSlow(id, STATUS_TIMEOUT, "마스터 상태 확인이 늦어져서 아직 쓰지 않았어요 — 다시 확인되면 보낼게요.");
@@ -1405,11 +1567,11 @@ export class ChatCore {
       // (1.1.25 ㉯) 재조회를 기다리는 사이 기록에만 보이는 남의 입력(폰 원격 등)이 들어왔을 수 있다 → 한 번 더 끝까지 읽는다(로컬 읽기 · 첫 확인이 된 말만).
       //   읽는 시간은 관측 나이에 든다 — 오래 걸리면 아래 status_stale 이 막는다.
       const agedSettled2 = agedSettled && cur0 !== undefined && (this.d.agedAutoSend ?? AGED_AUTO_SEND) ? await this.readSettled(cur0.createdAt) : false;
-      if (this.lostMeanwhile(id)) return;
+      if (this.settled(id) || this.lostMeanwhile(id)) return;
       // (s79 · 독립 검증 V3) 재조회를 기다리는 사이 작업 화면으로 옮겼으면 쓰지 않는다 — 작업 화면에선 사람이 마스터 창에 직접 칠 수 있다(쓰기 0).
       //   대화 화면으로 돌아오면 poll 이 다시 문턱에 건다.
       if (!this.onChatScreen()) {
-        this.patchMsg(id, { step: "held", sentAt: null, code: "work_view", note: "작업 화면으로 옮겨서 아직 쓰지 않았어요 — 대화 화면으로 돌아오면 보낼게요." });
+        this.patchMsg(id, { step: "held", sentAt: null, code: "work_view", note: WORK_VIEW_NOTE });
         return;
       }
       const m = fresh.master as MasterRow;
@@ -1426,8 +1588,7 @@ export class ChatCore {
         const v = this.agedVerdict(msg, m);
         const why: AgedLoss | null = v !== "ok" ? v : this.sessionId !== m.registered_session_id ? "session" : !this.continuousSince(msg.createdAt) ? "stale" : null; // (kfix2 ①) 확인 뒤 재조회 사이에 시작점이 다시 잡혔어도 클릭
         if (why !== null || !pre.ok) {
-          this.agedRechecks.delete(id);
-          this.patchMsg(id, { step: "held", code: STALE, notBefore: undefined, note: AGED_LOSS_NOTE[why ?? "stale"] });
+          this.lose(id, why ?? "stale");
           return;
         }
         // 근거는 그대로인데 기록 읽기가 늦었거나 안 읽은 것이 남았을 뿐 → 다음 조회에 다시 본다.
@@ -1437,15 +1598,38 @@ export class ChatCore {
         }
         outText = pre.text;
       }
-      const sentAt = this.d.now();
-      // ★쓰기 전에 「보내는 중」을 먼저 영속한다 — 저장소에서 이 말이 붙잡음 목록에서 빠진 것이 확인돼야 쓴다(codex 1R blocking:
-      //   지우기 실패 + 불명 결과면 다시 켤 때 같은 말이 또 나가던 길). 저장 실패 = 쓰기 0 · 붙잡음 그대로.
-      if (!this.patchMsg(id, { step: "sending", sentAt, seat: m.surface_id, code: undefined, note: undefined, notBefore: undefined, sentText: outText })) {
-        this.patchMsg(id, { step: "held", sentAt: null, code: "store_failed", note: "앱 저장소에 쓸 수 없어 보내지 않았어요(같은 말이 두 번 가는 것을 막으려고) — 잠시 뒤 다시 해 볼게요.", notBefore: this.d.now() + HELD_REFUSED_BACKOFF_MS });
+      // 갔을 수 있는 말을 다시 쓰기 바로 앞 — 기록을 끝까지 한 번 읽는다. 그사이 읽힌 것이 보이면 둘째는 나가지 않는다.
+      const rec = this.boxRec(id);
+      const again = rec !== undefined && risky(rec);
+      const looked = again && (await this.look());
+      if (this.settled(id)) return;
+      if (again && !looked) {
+        this.tell({ t: "ask", id, why: "gap" });
+        this.patchMsg(id, { step: "held", sentAt: null });
         return;
       }
+      if (!this.onChatScreen()) return void this.patchMsg(id, { step: "held", sentAt: null, code: "work_view", note: WORK_VIEW_NOTE });
+      if (this.oldIds.has(id) && !this.forget(id)) return this.holdStore(id); // 옛 열쇠에 「아직 안 보낸 말」 로 남아 있다
+      // 저장소를 기다리는 앞 말을 앞지른다 — 이미 누른 말이라도 저절로 뒤따르지 않게 다시 묻는다.
+      const no = this.boxRec(id)?.no ?? 0;
+      this.tell(...this.s.msgs.filter((x) => x.code === STORE_FAILED && (this.boxRec(x.id)?.no ?? no) < no).map((x): OutEvent => ({ t: "ask", id: x.id, why: NEWER })));
+      const sentAt = this.d.now();
+      const past = this.nextHeld(m)?.id === id; // 쉬기를 기다리는 10분 넘은 앞 말은 건너뛴다
+      if (!this.tell({ t: "write", id, at: sentAt, seat: m.surface_id, sid: this.offset === null ? null : this.sessionId, from: this.offset, sent: outText, looked, past })) {
+        this.patchMsg(id, { step: "held", sentAt: null, code: AFTER_PREV, note: AFTER_PREV_NOTE });
+        return;
+      }
+      const n = (this.boxRec(id) as OutRec).tries.length - 1;
+      // ★쓰기 전에 「보내는 중」을 먼저 영속한다 — 저장소에 이 말이 「아직 안 보낸 말」 로 남아 있지 않은 것이 확인돼야 쓴다(codex 1R blocking:
+      //   지우기 실패 + 불명 결과면 다시 켤 때 같은 말이 또 나가던 길). 남아 있는데 고칠 수도 뺄 수도 없으면 쓰기 0 · 붙잡음 그대로.
+      if (!this.patchMsg(id, { step: "sending", sentAt, seat: m.surface_id, code: undefined, note: undefined, notBefore: undefined, sentText: outText }))
+        if (!this.forget(id)) {
+          this.tell({ t: "abort", id });
+          return this.holdStore(id);
+        }
       // ★쓰기 바로 앞에서 관측 나이를 다시 잰다(codex 3R blocking) — 영속·그리기가 늦어 마지막 입력줄 관측이 낡았으면 쓰지 않는다.
       if (this.d.now() - fresh.obsAt > this.obsLimit()) {
+        this.tell({ t: "abort", id });
         this.holdSlow(id, "status_stale", "마스터 입력줄 확인이 오래돼서 쓰지 않았어요 — 다시 확인되면 보낼게요.");
         return;
       }
@@ -1455,6 +1639,7 @@ export class ChatCore {
       let res: unknown;
       // (조각 3) 응답 없이 3초 = 「확인 중」(보내는 중이 끝없이 머물지 않게 · 다시 보내기 0). 응답이 오면 그 응답으로 바뀐다.
       const silent = this.d.setTimeout(() => {
+        this.tell(...this.silentEvents(this.d.now()));
         this.putMsgs(settleSteps(this.s.msgs, this.d.now(), null));
         this.scheduleReads();
       }, SENDING_SILENT_MS);
@@ -1469,7 +1654,9 @@ export class ChatCore {
       const step = stepFromOutcome(r.outcome);
       // ★1.1.16(S3-1): 데몬 요청 번호를 그 말에 붙인다(쓰기 직전 거부 사건과 번호로 짝짓기) · 먼저 온 사건이면 지금 적용한다(아래 patch 뒤).
       const rid = typeof r.result?.request_id === "string" && r.result.request_id.length > 0 ? r.result.request_id : undefined;
-      if (rid) this.patchMsg(id, { requestId: rid });
+      const was = this.s.msgs.find((x) => x.id === id);
+      const out = ({ injected: "written", held: "refused", failed: "failed", queued_hold: "daemon" } as const)[step as string as "injected"] ?? "lost";
+      this.tell({ t: "answer", id, n, out, rid });
       // (조각 5 · S1-5) 데몬이 찍은 사람 입력 차례 — 다음 말의 30초 쉼을 「내 보내기」면 걸지 않는 짝짓기 열쇠
       const hst = r.result?.human_input_stamp;
       if (typeof hst === "string" && hst !== "") {
@@ -1491,18 +1678,21 @@ export class ChatCore {
         if (w) this.patchMsg(id, confirmWritten(w));
         this.doubtfulAt.delete(id); // (codex r1 2) 응답 전에 읽힌 그 기록은 이 화면이 쓴 것이다
       }
-      const cur = this.s.msgs.find((x) => x.id === id);
-      const merged = cur ? mergeOutcome(cur, step) : {};
-      if (cur && merged.step === undefined) {
-        // 세션 기록으로 이미 「전달됨」 이상(또는 쓰기 직전 거부 사건) — 늦게 온 응답(written·불명)이 되돌리지 않는다.
-        if (cur.step === "checking") this.scheduleReads();
-      } else if (step === "held") {
+      const merged = was ? mergeOutcome(was, step) : {};
+      const place = this.boxRec(id)?.place;
+      if (step === "held" && place === "noted") {
         // 데몬 거부(바이트 0) — feed 대기 항목 없이 창만 떠 있을 수 있다(0.5 숫자 3 술어 차이) → 같은 말 재시도는 한동안 쉰다(3초마다 두드리지 않음 · 4군 ①).
-        this.patchMsg(id, { ...merged, ...this.refusalHold(code) });
+        this.patchMsg(id, this.refusalHold(code));
         return;
-      } else if (step === "failed") {
-        this.patchMsg(id, { ...merged, step, code, note: `보내지 못했어요${code ? ` (${code})` : ""}.` });
+      }
+      if (step === "failed" && place === "noted") {
+        this.patchMsg(id, { step: "failed", code, note: `보내지 못했어요${code ? ` (${code})` : ""}.` });
         return;
+      }
+      if (merged.step === undefined) {
+        // 세션 기록으로 이미 「전달됨」 이상(또는 쓰기 직전 거부 사건) — 늦게 온 응답(written·불명)이 되돌리지 않는다.
+        this.patchMsg(id, {});
+        if (was?.step === "checking") this.scheduleReads();
       } else {
         this.patchMsg(id, { ...merged, step, code, note: step === "queued_hold" ? "업데이트 중이라 차례를 기다려요 — 끝나면 데몬이 전달해요." : undefined });
         if (step === "injected" || step === "checking") this.scheduleReads();
@@ -1515,7 +1705,18 @@ export class ChatCore {
     }
     this.applyEarlyRefusal(id);
     // 이 말이 나갔으면(붙잡히지 않았으면) 다음 차례 1건 — 붙잡혔으면 멈춘다(뒤 말이 앞지르지 않게 · 다음은 poll 이 오래된 것부터).
-    if (this.s.msgs.find((x) => x.id === id)?.step !== "held") await this.pump();
+    if (this.boxRec(id)?.place !== "noted") await this.pump();
+  }
+
+  /** 다시 쓰기 바로 앞에 기록을 끝까지 읽는다 — 못 읽은 구간이 없고 지금 끝까지 닿았으면 참. 읽을 기록이 없는 좌석은 참(찾을 곳이 없다). */
+  private async look(): Promise<boolean> {
+    if (this.recordMissing) return true;
+    await this.scanGaps();
+    if (this.box.gaps.some((g) => g.sid === this.sessionId)) return false;
+    let gaveUp = false;
+    const r = await this.bounded(this.readSettledInner(() => gaveUp), AGED_READ_MAX_MS);
+    gaveUp = true;
+    return r === true;
   }
 
   /** (TICKET=cysr-chat-held-win) 상태 확인 늦음으로 붙잡힌 가장 오래된 자동 말을 이 조회 결과로 다시 본다(쓰기 0 · 단계 표시만).
@@ -1528,7 +1729,7 @@ export class ChatCore {
       const g = this.gateOf(fresh);
       if (!g.ok) this.patchMsg(old.id, { code: g.code, note: g.msg, slowHolds: undefined });
     }
-    const first = this.s.msgs.find((m) => autoHeld(m) && !this.aged(m));
+    const first = this.nextHeld(this.s.master, (m) => this.aged(m));
     if (!first || !slowHeld(first)) return;
     if (fresh.timedOut || fresh.master === undefined) {
       this.holdSlow(first.id, first.code as string, first.note ?? "");
@@ -1543,7 +1744,7 @@ export class ChatCore {
     if (this.watchOnly || this.writing || this.lastFreshTimedOut) return false;
     // pump·poll 과 같은 「가장 오래된 하나」 — 그 말이 쉼 중이면 뒤 말도 못 나간다.
     //   ★(1.1.25 ㉯) 10분 넘은 말은 세지 않는다 — 이미 도는 3초 조회의 답으로 판정한다(몇십 분을 기다리는 말 때문에 조회가 3배로 돌지 않게 · 끈 판과 같은 박자).
-    const first = this.s.msgs.find((m) => autoHeld(m) && !this.aged(m));
+    const first = this.nextHeld(this.s.master, (m) => this.aged(m));
     return !!first && !slowHeld(first) && (first.notBefore === undefined || now >= first.notBefore);
   }
 
@@ -1611,7 +1812,11 @@ export class ChatCore {
       const changed = prevWorking !== null && prevWorking !== this.lastWorking;
       if ((changed && (awaiting || this.lastWorking === false)) || (awaiting && outputSincePoll)) void this.readTranscript(); // 활동이 바뀐 틱 · 새 출력이 있던 틱
       else if (this.offset === null && fresh.master) void this.readTranscript(); // 마스터를 안 첫 틱에 세션 시작점을 잡아 둔다(보내기 길에서 그 RPC 를 빼려고)
-      else if (this.watching) void this.readTranscript("poll");
+      else if (this.watching || wantsRead(this.box, pollAt)) void this.readTranscript("poll");
+      const f = this.box.free;
+      // 읽을 기록이 없는 좌석 = 찾을 곳이 없으니 때가 되면 곧바로 · 읽기가 계속 실패함 = 120초 더 기다린 뒤 — 단추 없이 굳지 않게
+      const none = f !== null && this.transcriptNone?.seat === f.seat;
+      if (f && wantsRead(this.box, pollAt, none ? 0 : UNKNOWN_AFTER_MS) && this.tell({ t: "readEnd", seat: f.seat, sid: this.sessionId, startedAt: pollAt, none, failed: !none })) this.putMsgs(this.s.msgs);
       else if (this.pendingFile && this.d.now() >= this.pendingNextAt) void this.readTranscript("poll"); // (검증 고침3 N5) 파일 아직 없음 — 문이 지났으면 스스로 한 번 묻는다(되돌리기 켬은 pendingFile 0 = 1.1.18 그대로) // (1.1.19 · 검증 V4·V5) 놓친 사건·Tauri 쪽에서 사라진 watch 를 되찾는 안전망 — tail = RPC 0(없어졌으면 not_watching → 1.1.18 길)
       const now = this.d.now();
       this.markStale();
@@ -1653,67 +1858,49 @@ export class ChatCore {
     return this.d.invoke("chat_transcript", this.transcriptArgs(seat, from, false));
   }
 
-  private checkQueueSession(sid: string | null): void {
-    if (!sid) return;
-    const changed = (m: Msg) => waitingInQueue(m) && m.queue?.sid && m.queue.sid !== sid;
-    if (this.s.msgs.some(changed)) this.putMsgs(this.s.msgs.map((m) => changed(m) ? queueLost(m) : m));
+  /** 세션 기록의 시작점을 잡았다 — 그 앞의 안 읽은 구간은 상자가 따로 적고(규칙 3), 여기서 읽기 시작한다. */
+  private opened(seat: number, sid: string | null, end: number): void {
+    if (sid === null) return;
+    this.tell({ t: "session", seat, sid }, { t: "opened", sid, end });
+    this.putMsgs(this.s.msgs);
+    void this.scanGaps().then(() => {
+      if (wantsRead(this.box, this.d.now())) void this.readTranscript("again"); // 다 찾았는데 없으면 이 읽기가 「모름」 을 정한다
+    });
   }
 
-  private queueScanStarted = false;
-  private startQueueScan(seat: number): void {
+  private scanning: Promise<void> | null = null;
+  /** 못 읽은 구간을 앞에서부터 읽는다(한 번에 하나 · 24 MiB 까지). 실시간 읽기의 잠금·offset·보내기를 기다리게 하지 않는다. 읽은 만큼만 구간을 줄이고, 남은 것은 다음에 켜거나 누를 때 잇는다. */
+  private scanGaps(): Promise<void> {
+    this.scanning ??= this.scanGapsInner().finally(() => {
+      this.scanning = null;
+    });
+    return this.scanning;
+  }
+
+  private async scanGapsInner(): Promise<void> {
     const sid = this.sessionId;
-    if (!sid || this.offset === null) return;
-    this.checkQueueSession(sid);
-    if (this.queueScanStarted) return;
-    this.queueScanStarted = true;
-    const old = this.s.msgs.filter((m) => m.queue?.restored === "pending" && m.queue.sid === sid);
-    if (old.length) void this.scanQueued(old, seat, sid, this.offset);
-  }
-
-  // (F05) 시작점 앞쪽만 따로 읽는다. 실시간 읽기의 잠금·offset·보내기를 기다리게 하지 않는다.
-  private async scanQueued(old: Msg[], seat: number, sid: string, end: number): Promise<void> {
-    let from = old.reduce((n, m) => Math.min(n, m.queue!.off), end);
-    const records: Rec[] = [];
-    for (let i = 0; from < end && i < QUEUE_SCAN_MAX; i++) {
-      const r = await this.bounded(this.transcriptFrom(seat, from), AGED_READ_MAX_MS) as
-        { status?: unknown; session_id?: unknown; next_offset?: unknown; records?: unknown; reset?: unknown; skipped_bytes?: number } | null | typeof TIMED_OUT;
-      if (!r || r === TIMED_OUT || r.status !== "ok" || r.session_id !== sid || r.reset || r.skipped_bytes) break;
-      const next = r.next_offset;
-      if (typeof next !== "number" || !Number.isSafeInteger(next) || next <= from || !Array.isArray(r.records)) break;
-      // 읽는 사이 파일이 늘었으면 at 이 없는 레코드는 앞뒤를 가를 수 없다.
-      if (r.records.some((rec) => !rec || (next > end && !Number.isSafeInteger(rec.at)))) break;
-      for (const rec of r.records as Rec[]) {
-        if (rec.at === undefined || (rec.at >= from && rec.at < end)) records.push(rec);
-      }
-      from = next;
-    }
-    if (this.sessionId !== sid) return;
-    // 저장한 자리가 서로 다르면 그 자리부터 짝 후보로 넣는다. 새로 쓴 말은 옛 기록과 짝짓지 않는다.
-    const offsets = [...new Set(old.map((m) => m.queue!.off))].sort((a, b) => a - b);
-    let checked: Msg[] = [];
-    const used = new Set(this.consumed);
-    for (const [i, off] of offsets.entries()) {
-      checked.push(...old.filter((m) => m.queue!.off === off));
-      const part = records.filter((r) => r.at === undefined ? i === 0 : r.at >= off && r.at < (offsets[i + 1] ?? end));
-      const applied = applyRecords(checked, part, used);
-      checked = applied.msgs;
-      for (const u of applied.consumed) used.add(u);
+    const seat = this.s.master?.surface_id;
+    if (sid === null || seat === undefined) return;
+    for (let i = 0; i < QUEUE_SCAN_MAX; i++) {
+      const g = this.box.gaps.find((x) => x.sid === sid);
+      if (!g) return;
+      const r = await this.bounded(this.transcriptFrom(seat, g.from), AGED_READ_MAX_MS) as
+        { status?: unknown; session_id?: unknown; next_offset?: unknown; records?: unknown; reset?: unknown } | null | typeof TIMED_OUT;
+      if (this.sessionId !== sid) return;
+      if (!r || r === TIMED_OUT || r.status !== "ok" || r.session_id !== sid || r.reset) return;
+      const to = r.next_offset;
+      if (typeof to !== "number" || !Number.isSafeInteger(to) || to <= g.from || !Array.isArray(r.records)) return;
+      // 건너뛴 줄(skipped_bytes = 한 줄이 2 MiB 넘음)은 다시 읽어도 같다 — 사람이 친 말일 수 없는 크기라 읽은 것으로 친다.
+      // 구간의 끝은 실시간 읽기의 시작점이다 — 그 뒤 줄은 실시간 읽기의 것. 자리를 모르는 줄이 섞였으면 가를 수 없다.
+      if (r.records.some((rec) => !rec || (to > g.to && !Number.isSafeInteger(rec.at)))) return;
+      const recs = (r.records as Rec[]).filter((rec) => rec.at === undefined || rec.at < g.to);
+      const before = this.s.msgs.map((m) => this.project(m));
+      const applied = applyRecords(before, recs, this.consumed);
+      for (const u of applied.consumed) this.consumed.add(u);
       for (const d of applied.doubtful) if (d.removed) this.markForeign(d.r, this.d.now());
+      this.tell(...this.evidence(before, applied.msgs), { t: "gapRead", sid, from: g.from, to: Math.min(to, g.to) });
+      this.putMsgs(applied.msgs);
     }
-    const master = this.s.master;
-    this.putMsgs(this.s.msgs.map((m) => {
-      const was = old.find((x) => x.id === m.id);
-      if (!was || !m.queue || (!waitingInQueue(m) && m.code !== QUEUE_LOST) || m.userUuid) return m; // 읽는 사이 「전해지지 않았을 수」 로 바뀐 말에도 읽힌 근거는 붙인다
-      const hit = checked.find((x) => x.id === m.id)!;
-      if (!waitingInQueue(hit) && hit.code !== QUEUE_LOST) {
-        if (hit.userUuid) this.consumed.add(hit.userUuid);
-        return hit;
-      }
-      const failed = from < end || m.queue.off > end;
-      const off = failed ? m.queue.off : this.offset ?? end;
-      const next: Msg = { ...m, queue: { sid, off, restored: "checked" } };
-      return failed || (master?.agent_alive === true && !master.working) ? queueLost(next) : next;
-    }));
   }
 
   /** 세션 기록 시작점(파일 끝)을 잡는다 — 결과: ok(잡음) · none(조회는 끝났지만 기록 없음·오류) · stale(상한을 넘겼거나 더 새 조회에 밀려 결과를 버림).
@@ -1745,7 +1932,7 @@ export class ChatCore {
       this.contSince = this.d.now(); // (kfix2 ①) 파일 끝에서 시작 — 이 앞에 쓰인 레코드는 안 읽는다(시각 = 조회가 끝난 뒤라 보수 쪽)
       this.sessionId = typeof r.session_id === "string" ? r.session_id : null;
       this.confirm.startSession(this.sessionId, m.surface_id, r.next_offset);
-      this.startQueueScan(m.surface_id);
+      this.opened(m.surface_id, this.sessionId, r.next_offset);
       this.transcriptNone = null;
       void this.ensureWatch(); // (1.1.19 · CH-C) 시작점을 잡았으니 결속 파일 watch(조건이 안 맞으면 아무것도 안 함 · 보내는 중이면 다음 3초 조회에)
       return "ok";
@@ -1758,7 +1945,7 @@ export class ChatCore {
       this.contSince = this.d.now(); // (kfix2 ①) 새 파일은 0 부터 읽지만 앞 세션 파일의 안 읽은 끝은 버렸다 — 보수 쪽으로 지금부터
       this.sessionId = pending;
       this.confirm.startSession(pending, m.surface_id, 0);
-      this.startQueueScan(m.surface_id);
+      this.opened(m.surface_id, pending, 0);
       this.transcriptNone = null;
       this.pendingFile = true;
       this.pendingSendAt = null;
@@ -1767,6 +1954,7 @@ export class ChatCore {
       return "ok";
     }
     this.transcriptNone = { seat: m.surface_id, at: this.d.now() }; // (TICKET=cysr-chat-held-win) 보내기 길·조회 고리가 매번 다시 묻지 않게
+    this.putMsgs(this.s.msgs); // (sentfix-1230 G1) 「답이 없을 때만」 이라는 안내를 다음 조회까지 두지 않는다
     return "none";
   }
 
@@ -1954,7 +2142,7 @@ export class ChatCore {
           // 결속 세션이 바뀜(마스터 다시 켜짐·/clear) — 새 파일 끝에서 다시 시작(옛 오프셋으로 새 파일을 읽지 않는다)
           this.stopWatch();
           this.sessionId = sid;
-          this.checkQueueSession(sid);
+          if (sid !== null) this.tell({ t: "session", seat: m.surface_id, sid });
           this.consumed.clear();
           this.pendingUser = [];
           this.offset = null;
@@ -1991,13 +2179,14 @@ export class ChatCore {
         if (recs.length) this.confirm.onTail(recs);
         if (recs.length) this.results.onTail(recs); // (s79 조각 7) 답 속 경로
         if (recs.length) this.rail.onTail(recs); // (조각 6) 「팀 만드는 중」·「부서로 올리는 중」 표식
-        if (recs.length || (from !== this.offset && this.s.msgs.some((x) => x.queue?.sid === sid))) {
-          const applied = applyRecords(this.s.msgs, recs, this.consumed);
-          // enqueue 가 written 응답보다 먼저 와도 그때의 결속과 읽은 자리를 기억한다.
-          for (const x of applied.msgs) {
-            if (!x.queuedSeen || x.userUuid || !sid || x.queue?.restored === "pending") continue;
-            if (!x.queue || x.queue.sid === sid) x.queue = { ...x.queue, sid, off: this.offset };
-          }
+        const toEnd = typeof r.size === "number" && r.next_offset >= r.size;
+        // 읽어서 나온 근거를 먼저, 읽은 자리를 그다음에 넣고 한 번에 저장한다(자리만 저장되면 그 근거를 다시 못 찾는다).
+        const passed: OutEvent[] = sid === null ? [] : [{ t: "liveRead", sid, off: r.next_offset }, ...(toEnd ? [{ t: "readEnd" as const, seat: m.surface_id, sid, startedAt }] : [])];
+        if (!recs.length && this.tell(...passed)) this.putMsgs(this.s.msgs);
+        if (recs.length) {
+          const before = this.s.msgs.map((x) => this.project(x));
+          const applied = applyRecords(before, recs, this.consumed);
+          this.tell(...this.evidence(before, applied.msgs), ...passed);
           for (const u of applied.consumed) this.consumed.add(u);
           const readAt = this.d.now();
           const pooled = new Set(this.pendingUser.map((p) => p.r.uuid).filter((u): u is string => u !== null));
@@ -2023,7 +2212,7 @@ export class ChatCore {
           const out = applied.unmatched.filter((x) => !had.has(x.uuid)).map((x) => outsideLine(x, (u) => this.resultUuids.includes(u), readAt)).filter((x): x is Reply => x !== null);
           this.putMsgs(settleSteps(applied.msgs, this.d.now(), null), { stray: [...this.s.stray, ...fresh].slice(-LOG_MAX), outside: [...this.s.outside, ...out].slice(-LOG_MAX) });
         }
-        if (typeof r.size === "number" && r.next_offset >= r.size) this.lastFullRead = startedAt; // (kfix ①) 이 읽기가 파일 끝(그때 크기)까지 닿았다
+        if (toEnd) this.lastFullRead = startedAt; // (kfix ①) 이 읽기가 파일 끝(그때 크기)까지 닿았다
         if (typeof r.size !== "number" || r.next_offset >= r.size) return;
         if (tail && r.more !== true) return; // (C-4) tail = 읽기 상한에 걸렸을 때만 잇는다(끝의 미완 줄을 세 번 다시 읽지 않음 · 기존 명령 길은 1.1.18 그대로)
       }

@@ -23,7 +23,7 @@ import {
   alertsQuiet,
   coverageDeclaration,
 } from "./alertquiet";
-import { FEED_NOTE, FEED_NOTE_ALL, MasterWatch, badgeText, masterCannotAnswer, deptOff, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL, emptyFeedText, hiddenLine, splitFeed } from "./feedemergency";
+import { FEED_NOTE, FEED_NOTE_ALL, MasterWatch, badgeText, masterCannotAnswer, deptOff, SHOW_ALL_LABEL, SHOW_EMERGENCY_LABEL, emptyFeedText, hiddenLine, splitFeed, watchOfEvent } from "./feedemergency";
 import { FEED_TOAST_APPROVAL_TITLE, classifyPendingFeed, feedCreatedToastTitle, isConfirmableNotice, isEndedSeatRequest } from "./feedclass";
 // ★v0.14.51 편입(우리 main.ts): onDaemonEvent 가 쓰는 우리 순수 모듈 — 스텁이 아니라 **실물**을 샌드박스에 넣는다(문구·번호·큐 막힘 판정·출처 소켓 판정).
 import { seatNo, visibleNo, approvalRequestCopy, approvalStalledCopy, contextThresholdCopy, paneIdleCopy, masterIdleCopy, agentExitedCopy, deadmanCopy, roleTakeoverCopy, seatFolderDeniedCopy } from "./alertcopy";
@@ -73,6 +73,7 @@ const FN_NAMES = [
   "daemonToast",
   "daemonStickyToast",
   "daemonOsBanner",
+  "openChatFromAlert", // (1.1.30 · 묶음 8)
   "onDaemonEvent",
   // (1.1.19 · cysr-1119-s10b MD-CC) renderAlerts·updateCcStale·renderTasks 는 Control Center Live·작업 탭과 함께 빠졌다.
   "refreshFeed",
@@ -218,6 +219,8 @@ function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, 
     AUTH_RULES, STALL_EVENT_MS, seatLoginAt: new Map(), // (1.1.19 S8 · BA1)
     starvedLastPopAt: new Map(),
     starvedLastKey: new Map(),
+    MASTER_DEADMAN_TOAST: "master-deadman",
+    watchOfEvent, // 실물 — 본부와 부서를 가르는 판정(1.1.30 · 묶음 8)
     factoryResetting: false,
     resetCompleted: false,
     workspaces: [],
@@ -334,6 +337,33 @@ describe("TOAST 축 T-1 — 데몬 이벤트가 밀어 올린 사람 싱크 0", 
     await flush();
     expect(sb.calls["noteQueueExpired"]?.length ?? 0).toBe(1);
     expect(sb.calls["noteQueueExpired"][0]).toEqual(["dept-1", p]);
+  });
+  // (1.1.30 · 묶음 8) 본부 마스터가 멈춘 알림만 지속형(60초) + 누르면 대화 화면(고른 화면으로 저장하지 않는 visit). 부서 마스터·다른 역할·못 푼 데몬 = 종전 8초 · 누를 곳 없음.
+  test("master.deadman 본부 = 지속형 1장 · 누르면 컨트롤 센터를 닫고 visit(chat) · 알림을 거둠", async () => {
+    const sb = build({ quiet: false, ccOpen: true });
+    const visited: string[] = [];
+    sb.store.defaultSocketSlug = "base";
+    sb.store.viewsBoot = { registry: { visit: (id: string) => void visited.push(id), choose: () => visited.push("choose") } };
+    const ev = (payload: Record<string, unknown>) => ({ name: "master.deadman", category: "alert", surface_id: 1, socket_slug: "base", payload });
+    sb.fn.onDaemonEvent(ev({ role: "master", axis: "agent_dead" }));
+    sb.fn.onDaemonEvent(ev({ axis: "agent_dead" })); // 옛 데몬(role 없음) — 같은 장을 갱신
+    await flush();
+    expect([...sb.stickyMap.keys()]).toEqual(["master-deadman"]);
+    expect(sb.toasts.children.length).toBe(1);
+    const el = (sb.stickyMap.get("master-deadman") as { el: { onclick: (e: unknown) => void } }).el;
+    el.onclick({ target: { closest: () => null } });
+    expect(visited).toEqual(["chat"]);
+    expect(sb.calls["setCcOpen"]).toEqual([[false]]);
+    expect(sb.stickyMap.size).toBe(0);
+  });
+  test("master.deadman 부서 · 못 푼 데몬 · 식별표 모름 · 다른 역할 = 종전 그대로(지속형 0)", async () => {
+    for (const [slug, base, role] of [["dept-5", "base", "master"], ["unknown", "base", "master"], ["base", null, "master"], ["base", "base", "cso"]] as const) {
+      const sb = build({ quiet: false, slugs: { "dept-5": "/tmp/d5.sock" } });
+      sb.store.defaultSocketSlug = base;
+      sb.fn.onDaemonEvent({ name: "master.deadman", category: "alert", surface_id: 1, socket_slug: slug, payload: { role, axis: "agent_dead" } });
+      await flush();
+      expect([slug, role, sb.stickyMap.size, sb.toasts.children.length]).toEqual([slug, role, 0, 1]);
+    }
   });
   for (const c of EVENTS.filter((e) => !KEPT_IDS.includes(e.id))) {
     test(`quiet: ${c.id} → 박스 0 · OS 배너 0 · 알람 이력 0 · Feed 전환 0`, async () => {
@@ -972,7 +1002,8 @@ describe("TOAST 축 — 출처 핀 · 통짜 가드 금지 · 커버리지", () 
     //   daemonStickyToast 5 = master.idle + 우리 restore.retrying · role.takeover · seat.folder_denied + queue.starved(S5 미채택 · starvedNotice 블록 안)
     //   daemonOsBanner 5 = approval.request · context.threshold · agent.exited · master.deadman + queue.starved(사람 손일 때 · starvedNotice 블록 안)
     expect((body.match(/daemonToast\(/g) ?? []).length).toBe(10);
-    expect((body.match(/daemonStickyToast\(/g) ?? []).length).toBe(5);
+    //   (1.1.30 · 묶음 8) + master.deadman 본부 = 6
+    expect((body.match(/daemonStickyToast\(/g) ?? []).length).toBe(6);
     expect((body.match(/daemonOsBanner\(/g) ?? []).length).toBe(5);
     // 래퍼가 닿지 않는 직접 알람 이력 기록은 queue.starved 의 recordAlarm 하나뿐이고, 그 줄은 starvedNotice 블록 가드 안이다(가드 줄이 그 앞 · 블록 안 유일).
     expect((body.match(/(?<![A-Za-z0-9_.])recordAlarm\(/g) ?? []).length).toBe(1);

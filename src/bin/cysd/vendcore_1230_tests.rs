@@ -293,7 +293,9 @@ fn vc1230_n4_the_disk_is_written_only_after_every_message_has_a_place() {
     let state = include_str!("state.rs");
     let exit = &state[state.find("            let exiting_role = surf.role.lock().unwrap().clone();").expect("좌석이 꺼진 자리")..];
     let exit = &exit[..exit.find("            crate::governance::discard_expired_queue(&daemon, &surf, \"expired\");").expect("다음 걸음")];
-    let at = |n: &str| exit.find(n).expect("부르는 자리");
+    assert!(exit.contains("park_and_publish(&daemon, role, surf.id, dropped, disk);"), "꺼진 좌석의 글을 같은 함수로 주차한다");
+    let park = body(state, "\npub(crate) fn park_and_publish("); // 승계 길과 함께 쓰는 함수(1.1.31)
+    let at = |n: &str| park.find(n).expect("부르는 자리");
     assert!(at("daemon.persist_queue_state();") > at("drop_parked_expired(") && at("daemon.persist_queue_state();") > at("\"parked_overflow\");"), "글을 남기기 앞에 디스크에서 뺀다");
     assert!(at("\"parked_overflow\");") < at("drop_parked_expired("), "넘친 글을 남기기 앞에 알린다(알림이 디스크에 적는다)");
 }

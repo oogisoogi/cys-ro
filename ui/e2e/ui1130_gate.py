@@ -254,10 +254,11 @@ def main() -> int:
                 for scheme in ("light", "dark"):
                     tag = f"{w}×{hgt} {scheme}"
                     ctx, pg, errs = page(w, hgt, scheme, chat=False)
-                    # 앱을 다시 켠 자리: 보냈는데 못 찾은 말 하나 · 아직 안 보낸 말 하나
+                    # 앱을 다시 켠 자리: 보냈는데 못 찾은 말 하나 · 아직 안 보낸 말 하나. 기록을 읽던 좌석에서 보낸 말이어야 한다 —
+                    #   기록 번호 없이(sid null) 보낸 말은 1.1.30 부터 「확인이 오래 걸려요」 에 머물고 단추가 없다(sentfix-1230 G1 · brief_card_gate 가 봄)
                     pg.evaluate("""() => { const at = Date.now() - 60000;
                       localStorage.setItem('cys-chat-out', JSON.stringify({ v: 2, last: 2, passed: 0, gaps: [], live: null, recs: [
-                        { id: 'x', no: 1, text: '지난주 회의 내용을 세 줄로 정리해 주세요', at, place: 'put', tries: [{ at, seat: 1, sid: null, from: null, result: 'written' }] },
+                        { id: 'x', no: 1, text: '지난주 회의 내용을 세 줄로 정리해 주세요', at, place: 'put', tries: [{ at, seat: 1, sid: 'sess-0001-aaaa-bbbb', from: 0, result: 'written' }] },
                         { id: 'y', no: 2, text: '끝나면 표로도 만들어 주세요', at: at + 1000, place: 'noted', tries: [] }] })); }""")
                     keep = pg.evaluate("() => localStorage.getItem('cys-chat-out')")
                     pg.add_init_script(f"localStorage.setItem('cys-chat-out', {json.dumps(keep)});")
@@ -294,7 +295,7 @@ def main() -> int:
                     n0 = sends()
                     pg.click(".cv-msg button:has-text('다시 보내기')", timeout=4_000)
                     pg.clock.run_for(600)
-                    check(sends() == n0 and "마스터가 쉬면" in pg.inner_text(".cv-notice"), f"{tag} 일하는 마스터 = 안 나가고 까닭을 말함 「{pg.inner_text('.cv-notice')[:30]}」")
+                    check(sends() == n0 and "마스터가 쉰 뒤에도 받은 흔적이 없으면" in pg.inner_text(".cv-notice"), f"{tag} 일하는 마스터 = 안 나가고 까닭을 말함 「{pg.inner_text('.cv-notice')[:30]}」")
                     shot(pg, f"I-notfree-{w}x{hgt}-{scheme}")
                     pg.evaluate("() => { window.__CHAT.master.idle_secs = 999; }")
                     pg.clock.run_for(3_200)

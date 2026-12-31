@@ -103,6 +103,7 @@ def main() -> int:
             pg.add_init_script(CHAT_SHIM)
             pg.add_init_script(rail_shim)
             pg.add_init_script(SIZE_SHIM)
+            pg.add_init_script("localStorage.setItem('cys-narrow-fold', '0')")  # 여기서 재는 것 = 네 칸이 같은 폭일 때 보기 칸이 크기를 더 안 보냄. 좁은 창 접기(1.1.30)는 1280 에서 줄을 나눠 폭이 달라진다 → narrow_gate 가 봄
             if init:
                 pg.add_init_script(init)
             if view == "chat":

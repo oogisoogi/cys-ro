@@ -98,7 +98,8 @@ def main() -> int:
             pg.click("#btn-theme"); pg.wait_for_timeout(200)
             plus = pg.get_by_role("button", name="왼쪽 목록 글자 확대")
             minus = pg.get_by_role("button", name="왼쪽 목록 글자 축소")
-            pct = lambda: pg.evaluate("document.querySelector('.sp-wsfont-pct')?.textContent")
+            # 같은 모양의 「터미널 글자 크기」 줄(1.1.30)이 위에 생겼다 → 누른 단추와 같은 줄의 숫자를 읽는다
+            pct = lambda: plus.evaluate("(b) => b.parentElement.querySelector('.sp-wsfont-pct')?.textContent")
             check(pct() == "100%", f"화면 설정 % 표시 100% (got {pct()!r})")
             for _ in range(3):
                 plus.click()

@@ -24,6 +24,8 @@ import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "cysjavis-pack", "bin", "tests"))
+import sealed_home; sealed_home.seal()  # noqa: E402,E702  데몬이 진짜 집의 팩과 상태를 읽지 않게
 CYS = os.path.join(ROOT, "target", "debug", "cys")
 CYSD = os.path.join(ROOT, "target", "debug", "cysd")
 

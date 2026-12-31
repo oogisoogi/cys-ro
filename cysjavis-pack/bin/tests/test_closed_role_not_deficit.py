@@ -28,6 +28,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.dirname(HERE)
 sys.path.insert(0, BIN)
 sys.path.insert(0, HERE)
+import sealed_home; sealed_home.seal()  # noqa: E402,E702
 import javis_formation as fm  # noqa: E402
 import javis_orchestra as orch  # noqa: E402
 from test_v116_rb1_formation import _Base  # noqa: E402

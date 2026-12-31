@@ -47,6 +47,8 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "cysjavis-pack", "bin", "tests"))
+import sealed_home; sealed_home.seal(home=False)  # noqa: E402,E702  끊겨도 제 데몬을 남기지 않게(집은 스스로 지켜본다)
 CYS = os.path.join(ROOT, "target", "debug", "cys")
 CYSD = os.path.join(ROOT, "target", "debug", "cysd")
 DEPT = "probe"

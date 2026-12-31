@@ -8,6 +8,7 @@ target **제외** → ④untomb RPC(cys tombstone --remove) → ⑤observe: 묘�
 실행: python3 cysjavis-pack/bin/tests/test_phoenix_w2_untomb_fullcycle.py
 """
 import importlib.util, os, sys, re, json, shutil, subprocess
+import sealed_home; sealed_home.seal(home=False)  # noqa: E402,E702  끊겨도 제 데몬을 남기지 않게(집은 스스로 지켜본다)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.normpath(os.path.join(HERE, "..", "..", ".."))

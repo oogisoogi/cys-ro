@@ -49,6 +49,8 @@ import time
 
 SELF = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(SELF))
+sys.path.insert(0, os.path.join(REPO, "cysjavis-pack", "bin", "tests"))
+import sealed_home; sealed_home.seal(home=False)  # noqa: E402,E702  끊겨도 제 데몬을 남기지 않게(집은 스스로 지켜본다)
 N_CONN = 320
 PHASE_TIMEOUT = 10.0
 BOOT_TIMEOUT = 60.0

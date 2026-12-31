@@ -14,6 +14,7 @@
 실행: python3 cysjavis-pack/bin/tests/test_seat_revival.py
 """
 import importlib.util, json, os, re, shutil, subprocess, sys, time
+import sealed_home; sealed_home.seal(home=False)  # noqa: E402,E702  끊겨도 제 데몬을 남기지 않게(집은 스스로 지켜본다)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.normpath(os.path.join(HERE, "..", "..", ".."))

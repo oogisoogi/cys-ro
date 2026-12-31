@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 from unittest import mock
+import sealed_home; sealed_home.seal(home=False)  # noqa: E402,E702  끊겨도 제 데몬을 남기지 않게(집은 스스로 지켜본다)
 
 REPO = Path(__file__).resolve().parents[3]
 CYS, CYSD = [REPO / ('target/debug/' + n) for n in ('cys', 'cysd')]

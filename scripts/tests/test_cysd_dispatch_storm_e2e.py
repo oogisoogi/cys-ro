@@ -61,6 +61,8 @@ import time
 
 SELF = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(SELF))
+sys.path.insert(0, os.path.join(REPO, "cysjavis-pack", "bin", "tests"))
+import sealed_home; sealed_home.seal(home=False)  # noqa: E402,E702  끊겨도 제 데몬을 남기지 않게(집은 스스로 지켜본다)
 K = int(os.environ.get("CYS_STORM_K", "500"))
 SECS = float(os.environ.get("CYS_STORM_SECS", "10"))
 BOOT_SOFT = 256

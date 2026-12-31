@@ -13,6 +13,7 @@ CI 는 빌드 후 실행(게이트), 로컬 무빌드 실행은 skip. 라이브 
 실행: python3 cysjavis-pack/bin/tests/test_phoenix_e2e_replacement.py
 """
 import importlib.util, os, sys, time, json, shutil
+import sealed_home; sealed_home.seal(home=False)  # noqa: E402,E702  끊겨도 제 데몬을 남기지 않게(집은 스스로 지켜본다)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.normpath(os.path.join(HERE, "..", "..", ".."))  # tests/../../.. = repo root

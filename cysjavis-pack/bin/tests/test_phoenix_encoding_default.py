@@ -20,6 +20,7 @@ CI 는 잡 수준에서 PYTHONUTF8=1 을 두르고 돌아 이 조건을 본 적�
 실행: python3 cysjavis-pack/bin/tests/test_phoenix_encoding_default.py  (0=전건 PASS)
 """
 import json, os, shutil, signal, subprocess, sys, tempfile, time
+import sealed_home; sealed_home.seal(home=False)  # noqa: E402,E702  끊겨도 제 데몬을 남기지 않게(집은 스스로 지켜본다)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # PHOENIX_UNDER_TEST — 시험 대상 파일을 바꾼다(수정 전 판의 사본에 같은 시험을 돌려 빨강을 먼저 찍는 용도 · 형제 파일은 그 옆에서 찾는다).

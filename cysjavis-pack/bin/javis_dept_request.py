@@ -686,7 +686,7 @@ def render_create_card(r, gate, n_live):
         "  이름        %s" % r["display"],
         "  맡을 일     %s" % r["mission"],
         "  자리        Claude 3개가 새로 켜집니다(부서장·운영 담당·작업자) — 사용량이 그만큼 더 듭니다.",
-        "  켜진 자리   %s · 사용량(5시간·7일 한도)은 화면 왼쪽 아래 사용량 칸에서 보실 수 있습니다." % seats,
+        "  켜진 자리   %s · 사용량(5시간·7일 한도)은 화면 왼쪽 목록의 「사용량」 칸에서 보실 수 있습니다(상황판을 켜 두셨으면 그 안에 있습니다)." % seats,
         "  폴더        %s" % folder,
         "  로그인      %s" % login_line(r["login_needed"], r["trust"]),
         "  부서에 적어 둘 안내   %s  (전문: %s)" % (os.path.join(r["cwd"], "CLAUDE.md"),

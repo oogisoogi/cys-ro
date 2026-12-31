@@ -2829,6 +2829,9 @@ fn inject_on(
             "schedule.push",
             None,
         );
+        if queued.is_none() && crate::governance::lock_live_queue(daemon, surface).is_none() {
+            return Err("seat_exited".into()); // 그사이 끝난 좌석 — 보냈다고 적지 않는다
+        }
         if queued.is_none() {
             // ★v115-review 발견 6: 좌석 보류 큐 포화(상한) = 이 발화는 폐기됐다 — 무음 유실 금지 1줄.
             daemon.bus.publish("schedule.warning", "schedule", Some(sid),

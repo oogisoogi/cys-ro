@@ -5694,7 +5694,12 @@ pub fn seat_inject_guarded(
     if agent_seat_vacant_now(s) {
         let from = from_surface.map(cys::surface_ref);
         let fv = from.clone().map(serde_json::Value::String).unwrap_or(serde_json::Value::Null);
-        return SeatInject::HeldVacant(hold_for_vacant_seat(daemon, s, text, from, fv, method, None));
+        let held = hold_for_vacant_seat(daemon, s, text, from, fv, method, None);
+        // 그사이 끝난 좌석은 「가득 참」 이 아니다 — 못 넘겼다고 답해 부른 쪽이 다시 보내게 한다.
+        if held.is_none() && lock_live_queue(daemon, s).is_none() {
+            return SeatInject::WriterUnavailable;
+        }
+        return SeatInject::HeldVacant(held);
     }
     crate::delivery::record_audited(daemon, s.id, text, origin, from_surface);
     match s.write_tx.try_send(crate::state::WriteReq::Inject {
@@ -7619,7 +7624,9 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     drop(restored);
     // 보존소에 먼저 선 글 다음에 활성 글을 합친다. 인계 확정분은 배달 결판에 맡긴다.
     let mut dropped = owner_dropped;
-    dropped.extend(drain_active_except_inflight(&surface));
+    let waiting = drain_active_except_inflight(&surface);
+    dropped.extend(take_settled_holds(daemon, &surface));
+    dropped.extend(waiting);
     record_active_drain(daemon, id, role.as_deref(), &dropped, "surface_closed");
     drop(disk);
     if let Some((role, entries)) = parked {
@@ -15881,6 +15888,21 @@ pub(crate) fn drain_active_except_inflight(
         }
     });
     out
+}
+
+/// 닫는 좌석에 남은 글 가운데 **쓰다 멈춘 채 이미 결판난** 것(`write_holds`)을 꺼낸다. 결판이 끝나 배달 쪽이 다시
+/// 빼 가지 않으므로, 두고 닫으면 대기 파일에서도 사본에서도 빠진다. 아직 쓰는 중인 글은 표지가 없어 그대로 둔다.
+fn take_settled_holds(daemon: &Arc<Daemon>, s: &Arc<crate::state::Surface>) -> Vec<crate::state::QueueEntry> {
+    let mut q = s.pending_queue.lock().unwrap();
+    let mut holds = daemon.write_holds.lock().unwrap_or_else(|e| e.into_inner());
+    let (held, rest): (Vec<_>, Vec<_>) = q.drain(..).partition(|e| holds.remove(&e.id).is_some());
+    q.extend(rest);
+    drop(holds);
+    drop(q);
+    if !held.is_empty() {
+        daemon.persist_write_holds();
+    }
+    held
 }
 
 /// ★(0.14.31 · 리뷰 R2 · claude minor) **활성 큐 drain 의 원장 묘비.** 좌석 종료(`surface_closed`)·

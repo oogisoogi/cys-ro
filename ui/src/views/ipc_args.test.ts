@@ -377,8 +377,8 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   · ★1.1.31(w20-cysr-32-1231 · 의식적 재핀) handlers.rs는 주차 만기 알림 머리글을 자르기 전에 비밀값을 가리는 부분과 시험 넷만 바뀌었다.
   //     surface.send_text·surface.send_key 두 갈래와 state.rs의 PTY 쓰기는 그대로다.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "26f2386f9eb3dd581bae29750eaf9ad864281b80788e7da157d86cbe7e59f15c",
-    "src/bin/cysd/state.rs": "76291ed2345fb7ae34633a4dba1dc1c28794ece5f6d48dd2d12114ea55290f9e",
+    "src/bin/cysd/handlers.rs": "9bfbacf97d3be4cae8cf961bd64ec909eff9d9b5306a992b22d37dc9ee262bc3",
+    "src/bin/cysd/state.rs": "841a2578801419e24725706ff05ac345e42ad49ceb9d55b493ca17f76a8c0e78",
   };
   it("카드의 답을 못 넣은 까닭 — 화면이 가르는 데 쓰는 글이 데몬의 거절 글에 그대로 있다(TICKET=cysr1129-join-1230)", () => {
     for (const said of ["좌석에 답을 넣지 못했다({why})", "좌석에 답을 넣으려 했으나 들어간 것을 확인하지 못했다"]) expect(rs("src/bin/cysd/handlers.rs")).toContain(said);

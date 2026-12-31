@@ -8421,11 +8421,21 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     // claim_role 경로와 동일 규약(§migrate_seat_queue) — 두 경로가 갈라지면 한쪽만
                     // 고쳐지는 결함이 재발한다. 락 순서: disk → surfaces(roles 는 이미 반영됨).
                     if let Some(prev) = seat_takeover_from {
+                        governance::queue_lock_seam();
                         let disk = daemon.hold_queue_disk();
                         let surfaces = daemon.surfaces.lock().unwrap();
-                        // 새 좌석이 그사이 닫히거나 끝났으면 글을 옮기지 않고 구 좌석에 그대로 둔다(사라진 큐에 넣지 않게).
+                        // 새 좌석이 그사이 닫히거나 끝났으면 사라진 큐에 넣지 않고 역할 이름으로 주차한다 — 역할은 이미 구 좌석을 떠나
+                        // 거기 두면 다음 좌석이 물려받지 못한다.
                         let live = surfaces.get(&s.id).is_some_and(|x| Arc::ptr_eq(x, &s)) && migration_target_live(&s);
-                        if let Some(prev_s) = surfaces.get(&prev).filter(|_| live) {
+                        let prev_s = surfaces.get(&prev).cloned();
+                        if let Some(prev_s) = prev_s.as_ref().filter(|_| !live) {
+                            *prev_s.role.lock().unwrap() = None;
+                            *prev_s.caps.lock().unwrap() = crate::caps::Caps::for_role(None);
+                            drop(surfaces);
+                            let left = governance::drain_active_except_inflight(prev_s);
+                            crate::state::park_and_publish(daemon, &role_for_announce, prev_s.id, left, disk);
+                            crate::governance::persist_topology(daemon);
+                        } else if let Some(prev_s) = prev_s.as_ref() {
                             *prev_s.role.lock().unwrap() = None;
                             *prev_s.caps.lock().unwrap() = crate::caps::Caps::for_role(None);
                             migrate_seat_queue(daemon, prev_s, &s, &role_for_announce, disk);

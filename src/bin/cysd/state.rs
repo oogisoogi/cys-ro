@@ -831,6 +831,50 @@ pub fn park_queue_for_role(
     (keep, evicted, expired)
 }
 
+/// 좌석을 떠난 글을 역할 이름으로 주차하고, 넘친 것과 만기분을 까닭을 달아 알리고, 디스크에 확정한다(빈 목록 = 아무것도 안 함).
+/// 좌석의 자력 종료와 「승계받은 좌석이 바로 끝난 때」 가 함께 쓴다.
+pub(crate) fn park_and_publish(
+    daemon: &Arc<Daemon>,
+    role: &str,
+    from_surface: u64,
+    entries: Vec<QueueEntry>,
+    disk: std::sync::MutexGuard<'_, ()>,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let (parked, evicted, expired) =
+        park_queue_for_role(daemon, role, from_surface, entries);
+    // ★agy r1 ⑴: 게으른 만기 회수분을 **사유를 달아** 발행한다(종전엔 retain 이
+    //   조용히 지웠다 — 무음 유실). 주차 맵 잠금은 이미 풀렸다.
+    // 넘친 글도 알림(큐를 디스크에 적음)보다 먼저 남긴다.
+    // ★1.1.11(A4) 묘비 surface = 그 항목을 주차한 좌석(이벤트는 종전처럼 한 건 · 나가는 좌석).
+    for (from, ents) in &evicted {
+        crate::governance::record_active_drain(daemon, *from, Some(role), ents, "parked_overflow");
+    }
+    crate::governance::drop_parked_expired(daemon, None, &expired, disk);
+    if !evicted.is_empty() {
+        // 상한 초과분은 **조용히 사라지지 않는다** — 사유를 달고 폐기 발행.
+        // ★(1.1.10 · cysr-1110-winqueue Q1-A ②) 원장 묘비도(같은 서식 · 최선 노력 · 위에서 적음).
+        let evicted: Vec<QueueEntry> = evicted.into_iter().flat_map(|(_, v)| v).collect();
+        daemon.bus.publish(
+            "queue.dropped",
+            "queue",
+            Some(from_surface),
+            queue_dropped_payload("parked_overflow", &evicted, None),
+        );
+    }
+    daemon.persist_queue_state(); // ★1.1.30(N4) 주차분을 디스크에 확정 — 지우는 글을 파일에 남긴 **뒤**(앞이면 그 사이 꺼질 때 기록 없이 사라진다)
+    if !parked.is_empty() {
+        daemon.bus.publish(
+            "queue.parked",
+            "queue",
+            Some(from_surface),
+            queue_role_parked_payload(role, from_surface, &parked),
+        );
+    }
+}
+
 /// 만기 주차분 걷이(락을 **이미 쥔** 호출부용 · 반환 `(역할, 온 좌석, 항목들)`).
 ///
 /// ★두 소비자가 같은 규칙을 써야 한다: `park_queue_for_role`(주차할 때 편승 · 게으른 GC)과
@@ -9339,36 +9383,7 @@ impl Daemon {
             if !dropped.is_empty() {
                 match exiting_role.as_deref() {
                     Some(role) if !role.is_empty() => {
-                        let (parked, evicted, expired) =
-                            park_queue_for_role(&daemon, role, surf.id, dropped);
-                        // ★agy r1 ⑴: 게으른 만기 회수분을 **사유를 달아** 발행한다(종전엔 retain 이
-                        //   조용히 지웠다 — 무음 유실). 주차 맵 잠금은 이미 풀렸다.
-                        // 넘친 글도 알림(큐를 디스크에 적음)보다 먼저 남긴다.
-                        // ★1.1.11(A4) 묘비 surface = 그 항목을 주차한 좌석(이벤트는 종전처럼 한 건 · 나가는 좌석).
-                        for (from, ents) in &evicted {
-                            crate::governance::record_active_drain(&daemon, *from, Some(role), ents, "parked_overflow");
-                        }
-                        crate::governance::drop_parked_expired(&daemon, None, &expired, disk);
-                        if !evicted.is_empty() {
-                            // 상한 초과분은 **조용히 사라지지 않는다** — 사유를 달고 폐기 발행.
-                            // ★(1.1.10 · cysr-1110-winqueue Q1-A ②) 원장 묘비도(같은 서식 · 최선 노력 · 위에서 적음).
-                            let evicted: Vec<QueueEntry> = evicted.into_iter().flat_map(|(_, v)| v).collect();
-                            daemon.bus.publish(
-                                "queue.dropped",
-                                "queue",
-                                Some(surf.id),
-                                queue_dropped_payload("parked_overflow", &evicted, None),
-                            );
-                        }
-                        daemon.persist_queue_state(); // ★1.1.30(N4) 주차분을 디스크에 확정 — 지우는 글을 파일에 남긴 **뒤**(앞이면 그 사이 꺼질 때 기록 없이 사라진다)
-                        if !parked.is_empty() {
-                            daemon.bus.publish(
-                                "queue.parked",
-                                "queue",
-                                Some(surf.id),
-                                queue_role_parked_payload(role, surf.id, &parked),
-                            );
-                        }
+                        park_and_publish(&daemon, role, surf.id, dropped, disk);
                     }
                     _ => {
                         // ★(원작자 0.14.31 · 리뷰 R2) 원장 묘비 먼저(최선 노력 · 배치).

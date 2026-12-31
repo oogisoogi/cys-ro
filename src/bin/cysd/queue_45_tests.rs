@@ -73,6 +73,9 @@ pub(crate) fn seat(d: &Arc<Daemon>, role: &str) -> Seat {
 fn owner_close(d: &Arc<Daemon>, sid: u64) {
     let r = rpc(d, "surface.close", json!({"surface_id": sid, "owner_token": d.operator_token}));
     assert_eq!(r["ok"], true, "{r}");
+    if cfg!(windows) {
+        return; // 윈도우 ConPTY 는 자식이 끝나도 출력 파이프를 닫지 않아 종료 알림이 오지 않는다(닫기 자체는 위에서 끝났다)
+    }
     let until = Instant::now() + Duration::from_secs(10);
     while !d.bus.tail(200).iter().any(|e| e["name"] == "surface.exited" && e["surface_id"] == sid) {
         assert!(Instant::now() < until, "종료 처리 미완료");
@@ -308,5 +311,104 @@ fn cysr_1131_45_send_vacant_and_revive() {
         assert!(matches!(result, Err(QueueOpDenied::NotFound)));
         assert!(s.pending_queue.lock().unwrap().is_empty());
         assert_eq!(s.expired_queue.lock().unwrap().len(), 1);
+    });
+}
+
+/// 앞 판은 쓰다 멈춘 글 뒤에 대기 글이 있을 때 닫으면 앞 글이 대기 파일에서도 사본에서도 사라진다.
+#[test]
+fn cysr_1131_46_close_partial_and_waiting() {
+    fixture(|d, root| {
+        let target = seat(d, "worker");
+        let s = &target.0;
+        let (a, b) = (d.next_queue_entry("쓰다 멈춘 글".into(), None, "send"), d.next_queue_entry("뒤에 온 글".into(), None, "send"));
+        let (ia, ib) = (a.id.clone(), b.id.clone());
+        s.pending_queue.lock().unwrap().extend([a, b]);
+        // 부분 쓰기로 결판난 상태 = 예약은 쓰기로 확정된 채 남고 · 보류 표지가 있다.
+        let guard = Arc::new(crate::state::InjectGuard::new(None, s.output_gen.clone(), false, None));
+        assert!(guard.claim_for_write());
+        *s.inject_reservation.lock().unwrap() = Some(crate::state::InjectReservation { ids: vec![ia.clone()], guard });
+        d.write_holds.lock().unwrap().insert(ia.clone(), serde_json::from_value(json!({
+            "request_id": "r-46", "entry_ids": [ia], "kind": "partial_unknown", "reason": "journal", "body_offset": 3, "held_at": now_epoch()
+        })).unwrap());
+        d.persist_queue_state();
+        owner_close(d, s.id);
+        let copy = std::fs::read_to_string(crate::dropped_text::path(&d.socket_path, Some("worker"))).unwrap();
+        assert!(copy.contains("쓰다 멈춘 글") && copy.contains("뒤에 온 글"), "{copy}");
+        let wal = std::fs::read_to_string(root.path().join("queue-state.json")).unwrap();
+        assert!(!wal.contains(&ia) && !wal.contains(&ib), "버린 글이 대기 파일에 남았다: {wal}");
+        assert!(d.write_holds.lock().unwrap().is_empty());
+    });
+}
+
+/// 짝: 아직 쓰는 중인 글(표지 없음)은 닫아도 버린 것으로 적지 않는다 — 배달 쪽이 결판을 낸다.
+#[test]
+fn cysr_1131_46_close_keeps_inflight() {
+    fixture(|d, _| {
+        let target = seat(d, "worker");
+        let s = &target.0;
+        let e = d.next_queue_entry("쓰는 중인 글".into(), None, "send");
+        let id = e.id.clone();
+        s.pending_queue.lock().unwrap().push_back(e);
+        let guard = Arc::new(crate::state::InjectGuard::new(None, s.output_gen.clone(), false, None));
+        assert!(guard.claim_for_write());
+        *s.inject_reservation.lock().unwrap() = Some(crate::state::InjectReservation { ids: vec![id.clone()], guard });
+        owner_close(d, s.id);
+        assert!(s.pending_queue.lock().unwrap().iter().any(|e| e.id == id));
+        assert!(!d.bus.tail(200).iter().any(|e| e["name"] == "queue.dropped"));
+    });
+}
+
+/// 앞 판은 승계받은 새 좌석이 바로 끝나면 구 좌석에 역할과 글이 남아 다음 좌석이 물려받지 못한다.
+#[test]
+fn cysr_1131_46_takeover_target_exits() {
+    fixture(|d, _| {
+        let old = seat(d, "master");
+        old.0.seat_agent_cache.store(false, Ordering::Relaxed);
+        let e = d.next_queue_entry("구 좌석의 글".into(), None, "send");
+        let id = e.id.clone();
+        old.0.pending_queue.lock().unwrap().push_back(e);
+        let make = || {
+            let cwd = crate::state::state_dir(&d.socket_path).to_string_lossy().into_owned();
+            let r = rpc(d, "surface.create", json!({"cwd": cwd, "role": "master", "takeover_empty_seat": true}));
+            assert_eq!(r["ok"], true, "{r}");
+            Seat(d.get_surface(r["result"]["surface_id"].as_u64().unwrap()).unwrap())
+        };
+        let dd = d.clone();
+        before_lock(move || {
+            let sid = dd.roles.lock().unwrap()["master"];
+            dd.get_surface(sid).unwrap().exited.store(true, Ordering::Relaxed);
+        });
+        let gone = make();
+        assert!(old.0.role.lock().unwrap().is_none(), "구 좌석에 역할이 남았다");
+        assert!(gone.0.pending_queue.lock().unwrap().is_empty(), "끝난 좌석에 넣었다");
+        assert_eq!(d.parked_queues.lock().unwrap()["master"].entries[0].id, id);
+        let next = make();
+        let q = next.0.pending_queue.lock().unwrap();
+        assert_eq!(q.iter().filter(|e| e.id == id).count(), 1);
+        assert!(old.0.pending_queue.lock().unwrap().is_empty() && !d.parked_queues.lock().unwrap().contains_key("master"));
+    });
+}
+
+/// 앞 판은 넣기 직전에 끝난 빈 좌석을 「가득 참」 으로 읽어, 채널 글을 배달된 것으로 적고 다시 보내지 않는다.
+#[cfg(unix)]
+#[test]
+fn cysr_1131_46_vacant_exited_is_not_full() {
+    fixture(|d, _| {
+        let target = seat(d, "master");
+        let s = &target.0;
+        let send = || super::seat_inject_guarded(d, s, "채널 글", 0, crate::delivery::Origin::Channel, None, "channel.inbox");
+        *s.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
+        let until = Instant::now() + Duration::from_secs(10);
+        while !super::agent_seat_vacant_now(s) {
+            assert!(Instant::now() < until, "빈 좌석이 되지 않았다");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        s.exited.store(true, Ordering::Relaxed);
+        let gone = send();
+        s.exited.store(false, Ordering::Relaxed);
+        assert_eq!(gone, super::SeatInject::WriterUnavailable);
+        let full: Vec<_> = (0..100).map(|_| d.next_queue_entry("찬 글".into(), None, "send")).collect();
+        s.pending_queue.lock().unwrap().extend(full);
+        assert_eq!(send(), super::SeatInject::HeldVacant(None));
     });
 }

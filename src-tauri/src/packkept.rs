@@ -18,6 +18,7 @@ fn fresh(pack: &Path, pending: &Map<String, Value>, version: &str, told: &Map<St
         .iter()
         .filter(|(rel, e)| {
             matches!(e["kind"].as_str(), Some("healed" | "conflicted"))
+                && e["reason"].as_str() != Some("revert-merge") // 되돌린 것은 거꾸로다: 제자리 = 고치신 글 · .user = 병합본
                 && e["side"].as_str().is_some_and(|s| s.ends_with(".user") && pack.join(s).is_file())
                 && e["version"].as_str() == Some(version)
                 && told.get(rel.as_str()) != Some(&e["ts"])
@@ -92,6 +93,22 @@ mod tests {
         put(&p);
         let m = take(&pack, "9.9.9").expect("다시 바뀐 것을 말하지 않았다");
         assert!(m.contains("5개") && m.contains("외 2개"), "{m}");
+        let _ = std::fs::remove_dir_all(&pack);
+    }
+
+    /// 적색→녹색(이음새 읽기 ㉮): 사용자가 병합을 되돌린 파일은 말하지 않는다 — 고치신 글은 제자리에 있고 `.user` 는 병합본이라, 말하면 반대로 안내한다.
+    #[test]
+    fn a_reverted_merge_is_not_told_as_a_replaced_file() {
+        let pack = std::env::temp_dir().join(format!("cys-packkept-rev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&pack);
+        std::fs::create_dir_all(&pack).unwrap();
+        let row = |kind: &str, reason: Option<&str>, f: &str| {
+            std::fs::write(pack.join(format!("{f}.user")), "글").unwrap();
+            json!({"kind": kind, "side": format!("{f}.user"), "reason": reason, "version": "9.9.9", "ts": 10})
+        };
+        let p = json!({"a.md": row("healed", None, "a.md"), "b.md": row("conflicted", Some("merge-failed"), "b.md"), "c.md": row("conflicted", Some("revert-merge"), "c.md")});
+        let got: Vec<String> = fresh(&pack, p.as_object().unwrap(), "9.9.9", &Map::new()).into_iter().map(|(f, _)| f).collect();
+        assert_eq!(got, ["a.md", "b.md"]);
         let _ = std::fs::remove_dir_all(&pack);
     }
 

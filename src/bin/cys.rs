@@ -27358,10 +27358,12 @@ fn cycle_shrank_refuse(refusals: u32, shrank: &[(String, u64, u64)], kept: &dyn 
 
 /// 저장 앞 사본의 자리(역할마다 한 벌 · 다음 순환이 새로 뜸). 이름에 **어느 파일의 것인가**를 넣는다 — 차례 번호로 찾으면 자동 순환
 /// (세션 상태 · 할 일)과 손으로 맡긴 순환(할 일 · 세션 상태, 또는 `--save-file` 하나)의 차례가 달라 딴 파일의 사본을 알려 줬다
-/// (TICKET=cysr1130-join-1231 · codex j1130). 뒤의 여덟 글자 = 자리의 지문(다른 폴더의 같은 이름을 가른다).
+/// (TICKET=cysr1130-join-1231 · codex j1130). 뒤의 여덟 글자 = 자리의 지문(다른 폴더의 같은 이름을 가른다). 자리는 **폴더**만 푼다 —
+/// 파일까지 풀면 저장이 그 파일을 지운 뒤 지문이 바뀌어 처음의 사본을 못 찾는다.
 fn cycle_before_copy(state: &std::path::Path, role_todo: &str, file: &str) -> std::path::PathBuf {
     let path = std::path::Path::new(file);
-    let whole = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let folder = path.parent().and_then(|p| std::fs::canonicalize(p).ok());
+    let whole = folder.map_or_else(|| path.to_path_buf(), |p| p.join(path.file_name().unwrap_or_default()));
     let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     state.join(format!("{}{name}-{}.md", cycle_before_prefix(role_todo), &sha256_hex(&whole.to_string_lossy())[..8]))
 }
@@ -33107,6 +33109,12 @@ fn merge_audit_entry(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// 병합 대기 목록의 🛠 · ⚡ 줄에 적는 처방 — 제자리는 새 판의 글이고 고친 글은 `.user` 하나뿐이다. 되살리기가 맨 앞이고, 「내 것을 지킨다」 로 읽히지만
+/// 실은 새 판의 글로 굳히는 `--keep-mine` 은 여기 적지 않는다(파일 하나를 볼 때의 설명에는 뜻과 함께 있다).
+fn parked_copy_hint(rel: &str) -> String {
+    format!("cys pack-adopt {rel}(내 것 되살리기) | cys pack-merge --file {rel} [--to-local|--propose]")
+}
+
 /// ★1.1.16(7d · 원작자 v0.15.1 8deb3f99 「T2j · RULINGS HM1」 재구현): `--to-local` 은 사용자본을 `~/.cys/local/<rel>` 에 둔다. 그 자리의
 /// 사본을 실제로 읽는 것은 같은 이름의 스킬(`skills/`)뿐이고, `bin/`·`hooks/` 파일의 사본은 아무것도 읽지 않는다(로컬 훅 = 
 /// `~/.cys/local/hooks/<이벤트>.d/*.sh` 만 · `cysjavis-pack/hooks/cys-hook.sh:39`). 그 두 폴더면 거부 문장(이유 + 아무것도 바꾸지 않았음 +
@@ -33123,7 +33131,7 @@ fn to_local_no_reader_refusal(rel: &str) -> Option<String> {
     Some(format!(
         "⛔ 거부: '{rel}' 은 bin/·hooks/ 파일입니다 — --to-local 이 ~/.cys/local 에 두는 사본은 읽는 곳이 없어 내 수정이 꺼집니다\
          (그 사본을 실제로 읽는 것은 skills/ 의 스킬뿐). 아무것도 쓰거나 옮기거나 해소하지 않았습니다. 대신: 보관된 내 사본({rel}.user)을 \
-         팩 제자리에 되살리려면 cys pack-adopt {rel} · vendor 본을 그대로 쓰려면 cys pack-merge --file {rel} --keep-mine(보존본 정리).{own_hooks}"
+         팩 제자리에 되살리려면 cys pack-adopt {rel} · vendor 본을 그대로 쓰려면 cys pack-merge --file {rel} --keep-mine(보관본은 {rel}.user.prev-<시각> 으로 남음).{own_hooks}"
     ))
 }
 
@@ -33181,7 +33189,7 @@ fn run_pack_merge(
                     "  ⏸ {rel} — 내 수정본 유지 중, vendor {ver} 신버전이 {side} 에 대기\n     → cys pack-merge --file {rel} [--take-new|--keep-mine|--ai|--propose]"
                 ),
                 "healed" => println!(
-                    "  🛠 {rel} — vendor {ver} 로 치유됨, 내 수정본은 {side} 에 보존\n     → cys pack-merge --file {rel} [--to-local|--propose|--keep-mine(보존본 정리)]"
+                    "  🛠 {rel} — vendor {ver} 로 치유됨, 내 수정본은 {side} 에 보존\n     → {}", parked_copy_hint(rel)
                 ),
                 "kept-drift" => println!(
                     "  📌 {rel} — 내 수정본 제자리 보존 중(vendor {ver} 미전진 — 다음 전진 때 자동 병합)\n     → 그대로 두면 됨 · vendor 복귀: cys pack-heal {rel} (= --take-new)"
@@ -33204,7 +33212,7 @@ fn run_pack_merge(
                         );
                     } else {
                         println!(
-                            "  ⚡ {rel} — 자동 병합 실패({reason}) — vendor 본 적용·내 수정본 {rel}.user·조상 {rel}.base 보존{at_rest}\n     → cys pack-adopt {rel}(복권) | --to-local | --keep-mine(정리)"
+                            "  ⚡ {rel} — 자동 병합 실패({reason}) — vendor 본 적용·내 수정본 {rel}.user·조상 {rel}.base 보존{at_rest}\n     → {}", parked_copy_hint(rel)
                         );
                     }
                 }
@@ -33507,7 +33515,8 @@ fn run_pack_merge(
                 // disk==embed 검증을 선행한다. 어긋난 상태의 take-new 는 "정리"가 아니라 vendor 본
                 // 실기록이 명시 요청이므로 pack-heal 동일 경로로 위임(kept-drift arm 전례 — 기존
                 // .user 세대 보존 + 현 디스크 백업 + 3중 전진 + 원장 healed). keep-mine 은 문구를
-                // 사실화하고 .user(이 상태에서는 병합본 등의 유일 사본) 삭제 전 상태를 고지한다.
+                // 사실화한다. ★1.1.30(TICKET=cysr1130-join2-1231 · master#1ca436d4): .user 는 고친 글(또는 병합본)의
+                // 하나뿐인 사본이라 지우지 않고 .user.prev-<시각> 으로 남긴다 — 못 남기면 아무것도 바꾸지 않는다.
                 let disk_now = std::fs::read_to_string(&target).ok();
                 let disk_is_vendor = match embed_now {
                     // 임베드 소멸 rel — vendor 본 실체가 없어 비교 불능 = 종전 정리 거동 유지.
@@ -33527,22 +33536,29 @@ fn run_pack_merge(
                 let user_desc = if reason == "revert-merge" { "병합본" } else { "보존본" };
                 if dry_run {
                     if disk_is_vendor {
-                        println!("(dry-run · 쓰기 0) '{rel}' 보존본({rel}.user) 정리(vendor 본 유지 확정) 예정");
+                        println!("(dry-run · 쓰기 0) '{rel}' vendor 본 유지 확정 · 보존본({rel}.user)은 {rel}.user.prev-<시각> 으로 남길 예정");
                     } else {
                         println!(
-                            "(dry-run · 쓰기 0) '{rel}' — 내 수정 유지(현 디스크≠vendor 본) · {user_desc}({rel}.user) 삭제 예정"
+                            "(dry-run · 쓰기 0) '{rel}' — 내 수정 유지(현 디스크≠vendor 본) · {user_desc}({rel}.user)은 {rel}.user.prev-<시각> 으로 남길 예정"
                         );
                     }
                     return 0;
                 }
                 let prompt = if disk_is_vendor {
-                    format!("'{rel}' 보존본({rel}.user) 정리(vendor 본 유지 확정)?")
+                    format!("'{rel}' vendor 본 유지 확정 — 보존본({rel}.user)은 {rel}.user.prev-<시각> 으로 남깁니다. 정리?")
                 } else {
                     format!(
-                        "'{rel}' 내 수정 유지 — 현 디스크본은 vendor 본이 아니라 그대로 남고(다음 스윕부터 kept-drift 보존), {user_desc}({rel}.user)은 삭제됩니다. 정리?"
+                        "'{rel}' 내 수정 유지 — 현 디스크본은 vendor 본이 아니라 그대로 남고(다음 스윕부터 kept-drift 보존), {user_desc}({rel}.user)은 {rel}.user.prev-<시각> 으로 남깁니다. 정리?"
                     )
                 };
                 if confirm(&prompt) {
+                    let kept = match preserve_prior_user_generation(&dir, &rel, std::fs::read(&target).ok().as_deref()) {
+                        Ok(k) => k,
+                        Err(e) => {
+                            eprintln!("{e} — fail-closed 거부(무변경)");
+                            return 1;
+                        }
+                    };
                     resolve(&mut pending, ".user");
                     if kind == "conflicted" {
                         // 충돌 조상 사이드카 동반 정리(정리 확정 시에만 — 복권 경로는 .base 유지).
@@ -33556,11 +33572,14 @@ fn run_pack_merge(
                         &flag_list(&[if disk_is_vendor { "healed-cleanup" } else { "drift-keep-cleanup" }]),
                     ));
                     if disk_is_vendor {
-                        println!("✅ {rel} — vendor 본 유지 확정, 보존본 정리");
+                        println!("✅ {rel} — vendor 본 유지 확정");
                     } else {
                         println!(
-                            "✅ {rel} — 내 수정 유지(디스크=캡처본·재수정본 그대로 — 다음 스윕부터 kept-drift 보존), {user_desc}({rel}.user) 정리"
+                            "✅ {rel} — 내 수정 유지(디스크=캡처본·재수정본 그대로 — 다음 스윕부터 kept-drift 보존)"
                         );
+                    }
+                    if let Some(k) = kept {
+                        println!("   {user_desc}은 {} 에 남아 있습니다 — 되살리기: cys pack-adopt {rel} --from '{}'", k.display(), k.display());
                     }
                 }
                 0
@@ -33568,7 +33587,7 @@ fn run_pack_merge(
                 println!(
                     "'{rel}' 은 system 파일 — 직접 되쓰기하면 다음 스윕부터 제자리 보존(kept-drift)됩니다(vendor 전진 시 자동 병합·충돌은 vendor+.user 강등). 원장 해소:\n\
                      \x20 cys pack-merge --file {rel} --to-local  # 사용자본을 오버레이로(스킬 shadowing)\n\
-                     \x20 cys pack-merge --file {rel} --keep-mine # vendor 본 유지 확정(보존본 정리)\n\
+                     \x20 cys pack-merge --file {rel} --keep-mine # vendor 본 유지 확정(보존본은 {rel}.user.prev-<시각> 으로 남음)\n\
                      \x20 cys pack-adopt {rel}                    # 보존본을 팩 제자리로 복권(스윕 생존 검증)\n\
                      \x20 (되쓰기 후 vendor 복귀는 cys pack-heal {rel})\n\
                      보존본 위치: {}",
@@ -33710,7 +33729,8 @@ fn heal_prompt_line(kind: Option<&str>, ts: Option<u64>, rel: &str) -> String {
 /// 이번에 쓸 내용과 다르면 `{rel}.user.prev-<ts>[-n]` 으로 원자 개명해 이전 세대를 지킨다.
 /// conflicted(reason:capture-failed) 원장의 .user 는 자동 병합 실패 때 살아남은 유일 원본 —
 /// 단일 슬롯(.user) 재사용이 이를 침묵 클로버하면 영구 소실이었다(캡처 없음). 동일 내용이면
-/// 무조치(멱등 재실행의 세대 증식 방지) · 개명 실패 = Err(호출측 fail-closed 거부 의무).
+/// 무조치(멱등 재실행의 세대 증식 방지) · 같은 글이 이미 앞 세대에 있으면 그것을 돌려주고 늘리지 않는다
+/// (`pack.rs` `keep_prior_user` 와 같은 규칙 — 앞 세대를 걷는 곳이 없어 서로 다른 글만 쌓이게) · 개명 실패 = Err(호출측 fail-closed 거부 의무).
 fn preserve_prior_user_generation(
     dir: &std::path::Path,
     rel: &str,
@@ -33723,6 +33743,15 @@ fn preserve_prior_user_generation(
     if let Some(inc) = incoming {
         if std::fs::read(&prior).ok().as_deref() == Some(inc) {
             return Ok(None);
+        }
+    }
+    if let (Ok(old), Some(parent)) = (std::fs::read(&prior), prior.parent()) {
+        let mark = format!("{}.prev-", prior.file_name().unwrap_or_default().to_string_lossy());
+        let same = std::fs::read_dir(parent).into_iter().flatten().flatten().find(|e| {
+            e.file_name().to_string_lossy().starts_with(&mark) && std::fs::read(e.path()).is_ok_and(|b| b == old)
+        });
+        if let Some(e) = same {
+            return Ok(Some(e.path()));
         }
     }
     let ts = unix_now();
@@ -50525,6 +50554,16 @@ Check the spelling of the name, or if a path was included, verify that the path 
             assert_eq!(copy(&session), "처음의 세션 상태", "딴 파일의 사본을 알려 준다: {own:?}");
         }
         assert_eq!(copy(&todo), "처음의 할 일");
+        // 폴더를 다른 길(이어 둔 이름)로 불러도, 그 파일이 지워진 뒤에도 처음의 사본을 찾는다.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&round, dir.join("link")).unwrap();
+            let by_link = dir.join("link/SESSION_STATE.md").to_string_lossy().into_owned();
+            assert_eq!(copy(&by_link), "처음의 세션 상태", "이어 둔 폴더로 부르면 못 찾는다");
+            std::fs::remove_file(&session).unwrap();
+            assert_eq!(copy(&by_link), "처음의 세션 상태", "파일이 지워지면 못 찾는다");
+            std::fs::write(&session, "끝").unwrap();
+        }
         // 이름이 같아도 자리가 다르면 다른 사본이고, 뒤늦게 든 파일은 그때 뜬다.
         let far = file(&other, "SESSION_STATE.md", "딴 폴더의 것");
         assert_eq!(copy(&far), "");
@@ -52845,11 +52884,11 @@ Check the spelling of the name, or if a path was included, verify that the path 
 
     /// ★성찰 차단 수리 2R-1 핀(keep-mine 절): revert-merge 상태의 --keep-mine 은 디스크(캡처
     /// 원본)를 그대로 두는 정리(문구 사실화 — "vendor 본 유지 확정" 오보 금지)이며, 다음 스윕이
-    /// 이를 kept-drift 로 보존함을 실스윕으로 증명한다(.user 삭제는 프롬프트 고지 후 확정 정리).
+    /// 이를 kept-drift 로 보존함을 실스윕으로 증명한다(.user 의 병합본은 .user.prev-<시각> 으로 남는다).
     #[test]
     fn conflicted_revert_state_keep_mine_keeps_disk_and_survives_sweep() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (td, rel, _embed, captured, _merged_disk, _env) = t4_revert_state_fixture("revkm");
+        let (td, rel, _embed, captured, merged_disk, _env) = t4_revert_state_fixture("revkm");
         let rc = run_pack_merge(
             Some(rel.clone()), false, true, false, false, false, true, false, false, false, None,
         );
@@ -52859,7 +52898,8 @@ Check the spelling of the name, or if a path was included, verify that the path 
             captured,
             "디스크=캡처 원본 무변경(내 수정 유지)"
         );
-        assert!(!td.join(format!("{rel}.user")).exists(), "보존본 정리(고지 후 삭제)");
+        assert!(!td.join(format!("{rel}.user")).exists(), ".user 자리는 비운다");
+        assert_eq!(prev_texts(&td, &rel), [merged_disk], "병합본이 앞 세대로 남는다");
         assert!(cys::pack::load_merge_pending(&td).get(&rel).is_none(), "원장 해소");
         // 다음 스윕: manifest==hash(embed)(vendor 미전진) ∧ disk≠embed → L2 kept-drift 보존.
         cys::pack::install(false, None).expect("재스윕");
@@ -52870,6 +52910,74 @@ Check the spelling of the name, or if a path was included, verify that the path 
         );
         assert_eq!(t4_ledger_kind(&td, &rel).as_deref(), Some("kept-drift"), "kept-drift 정규화");
         let _ = std::fs::remove_dir_all(td.parent().unwrap());
+    }
+
+    /// `<rel>.user.prev-*` 의 글들(차례 고정).
+    fn prev_texts(td: &std::path::Path, rel: &str) -> Vec<String> {
+        let prior = td.join(format!("{rel}.user.prev-"));
+        let mark = prior.file_name().unwrap().to_string_lossy().into_owned();
+        let mut v: Vec<String> = std::fs::read_dir(prior.parent().unwrap()).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&mark))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap()).collect();
+        v.sort();
+        v
+    }
+
+    /// 적색→녹색(TICKET=cysr1130-join2-1231 · master#1ca436d4): 새 판이 고친 파일을 바꾼 뒤의 `--keep-mine --yes`(그리고 `--take-new --yes`)가 하나뿐인
+    /// 고친 글(`.user`)을 지우지 않고 앞 세대로 남긴다 · 남은 것으로 되살릴 수 있다 · 같은 글은 늘지 않는다 · 못 남기면 아무것도 바꾸지 않는다.
+    #[test]
+    fn n2_settling_on_the_vendor_text_keeps_the_only_copy_of_mine() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (kind, take_new) in [("healed", false), ("conflicted", false), ("healed", true), ("conflicted", true)] {
+            let (td, rel, embed, _env) = t4_system_fixture(&format!("n2keep-{kind}-{take_new}"));
+            let user = td.join(format!("{rel}.user"));
+            let settle = |mine: &str| {
+                std::fs::write(td.join(&rel), &embed).unwrap();
+                std::fs::write(&user, mine).unwrap();
+                t4_write_ledger(&td, &rel, serde_json::json!({"kind": kind, "side": format!("{rel}.user"), "version": "0", "ts": 0}));
+                run_pack_merge(Some(rel.clone()), take_new, !take_new, false, false, false, true, false, false, false, None)
+            };
+            assert_eq!(settle("MY-EDIT"), 0, "{kind}");
+            assert!(!user.exists() && t4_ledger_kind(&td, &rel).is_none(), "{kind}: 정리는 종전대로 끝난다");
+            assert_eq!(prev_texts(&td, &rel), ["MY-EDIT"], "{kind} take_new={take_new}: 하나뿐인 고친 글을 지웠다");
+            assert_eq!(settle("MY-EDIT"), 0);
+            assert_eq!(prev_texts(&td, &rel), ["MY-EDIT"], "{kind}: 같은 글이 또 쌓였다");
+            assert_eq!(settle("MY-EDIT-2"), 0);
+            assert_eq!(prev_texts(&td, &rel), ["MY-EDIT", "MY-EDIT-2"], "{kind}: 다른 글은 둘 다 남는다");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let folder = user.parent().unwrap().to_path_buf();
+                std::fs::write(td.join(&rel), &embed).unwrap();
+                std::fs::write(&user, "MY-EDIT-3").unwrap();
+                t4_write_ledger(&td, &rel, serde_json::json!({"kind": kind, "side": format!("{rel}.user"), "version": "0", "ts": 0}));
+                std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+                let rc = run_pack_merge(Some(rel.clone()), take_new, !take_new, false, false, false, true, false, false, false, None);
+                std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+                assert_eq!(rc, 1, "{kind}: 못 남겼는데 끝났다고 했다");
+                assert_eq!(std::fs::read_to_string(&user).ok().as_deref(), Some("MY-EDIT-3"));
+                assert_eq!(t4_ledger_kind(&td, &rel).as_deref(), Some(kind), "{kind}: 거절인데 장부가 바뀌었다");
+                std::fs::remove_file(&user).unwrap();
+            }
+            // 남은 글로 되살린다 — 끝 말이 알려 주는 명령 그대로.
+            let kept = std::fs::read_dir(user.parent().unwrap()).unwrap().flatten().map(|e| e.path())
+                .find(|p| p.to_string_lossy().contains(".user.prev-") && std::fs::read_to_string(p).is_ok_and(|t| t == "MY-EDIT")).unwrap();
+            cys::pack::install(false, None).expect("스윕");
+            assert_eq!(run_pack_adopt(Some(rel.clone()), false, Some(kept.display().to_string()), false, true), 0, "{kind}: 되살리기");
+            assert_eq!(std::fs::read_to_string(td.join(&rel)).unwrap(), "MY-EDIT");
+            assert!(kept.exists(), "되살린 뒤에도 앞 세대는 남는다");
+            let _ = std::fs::remove_dir_all(td.parent().unwrap());
+        }
+    }
+
+    /// 적색→녹색(같은 티켓): 목록의 처방은 되살리기가 맨 앞이고, 고친 글을 접어 두는 `--keep-mine` 을 권하지 않는다.
+    #[test]
+    fn n2_the_list_offers_restoring_first_and_not_keep_mine() {
+        let h = parked_copy_hint("hooks/x.sh");
+        assert!(h.starts_with("cys pack-adopt hooks/x.sh") && h.contains("--to-local") && !h.contains("--keep-mine"), "{h}");
+        let src = include_str!("cys.rs");
+        let list = &src[src.find("// 목록 모드\n").unwrap()..src.find("// rel 검증(원장 기반").unwrap()];
+        assert_eq!(list.matches("parked_copy_hint(rel)").count(), 2, "🛠 · ⚡ 두 줄이 같은 처방을 쓴다");
     }
 
     /// ★1.1.16(7d · 원작자 8deb3f99 시험 이식): healed·conflicted 의 `bin/`·`hooks/` 파일에 `--to-local` = 쓰기 **전** 거부(rc 1) —

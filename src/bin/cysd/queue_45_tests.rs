@@ -437,6 +437,15 @@ fn cysr_1131_47_hold_mark_outlives_a_failed_snapshot() {
         assert!(!d.queue_wal_durable(), "전제: 대기 파일을 못 썼다");
         let marks = std::fs::read_to_string(root.path().join(crate::state::WRITE_HOLDS_FILE)).unwrap();
         assert!(d.write_holds.lock().unwrap().contains_key(&id) && marks.contains(&id), "{marks}");
+        // 짝: 대기 파일을 쓸 수 있으면 버린 글의 표지는 함께 지워진다.
+        std::fs::remove_dir(&wal).unwrap();
+        let next = seat(d, "worker-2");
+        let held = d.next_queue_entry("또 멈춘 글".into(), None, "send");
+        let mark = d.write_holds.lock().unwrap()[&id].clone();
+        d.write_holds.lock().unwrap().insert(held.id.clone(), mark);
+        next.0.pending_queue.lock().unwrap().push_back(held.clone());
+        owner_close(d, next.0.id);
+        assert!(d.queue_wal_durable() && !d.write_holds.lock().unwrap().contains_key(&held.id));
     });
 }
 

@@ -7625,9 +7625,7 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     // 보존소에 먼저 선 글 다음에 활성 글을 합친다. 인계 확정분은 배달 결판에 맡긴다.
     let mut dropped = owner_dropped;
     let waiting = drain_active_except_inflight(&surface);
-    let settled = take_settled_holds(daemon, &surface, role.as_deref());
-    let settled_ids: Vec<String> = settled.iter().map(|e| e.id.clone()).collect();
-    dropped.extend(settled);
+    dropped.extend(take_settled_holds(daemon, &surface, role.as_deref()));
     dropped.extend(waiting);
     record_active_drain(daemon, id, role.as_deref(), &dropped, "surface_closed");
     drop(disk);
@@ -7673,9 +7671,14 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     if changed {
         daemon.persist_queue_state(); // 닫기 한 번에 한 번만, 활성·복원·만료분을 모두 반영한다.
     }
-    if !settled_ids.is_empty() && daemon.queue_wal_durable() {
-        daemon.write_holds.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, _| !settled_ids.contains(id));
-        daemon.persist_write_holds();
+    if daemon.queue_wal_durable() {
+        let unheld = {
+            let mut holds = daemon.write_holds.lock().unwrap_or_else(|e| e.into_inner());
+            dropped.iter().filter(|e| holds.remove(&e.id).is_some()).count()
+        };
+        if unheld > 0 {
+            daemon.persist_write_holds();
+        }
     }
     // 시간이 걸리는 sysinfo refresh·프로세스 킬은 락 밖에서 수행
     let mut sys = System::new();

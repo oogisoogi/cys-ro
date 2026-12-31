@@ -57,6 +57,7 @@ import os
 import re
 import sys
 import unittest
+from pathlib import Path
 
 MARKER = "<!-- cso-directive-rev: 2026-09-06-alert-inbox -->"
 SYNC = "stopped_stagnation은 종결이며 minor는 백로그 목록으로 인계"
@@ -2542,8 +2543,11 @@ class CsoDirectiveRevision(unittest.TestCase):
         #     금지 구절은 줄일 수 없다 — 🛠 줄의 --keep-mine 은 사용자가 고친 내용의 하나뿐인 보관본을 지운다, 격리 실측 12-30).
         #   ⑱ 2026-12-31 하향(1.1.30 이음새 ㉯ · TICKET=cysr1130-vendcore3-1231): MASTER 94,304 → 94,292 · CEO 109,907 → 109,895
         #     (-12 B 씩 = 앱은 같은 판의 알림을 한 번만 하므로 「알림이 또 오면」 을 「판이 그대로면」 으로 바꾼 만큼).
-        self.assertLessEqual(size("MASTER_DIRECTIVE.md"), 94292, "MASTER_DIRECTIVE.md 바이트 예산(94,292) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
-        self.assertLessEqual(size("CEO_TEMPLATE.md"), 109895, "CEO_TEMPLATE.md 바이트 예산(109,895) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다 · 생성물이라 MASTER 와 머리글 바이트가 함께 든다)")
+        #   ⑲ 2026-12-31 상향(1.1.30 · TICKET=cysr1130-join2-1231 · master#1ca436d4 「그 말을 받는 줄이 없다」): MASTER 94,292 → 94,741 · CEO 109,895 → 110,344
+        #     (+449 B 씩 = 앱의 다른 알림이 시키는 말 「내가 고친 파일 되살려 줘」 를 받는 한 줄 + 제목 · 되살리면 새 판의 고침이 빠진다는 것과 거절될 때
+        #     억지로 하지 말라는 것은 줄일 수 없다). 🛠·⚡ 의 --keep-mine 이 보관본을 지우던 것은 같은 묶음에서 명령이 남기게 바뀌어 까닭 글도 바꿈.
+        self.assertLessEqual(size("MASTER_DIRECTIVE.md"), 94741, "MASTER_DIRECTIVE.md 바이트 예산(94,741) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
+        self.assertLessEqual(size("CEO_TEMPLATE.md"), 110344, "CEO_TEMPLATE.md 바이트 예산(110,344) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다 · 생성물이라 MASTER 와 머리글 바이트가 함께 든다)")
 
     def test_utf8_and_lf(self):
         """세 지시문 모두 엄격 UTF-8 로 읽히고 CRLF 가 없어야 한다(Windows 체크아웃 회귀)."""
@@ -2690,6 +2694,46 @@ def any_detector_fires(cso_text: str) -> list[str]:
             for k, v in canonical_clause_counts(normalize(body)).items() if v != 1]
     out += ["affirmative:%s" % s for s in affirmative_subscription_phrases(body)]
     return out
+
+
+class AppToldWordsAreReceived(unittest.TestCase):
+    """앱이 「마스터에게 「…」 라고 말해 주세요」 로 시키는 말을 받는 줄이 지침에 있는가(1.1.30 · TICKET=cysr1130-join2-1231 · master#1ca436d4).
+
+    한쪽(앱)만 새 말을 시키면 그 말을 들은 마스터가 비슷해 보이는 명령을 스스로 고른다. 받는 줄이 필요 없는 말(글 그대로가 할 일)은 PLAIN 에 적는다 —
+    적지 않은 새 말은 붉다.
+    """
+    PLAIN = {
+        "안 열린 창을 확인해 줘",
+        "돌아오지 않은 부서 창을 다시 열어 줘",
+        "부서 목록이 왜 안 읽히는지 봐 줘",
+        "${depts.join(\", \")} 부서를 다시 켜 줘",
+    }
+
+    def test_each_word_the_app_teaches_has_a_line_in_the_directives(self):
+        app = [p for d, e in (("src-tauri/src", ".rs"), ("ui/src", ".ts"))
+               for p in sorted((Path(REPO_DIR) / d).rglob("*" + e)) if not p.name.endswith((".test.ts", "_tests.rs"))]
+        if not app:
+            self.skipTest("앱 소스가 없는 설치본")
+        said = {}
+        for p in app:
+            text = p.read_text(encoding="utf-8").split("\n#[cfg(test)]")[0]
+            ko = re.findall(r"마스터에게\s*「([^」]+)」", text)
+            en = re.findall(r'(?i)tell your master: \\?"([^"\\]+)', text)
+            if set(ko) - self.PLAIN:
+                self.assertEqual(len(set(ko) - self.PLAIN), len(set(en)), "%s: 우리말로 시키는 말과 영어로 시키는 말의 수가 다르다 — %s / %s" % (p.name, ko, en))
+            for w in ko + en:
+                said.setdefault(w, p.name)
+        words = set(said) - self.PLAIN
+        self.assertTrue({"새 판 받게 정리해 줘", "내가 고친 파일 되살려 줘"} <= words, "앱의 말을 못 뽑았다 — 뽑는 꼴을 고쳐라: %s" % sorted(said))
+        self.assertEqual(self.PLAIN - set(said), set(), "앱에 없는 말이 PLAIN 에 남았다")
+        d = Path(DIRECTIVES_DIR)
+        for name in ("MASTER_DIRECTIVE.md", "CEO_TEMPLATE.md", "MASTER_CORE.md", "CEO_CORE.md"):
+            text = (d / name).read_text(encoding="utf-8")
+            for w in sorted(words):
+                if name.endswith("_CORE.md") and w.isascii():
+                    continue  # 짧은 판은 우리말 이름으로 원문의 절을 가리킨다
+                with self.subTest(directive=name, word=w):
+                    self.assertTrue(w in text, "%s 가 시키는 말을 받는 줄이 %s 에 없다" % (said[w], name))
 
 
 class TriageRemainingIssues(unittest.TestCase):

@@ -1,5 +1,5 @@
 <!-- javis:core v1 · kind=master · target=directives/MASTER_DIRECTIVE.md · base=cys-pack v1.0.2
-     target_file_sha256=a25c211e6ba8a590e29fafc2d317ffd959b9e4f21e4606dc73c10e9f708e8616
+     target_file_sha256=d178a30b688d0681d0dbeb113b0c4e56cb03379e30fbeac70cbece2c650f33aa
      section_hash = sha256(절 본문 · 제목 줄 포함 · 코드 울타리 인식 분할 · 끝 줄바꿈 1개)[:16] · 분할기 = sections.py(초안 위치 drafts/)
      sections: 머리=49d3804ed13d45e3 §0-A=f1301fb3891d94a3 §0-B=c787b399cd4eb502 §0-C=2a7464799ca64c6a §1-A=8c2548ba6b4117ae §2=11cf6d5379e637c8 §4=e94b67a472ed7e3e §6=9008b08cbfe0e539 §7=95f6018e65f00132 §8=444d61de18ce772d §9=d6e45d9ae1aa13d0 §11=e066d7ba6a3d12de §12=c5a8850d0ef542cb §13=5208530be5a35389 §14=b9244a9e7a416b35
      규칙: 디스크 원문의 위 절 해시가 하나라도 다르면 이 요지를 싣지 말고 원문 해당 절을 싣는다(DESIGN-v2 §4-6-3). 이 주석은 주입하지 않는다.
@@ -28,5 +28,5 @@
 - clear 무응답(§11): 통보 뒤 master가 제한 시간 안에 준비 완료를 못 보내면 CSO가 SESSION_STATE를 독립 검증해, 신선하면 clear를 집행하고 낡았으면 clear하지 않고 오너에게 올린다(관문 깃발 켬이면 CSO 부재 때 데몬이 낸다 · AUTOPILOT_PAUSED·오너 실시간 입력 중 = 보류).
 - 보고·소켓(§13·§14): 오너 보고 채널은 master의 채팅 출력이다. 노드와는 `cys send --to <역할>` + `cys send-key --to <역할> Return`으로 양방향 push한다(단방향 폴링 금지). 5분 진행% 보고는 도착한 수치를 바꾸지 않고 전달한다. 자율 전환은 SESSION_STATE에 기록하고 Phase 종료 시 주인님께 1줄 push만 한다. 자율이 품질 게이트를 무르게 하지 않는다.
 - 대화 화면 표식(원문 「★ 대화 화면 표식」 절 · 1.1.16 · 목차 밖이라 쓰기 전에 그 절을 읽어라): 사람에게 결정을 물을 때 답 글 줄머리에 `⟪확인 요청: <물음>⟫`(끝나면 `⟪확인 해결: <앞 20자>⟫`) · 맡은 일이 갈래 셋 이상이고 팀이 1개 이하면 시작 전 `⟪팀 제안⟫` · 팀을 만들 때 `⟪팀 만드는 중: <팀>⟫` · 팀 일이 한 단락 끝나면 `javis_dept_request.py promote-check --team <팀>` 이 `ask:true` 일 때만 `⟪부서 제안: <팀>⟫`.
-- 「새 판 받게 정리해 줘」: 원문 같은 이름 절을 먼저 읽고 그대로 한다(⏸ 줄만 `--keep-mine`).
+- 「새 판 받게 정리해 줘」·「내가 고친 파일 되살려 줘」: 원문 같은 이름 절을 먼저 읽고 그대로 한다(`--keep-mine` 은 ⏸ 줄만).
 - 먼저 한 줄(대화 화면 · 1.1.17): 도구를 여럿 쓸 일이면 쓰기 전에 무엇을 할지 한 줄을 먼저 쓴다(예: 「업데이트 기록을 찾아 정리할게요」).

@@ -33,7 +33,8 @@ fn message(files: &[(String, Value)]) -> String {
     format!(
         "새 판으로 바꾸면서 고쳐 쓰시던 파일 {}개를 새 것으로 바꿨어요: {}{more}. 고치신 내용은 지우지 않고 바로 옆에 이름 끝에 .user 를 붙여 두었어요. \
          되살리고 싶으면 마스터에게 「내가 고친 파일 되살려 줘」라고 말해 주세요. / \
-         The new version replaced {} file(s) you had changed. Your text is kept next to each one, with .user at the end of its name.",
+         The new version replaced {} file(s) you had changed. Your text is kept next to each one, with .user at the end of its name. \
+         To bring it back, tell your master: \"bring back the files I changed\".",
         files.len(),
         names.join(", "),
         files.len()
@@ -83,7 +84,7 @@ mod tests {
         };
         put(&p);
         let m = take(&pack, "9.9.9").expect("말이 없다");
-        assert!(m.contains("hooks/a.sh") && m.contains("1개") && m.contains(".user") && m.contains("마스터에게") && m.contains("kept next to"), "{m}");
+        assert!(m.contains("hooks/a.sh") && m.contains("1개") && m.contains(".user") && m.contains("마스터에게") && m.contains("kept next to") && m.contains("tell your master: \"bring back"), "{m}");
         assert!(!m.contains("old.py") && !m.contains("W.md") && !m.contains("lost.py") && !m.contains("gone.py"), "{m}");
         assert_eq!(take(&pack, "9.9.9"), None, "두 번 말했다");
         p["hooks/a.sh"]["ts"] = json!(20);

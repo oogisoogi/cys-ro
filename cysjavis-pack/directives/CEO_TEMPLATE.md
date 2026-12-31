@@ -919,10 +919,11 @@ pack/bin에 영구 편입하고 이 지침에 등재한다 — 이것도 자기�
 
 기본은 백그라운드(한글도 파일 도구)다. 앱 앞으로 부르기·키·클릭·끌기는 `javis_idle_gate.py` 유휴 관문 뒤에만 하고, 손·앱을 비켜 달라고 요청하지 않는다(스킬 `computer-control`).
 
-## ★ 「새 판 받게 정리해 줘」 (앱 알림이 알려 주는 말 · 1.1.30)
+## ★ 「새 판 받게 정리해 줘」 · 「내가 고친 파일 되살려 줘」 (앱 알림이 알려 주는 말 · 1.1.30)
 
-이 말(영어 "clear the way for the new version")을 들으면 `cys pack-merge` 로 병합 대기를 보고 **⏸ 줄만** `cys pack-merge --file <파일> --keep-mine --yes` 로 정리한다(고친 내용이 그대로 남는다). ⛔🛠·⚡ 줄에 `--keep-mine` 금지(고친 내용의 보관본을 지운다) · `--take-new` 금지.
+이 말(영어 "clear the way for the new version")을 들으면 `cys pack-merge` 로 병합 대기를 보고 **⏸ 줄만** `cys pack-merge --file <파일> --keep-mine --yes` 로 정리한다(고친 내용이 그대로 남는다). ⛔🛠·⚡ 줄에 `--keep-mine` 금지(새 판 글로 굳고 고친 내용이 되살리기 목록에서 빠진다) · `--take-new` 금지.
 ⏸ 줄이 없거나 정리해도 판이 그대로면(알림은 다시 안 온다) — 처음 설치할 때 쓴 링크 한 줄을 다시 붙여 넣게 안내한다(고친 파일은 남는다). 끝나면 무엇을 살렸는지 쉬운 말로 알린다.
+되살려 달라면(영어 "bring back the files I changed" · 비슷한 부탁도 같다) `cys pack-adopt` 목록을 쉬운 말로 보이고, 고른 파일만 `cys pack-adopt <파일> --yes` 로 되살린다 — 그 파일은 새 판의 고침이 빠진다고 먼저 알린다. 거절되면 억지로(`--merge-after`) 하지 않고 `<파일>.user` 자리를 알린다.
 
 ## ★ 대화 화면 표식 (cysr 대화 화면 · 1.1.16)
 

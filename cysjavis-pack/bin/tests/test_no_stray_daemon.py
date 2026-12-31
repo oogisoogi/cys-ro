@@ -158,10 +158,12 @@ class NoStray(unittest.TestCase):
     # ── B ──
     def leak(self, how):
         """봉한 시험이 일부러 데몬을 세우고 how 대로 끝난다."""
+        # 정상 끝은 대역이 제 기록을 적은 뒤에 — 우분투에서는 봉함이 그 전에 꺼서 「안 섰다」 로 붉었다(6번에 4번 · 2026-12-31)
+        seen = "[time.sleep(0.05) for _ in range(200) if not os.path.getsize(%r)]" % self.log
         code = ("import sys,os,subprocess,time; sys.path.insert(0,%r); import sealed_home; sealed_home.seal();"
                 "e={k:v for k,v in os.environ.items() if not k.startswith('CYS_')}; e['CYS_SOCKET']=%r;"
                 "subprocess.run(['cys','status'],env=e); print('up',flush=True); %s"
-                % (HERE, os.path.join(self.tmp, how, "cys.sock"), "time.sleep(60)" if how != "end" else "pass"))
+                % (HERE, os.path.join(self.tmp, how, "cys.sock"), "time.sleep(60)" if how != "end" else seen))
         p = subprocess.Popen([PY, "-c", code], env=self.env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
         self.assertEqual(p.stdout.readline().strip(), "up")
         mine = self.wait_stood()

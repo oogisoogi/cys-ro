@@ -228,7 +228,7 @@ fn vc1230_n4_the_sender_is_told_when_a_message_expires() {
         let (a, b) = (waiting(&sender), waiting(&head));
         assert_eq!((a.len(), b.len()), (1, 1), "{way}: {a:?} {b:?}");
         assert!(a[0].starts_with("[전하지 못한 글] worker-4 ") && a[0].contains(&ids[0]) && !a[0].contains(&ids[1]) && b[0].contains(&ids[1]), "{way}: {a:?} {b:?}");
-        assert!(a[0].contains("grep -E") && a[0].contains("새로 보내세요") && a[0].contains("not delivered"), "{a:?}");
+        assert!(a[0].contains(&format!("grep -E '\"queue_entry_id\":\"({})\"' '", ids[0])) && a[0].contains("새로 보내세요") && a[0].contains("not delivered"), "{a:?}");
         assert!(kept_text(&d, "worker-4").contains("월요일 자료를 모아 주세요"), "{way}: 알림이 가리키는 자리에 글이 없다");
         if let Some(n) = next {
             assert!(!waiting(&n).iter().any(|t| t.contains("월요일 자료를 모아 주세요")), "늦은 지시가 새 좌석에 들어갔다");

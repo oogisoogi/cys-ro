@@ -27356,9 +27356,37 @@ fn cycle_shrank_refuse(refusals: u32, shrank: &[(String, u64, u64)], kept: &dyn 
     refusals <= CYCLE_SHRANK_MAX || !shrank.iter().all(|(f, was, _)| std::fs::metadata(kept(f)).is_ok_and(|m| m.len() * 2 >= *was))
 }
 
-/// 저장 앞 사본의 자리(역할마다 한 벌 · 다음 순환이 덮음).
-fn cycle_before_copy(state: &std::path::Path, role_todo: &str, i: usize) -> std::path::PathBuf {
-    state.join(format!("cycle-before.{}.{i}.md", role_todo.trim_end_matches(".md")))
+/// 저장 앞 사본의 자리(역할마다 한 벌 · 다음 순환이 새로 뜸). 이름에 **어느 파일의 것인가**를 넣는다 — 차례 번호로 찾으면 자동 순환
+/// (세션 상태 · 할 일)과 손으로 맡긴 순환(할 일 · 세션 상태, 또는 `--save-file` 하나)의 차례가 달라 딴 파일의 사본을 알려 줬다
+/// (TICKET=cysr1130-join-1231 · codex j1130). 뒤의 여덟 글자 = 자리의 지문(다른 폴더의 같은 이름을 가른다).
+fn cycle_before_copy(state: &std::path::Path, role_todo: &str, file: &str) -> std::path::PathBuf {
+    let path = std::path::Path::new(file);
+    let whole = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    state.join(format!("{}{name}-{}.md", cycle_before_prefix(role_todo), &sha256_hex(&whole.to_string_lossy())[..8]))
+}
+
+fn cycle_before_prefix(role_todo: &str) -> String {
+    format!("cycle-before.{}.", role_todo.trim_end_matches(".md"))
+}
+
+/// 저장 앞 사본을 뜬다. `fresh`(앞선 거절이 없음) = 지난 순환의 사본을 모두 걷고 새로 뜸 · 아니면 그때의 사본을 두고 없는 것만 더한다.
+fn cycle_keep_before(state: &std::path::Path, role_todo: &str, own: &[String], fresh: bool) {
+    let _ = std::fs::create_dir_all(state);
+    if fresh {
+        let prefix = cycle_before_prefix(role_todo);
+        for e in std::fs::read_dir(state).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(e.path()); // 못 베꼈을 때 지난 순환의 사본을 이번 것으로 읽지 않게
+            }
+        }
+    }
+    for f in own {
+        let to = cycle_before_copy(state, role_todo, f);
+        if !to.exists() {
+            let _ = std::fs::copy(f, &to); // 없으면 만들 것도 없다
+        }
+    }
 }
 
 /// cycle 2단계(저장 검증)의 진로 — `--force-no-verify` 의 실효 의미를 타입으로 고정한다.
@@ -28484,14 +28512,7 @@ fn run_cycle_agent(
         let mut short: CycleShort = std::fs::read(&short_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let own = cycle_own_files(&role_name, &role_todo, &files, given);
         let before = cycle_sizes_before(&own, &short);
-        if short.refusals == 0 {
-            let _ = std::fs::create_dir_all(&state_dir);
-            for (i, f) in own.iter().enumerate() {
-                let to = cycle_before_copy(&state_dir, &role_todo, i);
-                let _ = std::fs::remove_file(&to); // 못 베꼈을 때 지난 순환의 사본을 이번 것으로 읽지 않게
-                let _ = std::fs::copy(f, &to); // 없으면 만들 것도 없다
-            }
-        }
+        cycle_keep_before(&state_dir, &role_todo, &own, short.refusals == 0);
 
         // 0) [결재 6 ⓑ] 호출자==검증자 사전검사 — 저장 지시(첫 쓰기) 주입 **전**.
         if let Some(v) = &verifier {
@@ -28674,7 +28695,7 @@ fn run_cycle_agent(
             true,
         )?;
         // ★1.1.30(N11) 저장 턴까지 끝난 뒤 · 비우기 앞의 마지막 확인. `--force-no-verify` 는 이것도 건너뛴다(비상 탈출구의 뜻 그대로).
-        let kept = |f: &str| own.iter().position(|o| o == f).map(|i| cycle_before_copy(&state_dir, &role_todo, i)).unwrap_or_default();
+        let kept = |f: &str| cycle_before_copy(&state_dir, &role_todo, f);
         let shrank = if force_no_verify { Vec::new() } else { cycle_save_shrank(&before, &kept) };
         if !shrank.is_empty() {
             let each = |show: &dyn Fn(&(String, u64, u64)) -> String| shrank.iter().map(show).collect::<Vec<_>>().join(" · ");
@@ -50476,6 +50497,44 @@ Check the spelling of the name, or if a path was included, verify that the path 
         let small = cycle_sizes_before(&own, &CycleShort::default());
         std::fs::write(&f, "끝\n").unwrap();
         assert!(cycle_save_shrank(&small, &kept).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ★1.1.30(TICKET=cysr1130-join-1231 · codex j1130) 적색→녹색: 다시 맡길 때 파일의 차례나 수가 달라도, 알려 주는 사본의 **내용**은 처음의 그 파일이다.
+    #[test]
+    fn n11_the_copy_named_after_a_refusal_is_of_the_same_file() {
+        let dir = std::env::temp_dir().join(format!("cys-n11-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (state, round, other) = (dir.join("state"), dir.join("round"), dir.join("other"));
+        for d in [&round, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let file = |d: &std::path::Path, n: &str, body: &str| {
+            std::fs::write(d.join(n), body).unwrap();
+            d.join(n).to_string_lossy().into_owned()
+        };
+        let session = file(&round, "SESSION_STATE.md", "처음의 세션 상태");
+        let todo = file(&round, "MASTER_TODO.md", "처음의 할 일");
+        let copy = |f: &str| std::fs::read_to_string(cycle_before_copy(&state, "MASTER_TODO.md", f)).unwrap_or_default();
+        // 자동 순환 = [세션 상태, 할 일] → 세션 상태가 짧게 저장돼 거절.
+        cycle_keep_before(&state, "MASTER_TODO.md", &[session.clone(), todo.clone()], true);
+        std::fs::write(&session, "끝").unwrap();
+        // 손으로 다시 맡김 = [할 일, 세션 상태] · 그다음 `--save-file` 로 하나만.
+        for own in [vec![todo.clone(), session.clone()], vec![session.clone()]] {
+            cycle_keep_before(&state, "MASTER_TODO.md", &own, false);
+            assert_eq!(copy(&session), "처음의 세션 상태", "딴 파일의 사본을 알려 준다: {own:?}");
+        }
+        assert_eq!(copy(&todo), "처음의 할 일");
+        // 이름이 같아도 자리가 다르면 다른 사본이고, 뒤늦게 든 파일은 그때 뜬다.
+        let far = file(&other, "SESSION_STATE.md", "딴 폴더의 것");
+        assert_eq!(copy(&far), "");
+        cycle_keep_before(&state, "MASTER_TODO.md", &[far.clone()], false);
+        assert_eq!((copy(&far).as_str(), copy(&session).as_str()), ("딴 폴더의 것", "처음의 세션 상태"));
+        // 다음 순환은 지난 사본을 모두 걷고 새로 뜬다 — 다른 역할의 것은 건드리지 않는다.
+        cycle_keep_before(&state, "WORKER_TODO.md", &[todo.clone()], true);
+        cycle_keep_before(&state, "MASTER_TODO.md", &[session.clone()], true);
+        assert_eq!((copy(&session).as_str(), copy(&todo).as_str(), copy(&far).as_str()), ("끝", "", ""));
+        assert!(cycle_before_copy(&state, "WORKER_TODO.md", &todo).is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

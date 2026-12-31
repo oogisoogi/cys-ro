@@ -7145,7 +7145,7 @@ fn tell_undelivered(daemon: &Arc<Daemon>, role: &str, entries: &[crate::state::Q
     for (sender, ids) in by_sender {
         let n = ids.len();
         let place = if saved {
-            format!("글은 남겨 두었어요 — 다시 꺼내기: grep -E '{}' '{}'", ids[..n.min(5)].join("|"), path.display())
+            format!("글은 남겨 두었어요 — 다시 꺼내기: grep -E '\"queue_entry_id\":\"({})\"' '{}'", ids.join("|"), path.display())
         } else {
             "글은 파일에 남기지 못했어요".to_string()
         };

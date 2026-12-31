@@ -1372,8 +1372,11 @@ fn parked_expired_digest_text(from_surface: u64, gone: &[crate::state::QueueEntr
             list.push_str(&format!(" {mark} (본문 없음)"));
             continue;
         }
-        let n = (e.text.chars().count() / 2).min(PARKED_DIGEST_HEAD_CHARS);
-        let head: String = e.text.chars().take(n).filter_map(parked_digest_head_char).collect();
+        // 먼저 자르면 비밀값 꼴이 깨진다. 가릴 게 없으면 원문의 이음 글자와 길이를 지킨다.
+        let scrubbed = crate::dropped_text::scrub_if_secret(&e.text);
+        let text = scrubbed.as_deref().unwrap_or(&e.text);
+        let n = (text.chars().count() / 2).min(PARKED_DIGEST_HEAD_CHARS);
+        let head: String = text.chars().take(n).filter_map(parked_digest_head_char).collect();
         let head = head.trim();
         list.push_str(&format!(" {mark} {head}…"));
     }
@@ -34015,6 +34018,53 @@ mod tests {
         assert!(!t.contains("ABCDEFGHIJ"), "절반 뒤 본문이 실렸다: {t}");
         assert!(t.contains(" ③ 👩\u{200D}💻👩\u{200D}💻…"), "ZWJ 이모지가 깨졌다(ZWJ 삭제): {t}");
         assert!(t.contains(" ④ ab\u{200C}c…"), "ZWNJ 철자가 깨졌다: {t}");
+    }
+
+    fn cysr_1131_32_digest(text: &str) -> String {
+        let entry = crate::state::queue_entry_from_row(&json!({"text": text, "enqueued_at": 1.0}));
+        parked_expired_digest_text(9, &[entry]).unwrap()
+    }
+
+    // 원문을 자르면 네 꼴 모두 지어낸 값의 연속 여섯 글자 이상이 보인다.
+    #[test]
+    fn cysr_1131_32_secret_prefixes() {
+        let value = "EXAMPLEEXAMPLE01";
+        for prefix in ["sk-", "비밀번호: ", "Bearer ", "s\u{200B}k-"] {
+            let text = format!("{prefix}{value} 뒤에 남길 평범한 문장입니다. 확인해 주세요.");
+            let digest = cysr_1131_32_digest(&text);
+            for part in value.as_bytes().windows(6) {
+                assert!(!digest.contains(std::str::from_utf8(part).unwrap()), "{digest}");
+            }
+            assert!(digest.ends_with(" ① [비밀값 지움]  뒤에 남길 평…"), "{digest}");
+        }
+    }
+
+    // 먼저 20자로 자르면 값이 여섯 자만 남아 가림 규칙의 최소 여덟 자에 못 미친다.
+    #[test]
+    fn cysr_1131_32_secret_crosses_limit() {
+        let text = format!("1234567890 sk-{} 뒤에 남길 평범한 문장입니다. 확인해 주세요.", "EXAMPLEEXAMPLE01");
+        let digest = cysr_1131_32_digest(&text);
+        assert!(digest.ends_with(" ① 1234567890  [비밀값 지움]…"), "{digest}");
+    }
+
+    // 원문 길이로 세면 가림 표지가 통째로 실린다. 가린 글 10자의 절반만 싣고 다듬는다.
+    #[test]
+    fn cysr_1131_32_short_secret_halves_mask() {
+        let text = format!("sk-{}", "EXAMPLEEXAMPLE01");
+        let digest = cysr_1131_32_digest(&text);
+        assert!(!digest.contains(&text));
+        assert!(digest.ends_with(" ① [비밀값…"), "{digest}");
+    }
+
+    // 원문만 쓰면 뒤의 비밀값이 새고, 늘 가린 글을 쓰면 보통 글의 두 이음 글자가 깨진다.
+    #[test]
+    fn cysr_1131_32_joiners_with_and_without_secret() {
+        let plain = "👩\u{200D}💻 ab\u{200C}c";
+        let digest = cysr_1131_32_digest(&format!("{plain}12345678"));
+        assert!(digest.ends_with(&format!(" ① {plain}…")), "{digest}");
+        let mixed = format!("{plain} sk-{} 뒤에 남길 평범한 문장입니다. 확인해 주세요.", "EXAMPLEEXAMPLE01");
+        let digest = cysr_1131_32_digest(&mixed);
+        assert!(digest.ends_with(" ① 👩💻 abc  [비밀값 지움]  뒤에…"), "{digest}");
     }
 
     /// F2 ③ — 상속 호출 1회 = 알림 최대 1건(만기 항목 수와 무관) · 10건 넘으면 「외 k건」 · 두 번째 상속(만기 0)은 알림 0.

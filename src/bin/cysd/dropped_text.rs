@@ -35,6 +35,16 @@ pub fn path(socket_path: &Path, role: Option<&str>) -> PathBuf {
 /// 비밀값 지우기 — 팩 `javis_scrub.py` 의 기준 여덟 + 더하기 셋(JWT · 접속 주소의 비밀번호 · `이름_TOKEN=값`)과 같은 모양.
 /// 비밀값 꼴이면 끝까지 지우고, 꼴이 애매하면 첫 낱말만 지운다(멀쩡한 문장을 지키는 쪽 · master#63ee936b). 경로와 커밋 번호는 남긴다(그것까지 지우면 남긴 글이 쓸모없다 — `channels::redact` 를 안 쓰는 까닭).
 pub fn scrub(text: &str) -> String {
+    scrub_with_status(text).0
+}
+
+/// 숨은 글자만 걷혔으면 None — 알림에서는 원문의 이음 글자를 지킨다.
+pub(crate) fn scrub_if_secret(text: &str) -> Option<String> {
+    let (out, masked) = scrub_with_status(text);
+    masked.then_some(out)
+}
+
+fn scrub_with_status(text: &str) -> (String, bool) {
     static PATS: OnceLock<Vec<regex::Regex>> = OnceLock::new();
     let pats = PATS.get_or_init(|| {
         [
@@ -56,19 +66,21 @@ pub fn scrub(text: &str) -> String {
     // 보이지 않는 글자로 쪼갠 비밀값도 잡히게 먼저 걷는다(없으면 원문 그대로).
     let hidden = |c: char| matches!(c, '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}');
     let mut out = if text.contains(hidden) { text.replace(hidden, "") } else { text.to_string() };
+    let mut masked = false;
     for (i, re) in pats.iter().enumerate() {
         if i == 1 {
-            out = mask_named(&out); // 열쇠 덩어리(여러 줄)를 통째로 지운 뒤 · 나머지 꼴보다 앞
+            out = mask_named(&out, &mut masked); // 열쇠 덩어리(여러 줄)를 통째로 지운 뒤 · 나머지 꼴보다 앞
         }
         if re.is_match(&out) {
+            masked = true;
             out = re.replace_all(&out, MASK).into_owned();
         }
     }
-    out
+    (out, masked)
 }
 
 /// `이름: 값` 꼴(비밀번호 · token · api_key …)의 이름과 값을 함께 지운다.
-fn mask_named(text: &str) -> String {
+fn mask_named(text: &str, masked: &mut bool) -> String {
     static NAME: OnceLock<regex::Regex> = OnceLock::new();
     let name = NAME.get_or_init(|| {
         regex::Regex::new(r"(?i)[a-z0-9_.-]*(?:api[_-]?key|secret|token|passwd|password|비밀번호|암호)[a-z0-9_]*\\*[\x22']?\s*[:=](\s*)").expect("고정 정규식")
@@ -78,7 +90,12 @@ fn mask_named(text: &str) -> String {
         let (all, gap) = (m.get(0).expect("0번"), m.get(1).expect("1번"));
         let end = all.end() + secret_len(&text[all.end()..], !gap.as_str().contains('\n'));
         out.push_str(&text[from..all.start()]);
-        out.push_str(if end == all.end() { all.as_str() } else { MASK });
+        if end == all.end() {
+            out.push_str(all.as_str());
+        } else {
+            *masked = true;
+            out.push_str(MASK);
+        }
         from = end;
     }
     out.push_str(&text[from..]);

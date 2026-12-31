@@ -374,8 +374,10 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     surface.send_text·surface.send_key 두 갈래와 PTY 쓰기 코드는 1.1.30과 바이트가 같다.
   //   · ★1.1.31(w20-cysr-45-1231 · 의식적 재핀) handlers.rs의 대기 본문·Return·보류·승계가 넣기 직전 좌석을 다시 확인한다.
   //     surface.send_text의 대기 갈래와 비사람 빈 좌석 갈래, surface.send_key의 대기 갈래를 대조했다. 사람의 직접 입력과 state.rs의 PTY 쓰기는 그대로다.
+  //   · ★1.1.31(w20-cysr-32-1231 · 의식적 재핀) handlers.rs는 주차 만기 알림 머리글을 자르기 전에 비밀값을 가리는 부분과 시험 넷만 바뀌었다.
+  //     surface.send_text·surface.send_key 두 갈래와 state.rs의 PTY 쓰기는 그대로다.
   const DAEMON_1119: Record<string, string> = {
-    "src/bin/cysd/handlers.rs": "05ac7a6888f01519991addd12115f94b281ed9d28b054c321d7a625f2196f2fc",
+    "src/bin/cysd/handlers.rs": "26f2386f9eb3dd581bae29750eaf9ad864281b80788e7da157d86cbe7e59f15c",
     "src/bin/cysd/state.rs": "76291ed2345fb7ae34633a4dba1dc1c28794ece5f6d48dd2d12114ea55290f9e",
   };
   it("카드의 답을 못 넣은 까닭 — 화면이 가르는 데 쓰는 글이 데몬의 거절 글에 그대로 있다(TICKET=cysr1129-join-1230)", () => {

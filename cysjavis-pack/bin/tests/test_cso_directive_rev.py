@@ -2540,8 +2540,10 @@ class CsoDirectiveRevision(unittest.TestCase):
         #   ⑰ 2026-12-30 상향(1.1.30 · TICKET=cysr1130-vendpack-1230 · master#c616d3a7 「지침에 한 줄」): MASTER 93,625 → 94,304 · CEO 109,228 → 109,907
         #     (+679 B 씩 = 「새 판 받게 정리해 줘」 절 1개 · 앱 알림이 사용자에게 알려 주는 말이라 모르면 안내가 거짓이 된다 · ⏸ 줄만 정리하라는
         #     금지 구절은 줄일 수 없다 — 🛠 줄의 --keep-mine 은 사용자가 고친 내용의 하나뿐인 보관본을 지운다, 격리 실측 12-30).
-        self.assertLessEqual(size("MASTER_DIRECTIVE.md"), 94304, "MASTER_DIRECTIVE.md 바이트 예산(94,304) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
-        self.assertLessEqual(size("CEO_TEMPLATE.md"), 109907, "CEO_TEMPLATE.md 바이트 예산(109,907) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다 · 생성물이라 MASTER 와 머리글 바이트가 함께 든다)")
+        #   ⑱ 2026-12-31 하향(1.1.30 이음새 ㉯ · TICKET=cysr1130-vendcore3-1231): MASTER 94,304 → 94,292 · CEO 109,907 → 109,895
+        #     (-12 B 씩 = 앱은 같은 판의 알림을 한 번만 하므로 「알림이 또 오면」 을 「판이 그대로면」 으로 바꾼 만큼).
+        self.assertLessEqual(size("MASTER_DIRECTIVE.md"), 94292, "MASTER_DIRECTIVE.md 바이트 예산(94,292) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다)")
+        self.assertLessEqual(size("CEO_TEMPLATE.md"), 109895, "CEO_TEMPLATE.md 바이트 예산(109,895) 초과 — 늘리지 말고 줄여라(줄이면 이 상한도 낮춘다 · 생성물이라 MASTER 와 머리글 바이트가 함께 든다)")
 
     def test_utf8_and_lf(self):
         """세 지시문 모두 엄격 UTF-8 로 읽히고 CRLF 가 없어야 한다(Windows 체크아웃 회귀)."""

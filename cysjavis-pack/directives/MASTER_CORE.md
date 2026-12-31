@@ -1,5 +1,5 @@
 <!-- javis:core v1 · kind=master · target=directives/MASTER_DIRECTIVE.md · base=cys-pack v1.0.2
-     target_file_sha256=a5c112071865ae9f5653651f8c66491f1f8ba9cfee965f21a4147ea21b94b8bb
+     target_file_sha256=a25c211e6ba8a590e29fafc2d317ffd959b9e4f21e4606dc73c10e9f708e8616
      section_hash = sha256(절 본문 · 제목 줄 포함 · 코드 울타리 인식 분할 · 끝 줄바꿈 1개)[:16] · 분할기 = sections.py(초안 위치 drafts/)
      sections: 머리=49d3804ed13d45e3 §0-A=f1301fb3891d94a3 §0-B=c787b399cd4eb502 §0-C=2a7464799ca64c6a §1-A=8c2548ba6b4117ae §2=11cf6d5379e637c8 §4=e94b67a472ed7e3e §6=9008b08cbfe0e539 §7=95f6018e65f00132 §8=444d61de18ce772d §9=d6e45d9ae1aa13d0 §11=e066d7ba6a3d12de §12=c5a8850d0ef542cb §13=5208530be5a35389 §14=b9244a9e7a416b35
      규칙: 디스크 원문의 위 절 해시가 하나라도 다르면 이 요지를 싣지 말고 원문 해당 절을 싣는다(DESIGN-v2 §4-6-3). 이 주석은 주입하지 않는다.

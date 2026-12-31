@@ -1,5 +1,5 @@
 <!-- javis:core v1 · kind=ceo · target=directives/CEO_TEMPLATE.md(승격 시 부서 팩의 directives/MASTER_DIRECTIVE.md 로 적용) · base=cys-pack v1.0.2
-     target_file_sha256=413a1416e10b2cd733853e2bec627a6042b838a24e6bee83e51423f687d466f0
+     target_file_sha256=13c3016a795567f1872ffc59df2c443050522175f0df3dfae2387d444e7d49cd
      section_hash = MASTER_CORE.md 와 같은 규칙 · 본문 분할 표지 = 「# [본문 — 표준 MASTER 운영 계약 전문]」 줄(그 뒤는 MASTER_DIRECTIVE.md 와 글자 동일 · 같은 절 해시)
      ceo_sections: 머리=5195bb360871df2c [CEO IDENTITY]=74d69616abc9bcd6 [부서 인벤토리]=3fa78dc35eb5fc3b [지시]=9967b2d2c55decf4 [보고]=f9bfd1a32eb67d0b [전부서 공지]=0358c57082e5fc2c [부서 수명주기]=4072fac9e5a969a3 [자원 거버넌스]=5ac6acb3a05ab44f [RSI 학습 루프]=a9f767f6cd64df03 [합성 서문]=6baf62e973a9676a
      body_sections: 머리=49d3804ed13d45e3 §0-A=f1301fb3891d94a3 §0-B=c787b399cd4eb502 §0-C=2a7464799ca64c6a §1-A=8c2548ba6b4117ae §2=11cf6d5379e637c8 §4=e94b67a472ed7e3e §6=9008b08cbfe0e539 §7=95f6018e65f00132 §8=444d61de18ce772d §9=d6e45d9ae1aa13d0 §10=c3a8842c9f1b9cad §11=e066d7ba6a3d12de §12=c5a8850d0ef542cb §13=5208530be5a35389 §14=b9244a9e7a416b35

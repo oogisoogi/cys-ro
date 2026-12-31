@@ -130,6 +130,69 @@ fn cysr_1131_45_send_replaced_or_exited() {
     });
 }
 
+/// 앞 판은 활성 글만 버리면 디스크를 갱신하지 않아 같은 역할의 첫 배달 틱에 되살아난다.
+#[test]
+fn cysr_1131_45_close_restart() {
+    fixture(|d, root| {
+        let target = seat(d, "worker");
+        let e = d.next_queue_entry("닫으며 버린 글".into(), None, "send");
+        let id = e.id.clone();
+        target.0.pending_queue.lock().unwrap().push_back(e);
+        d.persist_queue_state();
+        let wal = || std::fs::read_to_string(root.path().join("queue-state.json")).unwrap();
+        assert!(d.queue_wal_durable() && wal().contains(&id));
+        owner_close(d, target.0.id);
+        let after = wal();
+        let restarted = Daemon::new(d.socket_path.clone());
+        let next = seat(&restarted, "worker");
+        restarted.rehome_restored_queue();
+        let list = rpc(&restarted, "queue.list", json!({}));
+        let entries = list["result"]["entries"].as_array().expect("큐 목록");
+        deliver_queued(&restarted, &mut HashMap::new(), &mut HashMap::new(), &mut HashMap::new());
+        assert!(!entries.iter().any(|row| row["id"] == id), "{list}");
+        assert!(next.0.pending_queue.lock().unwrap().is_empty());
+        assert!(!restarted.bus.tail(200).iter().any(|e| e["name"] == "queue.delivered"));
+        assert!(!after.contains(&id));
+        assert!(crate::delivery::tombstone_ids_for_test(d, "surface_closed").contains(&id));
+        let events = d.bus.tail(200);
+        let dropped = events.iter().position(|e| e["name"] == "queue.dropped" && e["payload"]["owner_close"] == true).unwrap();
+        assert!(dropped < events.iter().position(|e| e["name"] == "surface.closed").unwrap());
+    });
+}
+
+/// 앞 판은 좌석을 뺀 뒤 본문을 남기기 전에도 다른 저장이 대기 파일을 비울 수 있다.
+#[test]
+fn cysr_1131_45_close_copy_before_snapshot() {
+    fixture(|d, root| {
+        let target = seat(d, "worker");
+        let e = d.next_queue_entry("사본을 기다리는 글".into(), None, "send");
+        let id = e.id.clone();
+        target.0.pending_queue.lock().unwrap().push_back(e);
+        d.persist_queue_state();
+        let ledger = crate::delivery::hold_ledger_for_test();
+        let closer = d.clone();
+        let sid = target.0.id;
+        let worker = std::thread::spawn(move || {
+            let _dir = crate::delivery::tests::isolate_state_dir("queue-45-close");
+            owner_close(&closer, sid);
+            std::fs::read_to_string(crate::dropped_text::path(&closer.socket_path, Some("worker"))).unwrap()
+        });
+        let until = Instant::now() + Duration::from_secs(10);
+        while !target.0.pending_queue.try_lock().is_ok_and(|q| q.is_empty()) {
+            assert!(Instant::now() < until, "꺼내기 미완료");
+            std::thread::yield_now();
+        }
+        let blocked = matches!(d.queue_persist_lock.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+        if !blocked {
+            d.persist_queue_state();
+        }
+        let wal = std::fs::read_to_string(root.path().join("queue-state.json")).unwrap();
+        drop(ledger);
+        let copy = worker.join().unwrap();
+        assert!(blocked && wal.contains(&id) && copy.contains(&id));
+    });
+}
+
 /// 앞 판은 목록을 떠난 좌석에 보류 글을 넣고, 끝난 좌석의 만료분도 활성으로 옮긴다.
 #[test]
 fn cysr_1131_45_send_vacant_and_revive() {

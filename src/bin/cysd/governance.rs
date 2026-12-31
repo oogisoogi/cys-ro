@@ -7524,13 +7524,10 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     //   종전에는 제거 뒤에 묘비를 시도했고, 실패분은 분리된 Surface 안에만 남아 다음 스냅샷에서
     //   사라졌다(원장도 없고 항목도 없다 = 조용한 유실). 제거 전이면 그 사이의 persist 도 항목을
     //   본다. 묘비(원장 fsync) → 실패분을 데몬 보존소로 이관(목적지 먼저) 순서다.
-    {
-        let pre = operation.surface;
-        discard_expired_queue(daemon, &pre, "expired");
-        if park_expired_to_restored(daemon, &pre) > 0 {
-            daemon.persist_queue_state();
-        }
-    }
+    let mut changed = discard_expired_queue(daemon, operation.surface, "expired") > 0;
+    changed |= park_expired_to_restored(daemon, operation.surface) > 0;
+    // 목록에서 빠진 순간부터 스냅샷에는 이 좌석이 없다. 사본과 묘비까지 다른 저장을 막는다.
+    let disk = daemon.hold_queue_disk();
     // ★(0.14.31 · 성찰 Q7 · codex 설계 검토 #2) Reap 이면 `restored_queue` 가드를 **맵 제거부터
     //   park 까지** 쥔다 — persist 스냅샷(restored_queue → surfaces)이 그 사이에 끼어들면 항목이
     //   맵에도 보존소에도 없는 파일이 디스크에 박히고 크래시가 그것을 유실로 만든다. 전역 락 순서
@@ -7598,21 +7595,21 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     // ★(0.14.31 · 성찰 Q7) Reap ∧ role 보유 = **park**(폐기 대신). 이 role 은 돌아온다고 바로 위에서
     //   선언했다(묘비 없음). 데몬 재기동이었다면 같은 항목이 WAL → 복원 → rehome 으로 살아남는다 —
     //   그 대칭을 reap 에도 준다. OwnerClose 는 종전대로 폐기한다(역할이 묘비에 올라 돌아오지 않는다).
-    let park_guard = (cause == CloseCause::Reap).then_some(restored);
-    let parked_active: Vec<crate::state::QueueEntry> = match park_guard {
-        Some(mut rq) => match surface.role.lock().unwrap().clone() {
-            Some(role) => {
-                let parked = park_active_into(&mut rq, &surface, &role);
-                drop(rq);
-                publish_parked(daemon, id, &role, "surface_reaped", &parked);
-                parked
-            }
-            None => Vec::new(),
-        },
-        None => Vec::new(),
+    let role = seat_role(&surface);
+    let parked = if cause == CloseCause::Reap {
+        role.as_deref().map(|r| (r, park_active_into(&mut restored, &surface, r)))
+    } else {
+        None
     };
-    if !parked_active.is_empty() {
-        daemon.persist_queue_state();
+    drop(restored);
+    // 보존소에 먼저 선 글 다음에 활성 글을 합친다. 인계 확정분은 배달 결판에 맡긴다.
+    let mut dropped = owner_dropped;
+    dropped.extend(drain_active_except_inflight(&surface));
+    record_active_drain(daemon, id, role.as_deref(), &dropped, "surface_closed");
+    drop(disk);
+    if let Some((role, entries)) = parked {
+        changed |= !entries.is_empty();
+        publish_parked(daemon, id, role, "surface_reaped", &entries);
     }
     // Membership and role queue ownership have transferred; no later caller can
     // enter preparation for this incarnation. Do not hold the gate across kill/wait.
@@ -7635,14 +7632,8 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     daemon.health_quote_until.lock().unwrap().retain(|(sid, _), _| *sid != id);
     // 미배달 큐 폐기 통지 — queued:true 응답을 받은 발신자의 무음 메시지 유실 차단
     // (★G1(W2-B): payload는 폐기 3발행처 공용 빌더 — 스키마 단일 소유).
-    // ★1.1.25(D1) 역할을 거둘 때 보존소로 옮겨 둔 이 좌석의 글도 같은 길로 버린다(옮긴 것이 먼저 선 글이다).
-    let from_restored = !owner_dropped.is_empty();
-    let mut dropped = owner_dropped;
-    dropped.extend(drain_active_except_inflight(&surface));
     if !dropped.is_empty() {
-        // ★(0.14.31 · 리뷰 R2 · claude minor) 원장 묘비 먼저(최선 노력 · 배치) — 좌석이 사라지는
-        //   경로라 항목을 보존할 자리가 없다. 기록 실패는 `delivery.record_failed` 로 드러난다.
-        record_active_drain(daemon, id, seat_role(&surface).as_deref(), &dropped, "surface_closed");
+        changed = true;
         let mut payload = crate::state::queue_dropped_payload("surface_closed", &dropped, None);
         // ★(1.1.10 · cysr-1110-winqueue Q1-A ①) 추가형 키 — 사람이 닫은 좌석(OwnerClose)인가. GUI 가 이 값이 참일 때만
         //   「대기 중이던 지시 N건을 버렸습니다」 1줄을 띄운다(Reap·역할 없는 회수는 사람의 행위가 아니다 · reason 은 무변경).
@@ -7651,14 +7642,12 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
         }
         daemon.bus.publish("queue.dropped", "queue", Some(id), payload);
     }
-    if from_restored {
-        daemon.persist_queue_state(); // 보존소에서 뺀 것을 디스크에도 — 안 그러면 데몬이 다시 뜰 때 되살아난다
-    }
     // ★(0.14.31 · WP-5 M) 만료 큐는 위(맵 제거 **전**)에서 이미 처분했다. 그 사이에 새로 만료된
     //   항목이 있을 수 있으므로 한 번 더 — 이 시점의 실패분은 보존소로 간다(도달 가능 유지).
-    discard_expired_queue(daemon, &surface, "expired");
-    if park_expired_to_restored(daemon, &surface) > 0 {
-        daemon.persist_queue_state();
+    changed |= discard_expired_queue(daemon, &surface, "expired") > 0;
+    changed |= park_expired_to_restored(daemon, &surface) > 0;
+    if changed {
+        daemon.persist_queue_state(); // 닫기 한 번에 한 번만, 활성·복원·만료분을 모두 반영한다.
     }
     // 시간이 걸리는 sysinfo refresh·프로세스 킬은 락 밖에서 수행
     let mut sys = System::new();

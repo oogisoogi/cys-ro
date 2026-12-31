@@ -200,6 +200,10 @@ def main():
     if fails:
         print("BIG-DELETE-GATE: %d/%d 실패" % (len(fails), len(rows)))
         return 1
+    # 1.1.31 의 줄(링크 · case · mkdir · set -e)은 옆 파일에 있다 — 레인마다 따로 적지 않게 여기서 함께 돌린다.
+    if subprocess.run([sys.executable, os.path.join(SELF, "cysr_1131_33_big_delete.py")]).returncode:
+        print("BIG-DELETE-GATE: cysr_1131_33_big_delete.py 실패")
+        return 1
     print("BIG-DELETE-GATE-OK %d" % len(rows))
     return 0
 

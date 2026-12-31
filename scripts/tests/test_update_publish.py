@@ -31,6 +31,8 @@ FAKE = os.path.join(ROOT, "scripts", "tests", "fixtures", "fake_minisign.py")
 # 1.1.18(838f24421) scripts/update/sign-release.sh 의 바이트 동일 사본 + 그 sha256(test_co_l3_no_flag_same_as_1118 의 비교 대상).
 SIGN_1118_FIXTURE = os.path.join(ROOT, "scripts", "tests", "fixtures", "sign-release-1.1.18-838f24421.sh")
 SIGN_1118_SHA256 = "09d76522ee0f9fdad252488a91deea6c08763cc0cc89fe2ccb7e72800b51ad27"
+sys.path.insert(0, os.path.join(ROOT, "cysjavis-pack", "bin", "tests"))
+import sealed_home; sealed_home.seal()  # noqa: E402,E702 — 진짜 집에 되돌리기 사본을 남기던 시험(TICKET=testhome-unmerged-0101)
 sys.path.insert(0, UPD)
 sys.path.insert(0, os.path.dirname(FAKE))
 import update_common as uc  # noqa: E402
@@ -47,6 +49,22 @@ os.environ["CYS_TEST_NOW"] = str(NOW)
 
 def run(args, **kw):
     return subprocess.run(args, capture_output=True, text=True, **kw)
+
+
+def home_files():
+    """지금 집의 `.cache` 파일들 — 발행 도구가 기본 자리로 쓰는 곳(publish-site.py 의 --rollback-dir · --lock-file 기본값)."""
+    top = os.path.join(os.path.expanduser("~"), ".cache")
+    return sorted(os.path.relpath(os.path.join(d, n), top) for d, _, names in os.walk(top) for n in names)
+
+
+HOME_BEFORE = home_files()
+
+
+def tearDownModule():
+    """시험이 발행 도구를 부르며 자리를 안 주면 집에 되돌리기 사본이 남는다 — 진짜 집에 그 꼴의 파일이 142개 쌓여 있었다(2026-12-31)."""
+    new = sorted(set(home_files()) - set(HOME_BEFORE))
+    if new:
+        raise RuntimeError("시험이 집의 ~/.cache 에 파일을 남겼다(--rollback-dir · --lock-file 을 줄 것): %s" % new)
 
 
 def setUpModule():
@@ -542,7 +560,7 @@ class TestPublishSite(Base):
         b = gate_stamp_body(self.fx, self.fx.body())
         st = os.path.join(self.tmp, "store")
         procs = [subprocess.Popen([sys.executable, os.path.join(UPD, "publish-site.py"), "archive", "--fs", st, "--file", b,
-                                   "--keyring", self.fx.keyring, "--lock-file", st + ".lock", "--first"],
+                                   "--keyring", self.fx.keyring, "--lock-file", st + ".lock", "--rollback-dir", st + ".rollback", "--first"],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(2)]
         rcs = sorted(p.wait() for p in procs)
         self.assertEqual(rcs, [0, 0])  # 하나는 게시 · 하나는 잠금 뒤 재검사 = 멱등(같은 바이트)

@@ -1435,6 +1435,9 @@ struct TailState {
     deferred_pct: Option<u8>,
     /// 이 좌석이 전에 붙었던 **다른** 파일들의 유예 상태(오래된 것부터 · [`reattach_tail`] 이 관리).
     grace_memo: Vec<(PathBuf, GraceMemo)>,
+    /// ★N26(1.1.33) 이 파일에서 마지막으로 센 claude 답의 번호(`message.id`) — 같은 답의 다음 줄을 또 세지 않는다([`claude_costs`]).
+    /// 하나면 된다: 한 답의 줄들은 붙어서 적힌다(이 맥의 기록 60개 · 답 1,443개 가운데 떨어진 것 0 · usage 가 줄마다 다른 것 0).
+    counted_answer: Option<String>,
 }
 
 /// 파일별로 기억한 유예 상태 — (기준 시각, 보류, 보류 %).
@@ -1457,6 +1460,14 @@ impl TailState {
             Some(o) if o <= len => o,
             _ => len.saturating_sub(FIRST_ATTACH_TAIL),
         };
+        let mut t = Self::at(path, offset, heuristic, now, grace_from);
+        if stored.is_some_and(|o| o <= len) {
+            t.recall_counted(); // 이어 읽기 — 앞 줄까지는 이미 셌다(처음 붙은 파일은 센 것이 없다)
+        }
+        t
+    }
+
+    fn at(path: PathBuf, offset: u64, heuristic: bool, now: f64, grace_from: f64) -> Self {
         TailState {
             path,
             offset,
@@ -1472,6 +1483,21 @@ impl TailState {
             threshold_deferred: false,
             deferred_pct: None,
             grace_memo: Vec::new(),
+            counted_answer: None,
+        }
+    }
+
+    /// ★N26 이어 읽는 자리 **앞**의 꼬리에서 마지막으로 센 답의 번호를 되찾는다 — 데몬이 답 한가운데서 다시 떠도 그 답을 또 세지 않게.
+    /// 못 읽으면 모르는 채로 둔다(그때의 손해 = 그 답 하나를 한 번 더 셈).
+    fn recall_counted(&mut self) {
+        let from = self.offset.saturating_sub(FIRST_ATTACH_TAIL);
+        let mut buf = Vec::new();
+        let read = std::fs::File::open(&self.path)
+            .and_then(|mut f| f.seek(SeekFrom::Start(from)).map(|_| f))
+            .and_then(|f| f.take(self.offset - from).read_to_end(&mut buf));
+        if read.is_ok() {
+            let text = String::from_utf8_lossy(&buf);
+            self.counted_answer = text.lines().rev().find_map(parse_claude_message_cost).and_then(|m| m.answer_id);
         }
     }
 }
@@ -1813,7 +1839,7 @@ fn collect_for(
     // T6 Control Center 소비 누적 — claude/codex 새 메시지(턴)의 소비를 데몬 트래커에 적재.
     // tail은 새 라인을 1회만 읽고 오프셋을 영속하므로 재시작에도 이중계수 없음(A-4).
     let msgs: Vec<MsgCost> = match agent {
-        "claude" => lines.iter().filter_map(|l| parse_claude_message_cost(l)).collect(),
+        "claude" => claude_costs(state, &lines),
         // codex rollout: turn_context의 model(gpt-5.5 등)을 기억했다가 token_count의
         // last_token_usage(턴 소비)에 귀속한다(전수조사 A-2 — codex 비용 가시화).
         "codex" => {
@@ -2089,7 +2115,7 @@ fn collect_external(
         if lines.is_empty() {
             continue;
         }
-        let msgs: Vec<MsgCost> = lines.iter().filter_map(|l| parse_claude_message_cost(l)).collect();
+        let msgs = claude_costs(state, &lines);
         if msgs.is_empty() {
             continue;
         }
@@ -2850,6 +2876,23 @@ pub struct MsgCost {
     pub cache_creation: u64,
     pub cache_read: u64,
     pub model: String,
+    /// claude 답의 번호(`message.id`) — 같은 번호의 줄은 같은 답이다([`claude_costs`]). codex · 번호 없는 기록은 `None`.
+    pub answer_id: Option<String>,
+}
+
+/// ★N26(1.1.33 · TICKET=cysr1133-d-0102) 새 줄들 → **답마다 한 번**의 소비. Claude Code 는 답 하나를 내용 조각(생각 · 글 · 도구 부름)마다
+/// 한 줄씩 같은 번호 · 같은 usage 로 적으므로, 줄마다 세면 토큰과 비용이 두세 배가 된다. 처음 본 줄 하나만 센다(줄마다 usage 가 같다 —
+/// 실측은 [`TailState::counted_answer`]). 번호가 없는 기록은 종전대로 줄마다 센다. 이미 쌓인 기록은 고치지 않는다.
+fn claude_costs(state: &mut TailState, lines: &[String]) -> Vec<MsgCost> {
+    let mut out = Vec::new();
+    for m in lines.iter().filter_map(|l| parse_claude_message_cost(l)) {
+        if m.answer_id.is_some() && m.answer_id == state.counted_answer {
+            continue;
+        }
+        state.counted_answer = m.answer_id.clone();
+        out.push(m);
+    }
+    out
 }
 
 pub fn parse_claude_message_cost(line: &str) -> Option<MsgCost> {
@@ -2871,6 +2914,7 @@ pub fn parse_claude_message_cost(line: &str) -> Option<MsgCost> {
         cache_creation: g("cache_creation_input_tokens"),
         cache_read: g("cache_read_input_tokens"),
         model: v["message"]["model"].as_str().unwrap_or("").to_string(),
+        answer_id: v["message"]["id"].as_str().filter(|i| !i.is_empty()).map(str::to_string),
     };
     if m.input_tokens == 0 && m.output == 0 && m.cache_creation == 0 && m.cache_read == 0 {
         return None;
@@ -2902,6 +2946,7 @@ pub fn parse_codex_message_cost(line: &str) -> Option<MsgCost> {
         cache_creation: 0,
         cache_read: cached,
         model: String::new(),
+        answer_id: None,
     };
     if m.input_tokens == 0 && m.output == 0 && m.cache_read == 0 {
         return None;
@@ -4069,22 +4114,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.jsonl");
         std::fs::write(&path, "line1\nline2\npart").unwrap();
-        let mut st = TailState {
-            path: path.clone(),
-            offset: 0,
-            carry: String::new(),
-            heuristic: false,
-            pin_proof: false,
-            last_discovery: 0.0,
-            proof_tries: 0,
-            server_ctx_window: None,
-            implied_ctx_window: None,
-            codex_model: None,
-            grace_from: 0.0,
-            threshold_deferred: false,
-            deferred_pct: None,
-            grace_memo: Vec::new(),
-        };
+        let mut st = TailState::at(path.clone(), 0, false, 0.0, 0.0);
         let lines = read_new_lines(&mut st);
         assert_eq!(lines, vec!["line1".to_string(), "line2".to_string()]);
         assert_eq!(st.carry, "part", "미완성 라인은 carry로 보류");
@@ -4162,6 +4192,55 @@ mod tests {
             parse_claude_message_cost(r#"{"type":"assistant","message":{"usage":{"input_tokens":0,"output_tokens":0}}}"#).is_none(),
             "전부 0은 None"
         );
+    }
+
+    /// ★N26(1.1.33) 답 하나는 한 번만 센다 — Claude Code 는 답 하나를 조각(생각 · 글 · 도구 부름)마다 한 줄씩, 같은 번호와 같은 usage 로 적는다.
+    /// 좌석 틱과 창 밖 수집이 실제로 부르는 길([`read_new_lines`] → [`claude_costs`])을 파일로 잰다: 틱이 갈려도 · 다시 붙어도 한 번.
+    #[test]
+    fn n26_one_answer_is_counted_once() {
+        let line = |id: &str, out: u64, side: bool| {
+            format!(r#"{{"type":"assistant","isSidechain":{side},"message":{{"id":"{id}","model":"claude-opus-4-8","usage":{{"input_tokens":1,"output_tokens":{out}}}}}}}"#) + "\n"
+        };
+        let tool = "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\"}]}}\n";
+        let dir = std::env::temp_dir().join(format!("cys-usage-n26-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+        let put = |t: String| {
+            let mut f = std::fs::OpenOptions::new().append(true).create(true).open(&path).unwrap();
+            std::io::Write::write_all(&mut f, t.as_bytes()).unwrap();
+        };
+        let outs = |st: &mut TailState| -> Vec<u64> {
+            let lines = read_new_lines(st);
+            claude_costs(st, &lines).iter().map(|m| m.output).collect()
+        };
+        put(line("a", 100, false) + &line("a", 100, false) + tool + &line("a", 100, false));
+        let mut st = TailState::at(path.clone(), 0, false, 0.0, 0.0);
+        assert_eq!(outs(&mut st), vec![100], "같은 답 세 줄 = 한 번");
+        // 틱이 갈려도 · 서로 다른 답 · 곁가지 대화.
+        put(line("a", 100, false) + &line("b", 7, false));
+        assert_eq!(outs(&mut st), vec![7]);
+        put(line("b", 7, false) + &line("s", 50, true) + &line("c", 9, false) + &line("d", 9, false));
+        assert_eq!(outs(&mut st), vec![9, 9], "값이 같아도 번호가 다르면 따로 센다");
+        // 데몬이 답 한가운데서 다시 떴다 — 이어 읽는 자리 앞의 줄에서 센 번호를 되찾는다.
+        let off = st.offset;
+        put(line("d", 9, false) + &line("e", 11, false));
+        let mut again = TailState::at(path.clone(), off, false, 0.0, 0.0);
+        again.recall_counted();
+        assert_eq!(outs(&mut again), vec![11], "다시 붙은 뒤 앞 답을 또 셌다");
+        // 번호 없는 옛 기록은 종전대로 줄마다.
+        let bare = r#"{"type":"assistant","message":{"usage":{"input_tokens":1,"output_tokens":5}}}"#.to_string() + "\n";
+        put(bare.clone() + &bare);
+        assert_eq!(outs(&mut st).iter().filter(|o| **o == 5).count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 두 수집 길이 모두 위 길을 쓴다 — 하나가 줄마다 세는 함수를 바로 부르면 그쪽만 다시 두세 배가 된다.
+    #[test]
+    fn n26_both_collectors_count_by_answer() {
+        let src = include_str!("usage.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod ").expect("시험 모듈 경계")];
+        assert_eq!(prod.matches("claude_costs(state, &lines)").count(), 2, "좌석 · 창 밖 두 자리");
+        assert_eq!(prod.matches("parse_claude_message_cost(").count(), 2, "정의 · claude_costs 만");
     }
 
     /// T6: 소비 트래커 — 오늘 누적·세션 집계·최근창·스파크라인·날짜변경 리셋.

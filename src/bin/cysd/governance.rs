@@ -6468,12 +6468,29 @@ fn chain_cmd_is_agent(cmdline: &str, agent_bin: &str) -> bool {
         })
 }
 
+/// 순수: claude 가 뒤편에서 스스로 띄운 프로세스인가(`claude daemon run` · `claude bg-pty-host` · `claude bg-spare`). 실행한 낱말 **바로 뒤**의
+/// 낱말만, 첫 `-` 인자 앞까지만 본다 — 보조에게 준 글(`claude -p "… daemon run …"`)에 그 낱말이 들었다고 본 대화로 치지 않는다.
+/// 길에 빈칸이 있으면(`/Users/claude kim/…/claude daemon run`) 앞 토막도 claude 로 보이므로 첫 하나에서 멈추지 않는다.
+fn chain_cmd_is_agent_backstage(cmdline: &str, agent_bin: &str) -> bool {
+    let toks: Vec<&str> = cmdline.split_whitespace().take_while(|t| !t.starts_with('-')).collect();
+    (0..toks.len()).any(|i| {
+        chain_cmd_is_agent(toks[i], agent_bin)
+            && matches!(toks[i + 1..], ["daemon", "run", ..] | ["bg-pty-host", ..] | ["bg-spare", ..])
+    })
+}
+
 /// 순수: 사슬 argv 중 에이전트 실행(`chain_cmd_is_agent`) 개수. argv 가 하나라도
 /// 없으면 None. 훅 셸(`sh …/hooks/session-start.sh`)·데이터 경로 인자(`…/claude/projects/x.jsonl`)는 세지 않는다.
+/// ★1.1.33 claude 의 뒤편 프로세스가 끼면 None(모름) — 빈 입력칸의 왼쪽 화살표(「← for agents」)로 나갔다 오면 본 대화가 그 아래로 옮겨 가
+/// 깊이 1 이 4 가 된다. 깊이로는 본 대화와 보조를 못 가르므로, 세어서 보조로 몰지 않고 종전처럼 받아들인다.
 pub(crate) fn agent_depth_in_chain(cmds: &[Option<String>], agent_bin: &str) -> Option<usize> {
     let mut n = 0usize;
     for c in cmds {
-        if chain_cmd_is_agent(c.as_deref()?, agent_bin) {
+        let c = c.as_deref()?;
+        if chain_cmd_is_agent_backstage(c, agent_bin) {
+            return None;
+        }
+        if chain_cmd_is_agent(c, agent_bin) {
             n += 1;
         }
     }
@@ -42380,6 +42397,40 @@ mod r3_1_lineage_tests {
         // 좌석의 본 claude 를 버전 파일로 띄운 자리도 0 이 아니라 1 이다
         let seat = s("/Users/x/.local/share/claude/versions/2.1.282 --resume 298c0478");
         assert_eq!(agent_depth_in_chain(&[hook.clone(), seat, root.clone()], "claude"), Some(1));
+    }
+
+    /// 1.1.33 · codex-burn54-0101(master#0106524c): 왼쪽 화살표로 나갔다 온 본 대화의 사슬(진짜 claude 2.1.358 에서 잰 꼴)은 깊이를 모른다.
+    /// 그 낱말이 글이나 다른 명령의 인자로만 든 사슬은 종전처럼 센다 — 안 그러면 보조의 대화가 다시 좌석을 가로챈다.
+    #[test]
+    fn cysr_1133_backstage_chain_has_no_depth() {
+        let s = |v: &str| Some(v.to_string());
+        let hook = s("bash /p/hooks/session-start.sh");
+        let top = s("claude --dangerously-skip-permissions");
+        let root = s("/bin/zsh -f");
+        let app = "/Users/x/.local/share/claude/versions/bundles/2.1.358@2e91923ba1d1.15eb5233/claude.app/Contents/MacOS/claude";
+        let depth = |c: &str| agent_depth_in_chain(&[hook.clone(), s(c), top.clone(), root.clone()], "claude");
+        for c in [
+            "claude bg-spare --bg-spare /tmp/cc-daemon-501/b4/spare/0a.claim.sock".to_string(),
+            format!("claude bg-pty-host --bg-pty-host /tmp/cc-daemon-501/b4/spare/0a.pty.sock 200 50 -- {app}"),
+            format!("{app} daemon run --origin transient"),
+            "/Users/x/.local/share/claude/versions/2.1.282 daemon run".to_string(),
+            "node /opt/lib/node_modules/@anthropic-ai/claude-code/cli.js daemon run".to_string(),
+            "/Users/claude kim/.local/bin/claude daemon run --origin transient".to_string(),
+            r"C:\Users\x\.local\bin\claude.exe bg-spare --bg-spare x".to_string(),
+        ] {
+            assert_eq!(depth(&c), None, "{c}");
+        }
+        for c in [
+            "claude -p daemon run 이 뭐야",
+            "claude -p bg-spare 를 설명해",
+            "claude -p claude daemon run 을 설명해",
+            "claude --model opus daemon run",
+            "/Users/x/.local/share/claude/versions/2.1.282 -p /clear",
+        ] {
+            assert_eq!(depth(c), Some(2), "{c}");
+        }
+        assert_eq!(depth("docker daemon run"), Some(1));
+        assert_eq!(depth("/bin/zsh -c echo bg-spare"), Some(1));
     }
 
     /// ★리뷰 F2/F3: 훅 기원 — 첫 에이전트 **아래**(발신 쪽)에 `session-start.sh` 실행이 있어야 참.

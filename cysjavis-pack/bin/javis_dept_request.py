@@ -174,6 +174,8 @@ NO_LINK_ERRNO = tuple(getattr(errno, n) for n in ("ENOTSUP", "EOPNOTSUPP", "EPER
 NO_LINK_DISK = "부서 폴더를 둘 수 없는 형식(USB·외장 디스크에 흔한 exFAT·FAT 등)"
 NO_LINK_TODO = "이 컴퓨터 안의 위치를 말씀해 주세요(예: 집 폴더 아래 %s)." % DEPT_PARENT_NAME
 
+NO_WRITE_TODO = "쓸 수 있는 다른 위치를 말씀해 주세요(예: 집 폴더 아래 %s)." % DEPT_PARENT_NAME
+
 
 def _same_disk_as_home(d):
     try:
@@ -182,30 +184,42 @@ def _same_disk_as_home(d):
         return True                                   # 모르면 시험하지 않는다 — 마지막 쓰기가 같은 까닭을 말한다
 
 
-def link_unsupported(path):
-    """★N27(1.1.33) 그 자리의 디스크가 하드링크를 못 하는가. 안내 파일(CLAUDE.md)은 「없을 때만 놓기」 를 하드링크로 하므로, 못 하는 디스크면
-    등록까지 해 놓고 까닭 없는 「내부 오류」 로 끝났다. 가장 가까운 있는 폴더에 빈 시험 파일을 만들어 걸어 보고 바로 지운다 —
-    집과 같은 디스크면 시험하지 않는다(보통 자리에는 아무것도 쓰지 않는다). 시험할 수 없으면(권한 등) 거짓."""
+def _place_errno(e):
+    """그 자리에 놓기가 실패한 오류 → 닫는 까닭(FAIL_SAY 의 열쇠) · 모르는 오류면 None(종전 길)."""
+    if e.errno in (errno.EACCES, errno.EROFS):
+        return "folder_no_write"
+    if e.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)):
+        return "disk_full"
+    return None
+
+
+def place_problem(path):
+    """★N27 · K2-2(1.1.33) 그 자리에 부서 안내 파일을 놓을 수 있는가 — 못 놓으면 까닭(FAIL_SAY 의 열쇠), 괜찮거나 모르면 None.
+    등록까지 해 놓고 까닭 없는 「내부 오류」 로 끝나던 것을 미리 알아본다. 안내 파일(CLAUDE.md)은 「없을 때만 놓기」 를 하드링크로 하므로
+    하드링크도 본다. 가장 가까운 있는 폴더에서 재고, 집과 같은 디스크면 권한만 묻는다(아무것도 쓰지 않는다). 다른 디스크면 빈 시험
+    파일을 만들어 걸어 보고 바로 지운다."""
     d = os.path.abspath(path)
     while not os.path.isdir(d):
         up = os.path.dirname(d)
         if up == d:
-            return False
+            return None
         d = up
+    if not os.access(d, os.W_OK | os.X_OK):
+        return "folder_no_write"
     if _same_disk_as_home(d):
-        return False
+        return None
     try:
         fd, tmp = tempfile.mkstemp(dir=d, prefix=".cys-disk-check-")
-    except OSError:
-        return False
+    except OSError as e:
+        return _place_errno(e)
     os.close(fd)
     mine = [tmp]                                      # 우리가 만든 것만 지운다(둘째 이름이 이미 있던 파일일 수 있다)
     try:
         os.link(tmp, tmp + "-2")
         mine.append(tmp + "-2")
-        return False
+        return None
     except OSError as e:
-        return e.errno in NO_LINK_ERRNO
+        return "disk_no_link" if e.errno in NO_LINK_ERRNO else None
     finally:
         for p in mine:
             try:
@@ -227,8 +241,11 @@ def resolve_folder(raw, display):
     target = workdir_for(display, parent)
     if os.path.exists(target) and not os.path.isdir(target):     # 적대 검증 R2 Fable — 틱의 makedirs 가 늦게 실패하기 전에
         return None, "그 위치에 「%s」라는 **파일**이 이미 있어 부서 폴더를 만들 수 없습니다. 다른 위치나 이름을 말씀해 주세요." % display
-    if link_unsupported(target):
-        return None, "그 위치(%s)의 디스크는 %s입니다. %s" % (parent, NO_LINK_DISK, NO_LINK_TODO)
+    bad = place_problem(target)
+    if bad:
+        return None, {"disk_no_link": "그 위치(%s)의 디스크는 %s입니다. %s" % (parent, NO_LINK_DISK, NO_LINK_TODO),
+                      "folder_no_write": "그 위치(%s)에는 쓸 수 없습니다(읽기 전용이거나 권한이 없음). %s" % (parent, NO_WRITE_TODO),
+                      "disk_full": "그 위치(%s)의 디스크가 꽉 차 있습니다. 공간을 비우시거나 다른 위치를 말씀해 주세요." % parent}[bad]
     return parent, None
 
 
@@ -1107,6 +1124,8 @@ FAIL_SAY = {
     "claude_md_conflict": "그 이름의 폴더에 이미 다른 안내 파일(CLAUDE.md)이 있어서 만들지 않았습니다. "
                           "다른 저장 위치나 다른 이름을 말씀해 주시거나 그 파일을 옮겨 주세요.",
     "disk_no_link": "그 위치의 디스크가 %s이라서 만들지 않았습니다. %s" % (NO_LINK_DISK, NO_LINK_TODO),
+    "folder_no_write": "그 위치에는 쓸 수 없어서(읽기 전용이거나 권한이 없음) 만들지 않았습니다. %s" % NO_WRITE_TODO,
+    "disk_full": "그 위치의 디스크가 꽉 차서 만들지 못했습니다. 공간을 비우신 뒤 다시 말씀해 주시거나 다른 위치를 말씀해 주세요.",
     "claude_md_changed": "부서에 적어 둘 안내가 확인 뒤에 바뀌어서 만들지 않았습니다. 다시 말씀해 주세요.",
     "catalog_unreadable": "부서 목록 파일(dept-catalog.json)을 읽지 못해서 만들지 않았습니다. 파일은 그대로 두었습니다. "
                           "파일이 깨졌거나 다른 프로그램이 열고 있을 수 있습니다.",
@@ -1795,8 +1814,18 @@ def _write_claude_md(r, check_only=False):
             same = False
         return None if same else "claude_md_conflict"      # 사용자 파일 보존이 우선
     if check_only:                                       # 등록하기 앞의 미리보기(sweep-pack C4) — 안내 파일은 쓰지 않는다
-        return "disk_no_link" if link_unsupported(dest) else None   # 확인 뒤 디스크가 바뀌었을 수 있다(N27 · 시험 파일은 바로 지움)
+        return place_problem(dest)                        # 확인 뒤 디스크가 바뀌었을 수 있다(N27 · 시험 파일은 바로 지움)
     # 새로 놓기 = no-clobber: 임시 파일을 link 로 붙인다(그 사이 사람이 만든 파일이 있으면 실패 → 충돌).
+    try:
+        return _place_claude_md(dest, text)
+    except OSError as e:
+        why = _place_errno(e)
+        if why:
+            return why
+        raise
+
+
+def _place_claude_md(dest, text):
     d = os.path.dirname(dest)
     os.makedirs(d, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")

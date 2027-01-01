@@ -741,13 +741,52 @@ class TestNoHardlinkDisk(Base):
         fd = os.open(mine[:-2], os.O_CREAT | os.O_RDWR)
         with mock.patch.object(self.m, "_same_disk_as_home", return_value=False, create=True), \
                 mock.patch.object(self.m.tempfile, "mkstemp", return_value=(fd, mine[:-2])):
-            self.assertFalse(self.m.link_unsupported(os.path.join(usb, "부서")))
+            self.assertIsNone(self.m.place_problem(os.path.join(usb, "부서")))
         self.assertEqual(os.listdir(usb), [os.path.basename(mine)])
 
     def test_same_disk_as_home_is_not_probed(self):
         from unittest import mock
         with mock.patch.object(self.m.tempfile, "mkstemp", side_effect=AssertionError("시험 파일을 만들었다")):
-            self.assertFalse(self.m.link_unsupported(os.path.join(self.home, "없는", "자리")))
+            self.assertIsNone(self.m.place_problem(os.path.join(self.home, "없는", "자리")))
+
+    def test_unwritable_place_says_what_is_wrong_before_card(self):
+        """K2-2: 권한 없는 폴더(진짜 chmod · 집과 같은 디스크) · 잠긴 디스크 · 꽉 찬 디스크."""
+        from unittest import mock
+        locked = os.path.join(self.home, "잠김")
+        os.makedirs(locked)
+        os.chmod(locked, 0o555)
+        try:
+            rc, o = self.propose(folder=os.path.join(locked, "안"))
+        finally:
+            os.chmod(locked, 0o755)
+        self.assertEqual((rc, o.get("reason")), (2, "folder"), o)
+        self.assertIn("쓸 수 없", o["say"])
+        for code, want in ((errno.EROFS, "쓸 수 없"), (errno.EACCES, "쓸 수 없"), (errno.ENOSPC, "꽉 차")):
+            with mock.patch.object(self.m, "_same_disk_as_home", return_value=False), \
+                    mock.patch.object(self.m.tempfile, "mkstemp", side_effect=OSError(code, "x")):
+                rc, o = self.propose(folder=os.path.join(self.home, "usb"))
+            self.assertEqual((rc, o.get("reason")), (2, "folder"), (code, o))
+            self.assertIn(want, o["say"])
+            self.assertNotIn("내부 오류", o["say"])
+
+    def test_place_locked_after_confirm_registers_nothing(self):
+        rid = self.proposed_confirmed()
+        os.chmod(self.home + "/CYSjavis", 0o555) if os.path.isdir(self.home + "/CYSjavis") else os.makedirs(self.home + "/CYSjavis", 0o555)
+        try:
+            self.tick()
+        finally:
+            os.chmod(self.home + "/CYSjavis", 0o755)
+        self.assertEqual(self.req(rid)["fail_reason"], "folder_no_write")
+        say = self.run_cmd("status", "--say", rid)[1]["say"]
+        self.assertIn("쓸 수 없", say)
+        self.assertIn("남은 것은 없습니다", say)
+
+    def test_disk_full_at_last_write_says_so(self):
+        from unittest import mock
+        r = self.req(self.proposed_confirmed())
+        with mock.patch.object(self.m.os, "fsync", side_effect=OSError(errno.ENOSPC, "full")):
+            self.assertEqual(self.m._write_claude_md(r), "disk_full")
+        self.assertEqual(os.listdir(r["cwd"]), [], "쓰다 만 파일이 남았다")
 
 
 class TestMissionDelivery(Base):

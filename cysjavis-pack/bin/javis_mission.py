@@ -2059,6 +2059,20 @@ def _stderr_anomalies():
         sys.stderr.write("[mission] %s\n" % anomaly_line(a))
 
 
+def _stamp_hold(prompt):
+    """오너의 짧은 정지 말 = 재시작 때 앞 임무를 이어받지 않게 보류 표지를 세운다(Rust `stamp_carry_fields`) — 먼저 적는 Rust 를 못 부른 때
+    (느린 윈도우에서 능력 확인이 상한에 걸림)에도. 임무 · 시각 · 대화 번호는 그대로 두고, 이미 선 표지도 그대로 둔다."""
+    p = ledger_path()
+    rec, err = read_ledger() if p else (None, None)
+    if err or not rec or not rec.get("mission") or rec.get("carry_hold") is not None:
+        return
+    sha = hashlib.sha256(prompt.encode("utf-8", "replace")).hexdigest()[:12]
+    try:
+        _replace_ledger(p, dict(rec, carry_hold={"at": time.time(), "prompt_sha12": sha}), rec)
+    except Exception as e:      # noqa: BLE001 — 못 세워도 훅은 산다
+        sys.stderr.write("[mission] 보류 표지를 못 세움: %s\n" % e)
+
+
 def _persist_anomalies(ledger_status=None, _retry=True):
     """★관측된 이상징후를 **대장에 영속**한다 — 판정 필드는 한 글자도 바꾸지 않는다.
 
@@ -2277,7 +2291,8 @@ def _record_step(parsed):
         return gate()[0]
     v = detect.detect(prompt)
     mission, reason = extract_mission(prompt, detect)
-    if mission and is_short_stop(prompt, detect):       # 같은 프롬프트를 먼저 적은 Rust 와 같은 답(1.1.33)
+    stop = is_short_stop(prompt, detect)
+    if mission and stop:                                # 같은 프롬프트를 먼저 적은 Rust 와 같은 답(1.1.33)
         mission, reason = None, "짧은 정지 말(부호 뗀 잔여 1~2자) — 임무 아님(%s)" % reason
     if v.get("fire"):
         # 선언 = 세션 재개장. 잔여문이 없으면 **명시적으로 mission=null 을 박아** 직전 세션의
@@ -2290,6 +2305,8 @@ def _record_step(parsed):
     if mission:
         write_ledger(mission, "prompt", reason, prompt, ledger_status=lstatus, session_id=session_id)
     else:
+        if stop:
+            _stamp_hold(prompt)
         _persist_anomalies(lstatus)   # 대장을 안 쓰는 경로에서도 흔적은 남긴다(위 영속 절 참조)
     _stderr_anomalies()
     return gate()[0]

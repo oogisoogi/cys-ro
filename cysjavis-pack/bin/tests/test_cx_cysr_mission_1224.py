@@ -68,6 +68,13 @@ class Mission(IsolatedCase):
                 self.cli("record", payload={"prompt": said, "session_id": "c1"})
                 got = json.loads(self.path.read_text(encoding="utf-8"))
                 self.assertEqual((got["mission"] == rec["mission"], bool(got.get("carry_hold"))), (kept, kept), got["mission"])
+                # 먼저 적는 Rust 를 못 부른 때(느린 윈도우) — 파이썬이 표지를 세우고 나머지 칸은 그대로 둔다.
+                del rec["carry_hold"]
+                self.path.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+                self.cli("record", payload={"prompt": said, "session_id": "c1"})
+                got = json.loads(self.path.read_text(encoding="utf-8"))
+                hold = got.pop("carry_hold", None)
+                self.assertEqual((got == rec, bool(hold) and sorted(hold)), (kept, kept and ["at", "prompt_sha12"]))
 
     def test_same_hook(self):
         for prefix, source in (("", "prompt"), ("너는 마스터이다. ", "declaration_residual")):

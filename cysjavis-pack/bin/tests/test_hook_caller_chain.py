@@ -67,7 +67,7 @@ for _ in range(32):                       # 데몬의 워크와 같은 상한 ·
     cur = p
 with open(os.environ["CHAIN_LOG"], "a", encoding="utf-8") as f:
     f.write(json.dumps({"argv": a, "ok": bool(chain) and chain[-1].split(":")[0] == str(root), "chain": chain,
-                        "kind": os.environ.get("CYS_TIMEOUT_KIND", "")}) + "\n")
+                        "kind": os.environ.get("CYS_TIMEOUT_KIND", ""), "lane": os.environ.get("CHAIN_LANE", "")}) + "\n")
 if "--source" in a and os.environ.get("CHAIN_RC2"):
     sys.exit(2)
 if a[:1] == ["reclaim-role"]:
@@ -185,6 +185,28 @@ def say(tag, name, c):
     print("%s %s — %s" % (tag, name, "불리지 않음" if c is None else "%s · %s" % ("이어짐" if c["ok"] else "끊김", " ← ".join(c["chain"]) or "부모 없음")))
 
 
+def record_forms(top):
+    """기록 둘(판정 아님 · 붉히지 않음) — 위 판정은 파이썬이 bash 를 바로 띄워 못 보는 꼴: 제품이 등록하는 글자 그대로(bash -c 가 bash 로 훅을 띄움) ·
+    그 꼴로 떠서 다른 레인의 훅으로 다시 exec 한 뒤(_lib.sh cys_lane_redirect). 윈도우에서 여기가 끊기면 고침이 그 좌석에는 안 닿는다."""
+    for name, lane in (("등록 글자 그대로(bash -c)", False), ("등록 글자 그대로 + 부서 레인으로 넘김", True)):
+        try:
+            hooks, env = lab(top, "form-%d" % lane)
+            if lane:
+                there, other = lab(top, "form-lane")
+                env["CYS_PACK_DIR"] = other["CYS_PACK_DIR"]
+                h = os.path.join(there, "session-start.sh")     # 넘겨받은 쪽이 정말 돌았는지 가르는 표시(사본에만)
+                with io.open(h, encoding="utf-8") as f:
+                    first, rest = f.read().split("\n", 1)
+                write(h, first + "\nCHAIN_LANE=1; export CHAIN_LANE\n" + rest)
+            raw = json.dumps({"source": "clear", "transcript_path": "/u/x/.claude/projects/-p/22222222-2222-4222-8222-222222222222.jsonl"}) + "\n"
+            line = 'bash "%s"' % os.path.join(hooks, "session-start.sh").replace("\\", "/")
+            subprocess.run([BASH, "-c", line], input=raw, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=60)
+            c = pick(calls(env), "usage-register")
+            say("기록", name + (" · 레인 넘김을 안 지남(못 잼)" if lane and c and not c["lane"] else ""), c)
+        except Exception as e:                              # 기록이 판정을 붉히지 않게
+            print("기록 %s — 못 잼(%s)" % (name, type(e).__name__))
+
+
 def main():
     if not BASH:
         print("판정 불가: bash 가 없다")
@@ -219,6 +241,7 @@ def main():
                   'CYS_TIMEOUT_KIND_PATH="bash:$BASH:$BASH_VERSION:$PATH"; export CYS_TIMEOUT_KIND CYS_TIMEOUT_KIND_PATH; cys_timeout_run 10 cys kind; :')
             subprocess.run([BASH, "-c", sh, "x", hooks, kind], env=env, timeout=60, capture_output=True)
             say("기록", "실행기 %s" % {"k": "timeout 프로그램", "sh": "셸 감시"}[kind], pick(calls(env), "kind"))
+        record_forms(top)
         fails = 0
         if not NT:                                          # 윈도우 갈래를 흉내: 끊는 timeout 앞에서 윈도우면 이어지고(셸 감시로 감) 아니면 종전 길 그대로 끊긴다
             for name, src, head in (("/clear 뒤 대화 등록", "clear", ("usage-register",)), ("역할 이어받기", "startup", ("reclaim-role", "--auto"))):

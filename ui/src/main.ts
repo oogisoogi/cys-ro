@@ -2058,6 +2058,11 @@ function workspaceHasSeat(sid: number, socket?: string, except?: Workspace): boo
   return workspaces.some((w) => w !== except && !(except && w.deleting) && (w.socket ?? undefined) === (socket ?? undefined) && collectSids(w.tree).includes(sid));
 }
 
+/** 지운 탭의 창 가운데 다른 탭에도 있어 닫지 않은 것을 알린다 — 말이 없으면 지운 창이 왜 살아 있는지 알 수 없다. */
+function toastSharedKept(n: number): void {
+  if (n) toast("health", `창 ${n}개는 그대로 두었습니다`, "다른 탭에도 있는 창이라 닫지 않았습니다 — 그 탭에서 계속 쓰거나 지울 수 있습니다.");
+}
+
 function replaceNode(node: Node, target: number, make: (old: Node) => Node | null): Node | null {
   if (node.type === "pane") {
     return node.sid === target ? make(node) : node;
@@ -6176,9 +6181,10 @@ function buildTab(ws: Workspace): HTMLElement {
           toast("watchdog", "부서 삭제 의도 기록 실패", "삭제는 계속 진행되지만 앱을 다시 켜면 이 부서가 되살아날 수 있습니다. 같은 탭을 다시 삭제하면 재시도됩니다.", undefined, String(e));
         }
       }
+      let sharedKept = 0;
       const closeFailures: string[] = [];
       for (const sid of collectSids(ws.tree)) {
-        if (workspaceHasSeat(sid, socket, ws)) continue;
+        if (workspaceHasSeat(sid, socket, ws)) { sharedKept++; continue; }
         try {
           await closePane(sid, socket);
         } catch (e) {
@@ -6233,6 +6239,7 @@ function buildTab(ws: Workspace): HTMLElement {
       const i = workspaces.indexOf(ws); // 캡처된 idx는 stale일 수 있음 — 실시간 위치로 식별
       if (i < 0) { render(); return; } // 종료를 기다리는 사이 다른 경로가 지웠다 — no-op
       workspaces.splice(i, 1);
+      toastSharedKept(sharedKept);
       if (workspaces.length === 0) {
         await addWorkspace(); // addWorkspace가 activeWs를 설정
       } else {
@@ -6482,12 +6489,13 @@ async function confirmDeleteGroup(g: GroupMeta) {
         );
       }
     }
+    let sharedKept = 0;
     const stopFailed: string[] = []; // ★D1: 종료 실패를 부서마다 토스트하지 않고 그룹 단위로 모아 1회
     for (const ws of members) {
       const socket = memberSockets.get(ws);
       const closeFailures: string[] = [];
       for (const sid of collectSids(ws.tree)) {
-        if (workspaceHasSeat(sid, socket, ws)) continue;
+        if (workspaceHasSeat(sid, socket, ws)) { sharedKept++; continue; }
         try {
           await closePane(sid, socket);
         } catch (e) {
@@ -6538,6 +6546,7 @@ async function confirmDeleteGroup(g: GroupMeta) {
         `${stopFailed.join(" · ").slice(0, 600)} 실패한 pane과 부서 탭은 남겨 두었습니다 — 그 탭에서 다시 시도하세요.`,
       );
     }
+    toastSharedKept(sharedKept);
     if (workspaces.length === 0) {
       await addWorkspace(); // addWorkspace가 activeWs를 설정
     } else {

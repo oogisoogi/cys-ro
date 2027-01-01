@@ -190,6 +190,7 @@ function harness(workspaces = [ws(1, SOURCE, [42])]) {
     "wsGoneOrGoing", "dropSeatOfGoneWs", "whenWsDeleteSettled", "settleWsDelete", "noteDeptDaemonUp"];
   // 같은 검체를 고치기 전 원문에도 돌린다. 보조 함수가 있으면 실제 본문을 함께 연다.
   if (SRC.includes("function workspaceHasSeat(")) names.push("workspaceHasSeat");
+  if (SRC.includes("function toastSharedKept(")) names.push("toastSharedKept");
   const prelude = ["paneKey", "closingPaneKeys", "closeConfirmOpen", "arrangeRolesBySocket",
     "transfersInFlight", "TRANSFER_ACK_WAIT_SECS",
     "wsDeleteWaiters", "deptDaemonStopped"].map(declaration).join("\n");
@@ -314,6 +315,7 @@ for (const i of [0, 1]) test(`cysr_1131_48_shared_delete_${i}`, async () => {
   expect(h.tabs.slice(0, 2).map((w: Any) => h.api.collectSids(w.tree))).toEqual([[1, 2], [2]]);
   await h.workspace(h.tabs[i]).click();
   expect(h.closeCalls().map(c => c.args.surfaceId)).toEqual(i ? [] : [1]);
+  expect(h.toasts.filter(s => s.includes("창 1개는 그대로 두었습니다"))).toHaveLength(1); // 1.1.32 · 왜 살아 있는지 말한다
   expect(h.tabs).toHaveLength(2);
   expectRetained(h, other, 2, rt);
 });
@@ -325,6 +327,7 @@ test("cysr_1131_48_shared_delete_while_other_deleting", async () => {
   h.tabs[1].deleting = true;
   await h.workspace(h.tabs[0]).click();
   expect(h.closeCalls().map(c => c.args.surfaceId)).toEqual([1, 2]);
+  expect(h.toasts.join("\n")).not.toContain("그대로 두었습니다");
 });
 
 // 그룹 삭제도 각 탭의 목록만 보고 그룹 밖 탭과 겹친 2를 닫았다.
@@ -335,6 +338,7 @@ test("cysr_1131_48_group_keeps_other_tab", async () => {
   await h.api.confirmDeleteGroup({ id: 9, name: "group" });
   expect(h.closeCalls().map(c => c.args.surfaceId)).toEqual([1]);
   expect(h.scope.workspaces).toEqual([outside]);
+  expect(h.toasts.filter(s => s.includes("창 1개는 그대로 두었습니다"))).toHaveLength(1);
   expectRetained(h, outside, 2, rt);
 });
 

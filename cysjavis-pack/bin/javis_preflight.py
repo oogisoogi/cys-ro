@@ -2627,8 +2627,9 @@ def _settings_rmw(settings_path, mutate, indent=2, require_lock=False, lock_time
             fd, tmp = tempfile.mkstemp(dir=d or ".", prefix=".tmp-settings-")
             with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
                 f.write(body)
-            with contextlib.suppress(OSError):
-                os.chmod(tmp, mode)
+            if existed:             # 새 파일은 종전(mkstemp 의 0600) 그대로
+                with contextlib.suppress(OSError):
+                    os.chmod(tmp, mode)
             os.replace(tmp, settings_path)
         return None
     finally:

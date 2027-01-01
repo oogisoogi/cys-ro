@@ -117,7 +117,7 @@ class W_Fill(Home):
 
     @unittest.skipIf(os.name == "nt", "POSIX 권한")
     def test_cysr_1133_n30_file_mode_is_kept(self):
-        """본인만 읽게(0600) 해 둔 개인 설정을 배선이 0644 로 넓히지 않는다 · 잠금 모듈이 없는 갈래(mkstemp)도 · 새 파일은 종전 0644."""
+        """본인만 읽게(0600) 해 둔 개인 설정을 배선이 0644 로 넓히지 않는다 · 잠금 모듈이 없는 갈래(mkstemp)도 · 새 파일은 갈래마다 종전 그대로(0644 · 0600)."""
         mode = lambda f: os.stat(f).st_mode & 0o777
         for m in (0o600, 0o640, 0o644):
             self.put(self.files[0], {"hooks": {}})
@@ -131,6 +131,10 @@ class W_Fill(Home):
         new = os.path.join(self.root, "new", "settings.json")
         self.assertIsNone(self.pf._settings_rmw(new, lambda d: d.update(x=1)))
         self.assertEqual(oct(mode(new)), oct(0o644))
+        os.unlink(new)
+        with mock.patch.object(self.pf, "_lock", None):
+            self.assertIsNone(self.pf._settings_rmw(new, lambda d: d.update(x=1)))
+        self.assertEqual(oct(mode(new)), oct(0o600))
 
     def test_user_statusline_is_kept_in_the_chain(self):
         self.put(self.files[0], {"statusLine": {"type": "command", "command": "my-line --x 'a b'"}})

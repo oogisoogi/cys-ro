@@ -187,8 +187,10 @@ def say(tag, name, c):
 
 def forms(top):
     """제품이 등록하는 글자 그대로(bash -c 가 bash 로 훅을 띄움)와, 그 꼴로 떠서 다른 레인의 훅으로 넘긴 뒤(_lib.sh cys_lane_redirect). 반환 = 붉은 줄 수.
-    첫 줄은 기록(붉히지 않음) · 부서 레인은 판정(1.1.32) — 윈도우에서 exec 로 넘기면 앞 bash 가 먼저 끝나 사슬이 끊긴다. 맥과 리눅스는 exec 해도
-    안 끊기므로, OSTYPE=msys 로 물려받았을 때 넘긴 bash 가 살아 있는지(바로 앞 줄보다 사슬이 꼭 하나 긴지)로 그 갈래를 본다."""
+    첫 줄은 기록(붉히지 않음) · 부서 레인은 판정(1.1.32) — 윈도우에서 새 bash 를 띄워 넘기면 가운데가 먼저 끝나 사슬이 끊긴다. 맥과 리눅스는 안
+    끊기므로, OSTYPE=msys 로 물려받았을 때의 사슬 길이로 그 갈래를 본다: $0 을 바꿀 수 있는 bash(5.0 부터 · 윈도우 것)는 새로 띄우지 않아 바로 앞 줄과
+    길이가 같고, 못 바꾸는 옛 bash(맥의 3.2)는 종전대로 자식으로 불러 꼭 하나 길다(1.1.33)."""
+    same = subprocess.run([BASH, "-c", 'BASH_ARGV0=/new; echo "$0"'], capture_output=True, text=True).stdout.strip() == "/new"
     rows = [("등록 글자 그대로(bash -c)", False, None), ("등록 글자 그대로 + 부서 레인으로 넘김", True, None)]
     rows += [] if NT else [("등록 글자 그대로 · OSTYPE=msys", False, "msys"), ("등록 글자 그대로 + 부서 레인으로 넘김 · OSTYPE=msys", True, "msys")]
     fails, size = 0, 0
@@ -210,7 +212,7 @@ def forms(top):
                 size = len(c["chain"]) if c else 0
                 say("기록", name, c)
                 continue
-            ok = c is not None and c["ok"] and bool(c["lane"]) and (ostype is None or len(c["chain"]) == size + 1)
+            ok = c is not None and c["ok"] and bool(c["lane"]) and (ostype is None or len(c["chain"]) == size + (not same))
             say("PASS" if ok else "FAIL", name + (" · 레인 넘김을 안 지남" if c and not c["lane"] else ""), c)
             fails += not ok
         except Exception as e:

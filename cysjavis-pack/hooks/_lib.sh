@@ -1280,9 +1280,15 @@ cys_lane_redirect() {
   CYS_LANE_REDIRECT=""
   CYS_LANE_REDIRECTED=1
   export CYS_LANE_REDIRECTED
-  # ★(1.1.32 · cysr-1132-lane-register) 윈도우 Git Bash 는 exec 하면 앞 프로세스가 먼저 끝나 cys 의 부모 사슬이 끊긴다(러너 실측) —
-  #   부서 좌석에서 /clear 뒤의 대화 등록과 역할 이어받기가 거절됐다. 자식으로 부르고 끝 코드를 그대로 넘긴다(stdin · 인자 · 출력은 exec 와 같다).
-  case "${OSTYPE:-}" in msys*|cygwin*) "${BASH:-/bin/sh}" "$_cys_lr_t" "$@"; exit $? ;; esac
+  # ★(1.1.33 · codex-burn53-0101) 윈도우 Git Bash 는 새 bash 를 띄우면(exec 든 자식이든) 가운데 프로세스가 먼저 끝나 cys 의 부모 사슬이 끊긴다 —
+  #   부서 좌석에서 /clear 뒤의 대화 등록과 역할 이어받기가 거절됐다(러너 실측 53141471145: 자식 = 끊김 3/3 · 아래 꼴 = 이어짐 3/3).
+  #   그래서 새로 띄우지 않고 이 bash 안에서 읽는다($0 도 그 훅으로 바꾼다 = bash 5.0 부터). 못 바꾸는 옛 bash 는 종전대로 자식으로 부른다.
+  case "${OSTYPE:-}" in
+    msys*|cygwin*)
+      BASH_ARGV0="$_cys_lr_t"
+      if [ "$0" = "$_cys_lr_t" ]; then . "$_cys_lr_t" "$@"; else "${BASH:-/bin/sh}" "$_cys_lr_t" "$@"; fi
+      exit $? ;;
+  esac
   exec "${BASH:-/bin/sh}" "$_cys_lr_t" "$@"
 }
 

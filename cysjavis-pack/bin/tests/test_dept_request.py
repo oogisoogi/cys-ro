@@ -732,6 +732,18 @@ class TestNoHardlinkDisk(Base):
         self.assertEqual(r["state"], "created", r.get("events"))
         self.assertEqual(os.listdir(os.path.dirname(r["cwd"])), [os.path.basename(r["cwd"])], "시험 파일이 남았다")
 
+    def test_probe_never_removes_a_file_it_did_not_make(self):
+        from unittest import mock
+        usb = os.path.join(self.home, "usb")
+        os.makedirs(usb)
+        mine = os.path.join(usb, ".cys-disk-check-x-2")
+        open(mine, "w").write("사용자 파일")
+        fd = os.open(mine[:-2], os.O_CREAT | os.O_RDWR)
+        with mock.patch.object(self.m, "_same_disk_as_home", return_value=False, create=True), \
+                mock.patch.object(self.m.tempfile, "mkstemp", return_value=(fd, mine[:-2])):
+            self.assertFalse(self.m.link_unsupported(os.path.join(usb, "부서")))
+        self.assertEqual(os.listdir(usb), [os.path.basename(mine)])
+
     def test_same_disk_as_home_is_not_probed(self):
         from unittest import mock
         with mock.patch.object(self.m.tempfile, "mkstemp", side_effect=AssertionError("시험 파일을 만들었다")):

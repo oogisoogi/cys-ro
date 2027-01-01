@@ -171,7 +171,7 @@ def folder_problem(raw):
 
 # 하드링크를 못 하는 디스크가 내는 오류 번호 — 맥의 exFAT · FAT = ENOTSUP(1.1.33 실측) · 리눅스 vfat = EPERM · 윈도우 exFAT = EINVAL(WinError 1).
 NO_LINK_ERRNO = tuple(getattr(errno, n) for n in ("ENOTSUP", "EOPNOTSUPP", "EPERM", "ENOSYS", "EINVAL") if hasattr(errno, n))
-NO_LINK_DISK = "부서 폴더를 둘 수 없는 형식(USB·외장 디스크에 흔한 exFAT·FAT)"
+NO_LINK_DISK = "부서 폴더를 둘 수 없는 형식(USB·외장 디스크에 흔한 exFAT·FAT 등)"
 NO_LINK_TODO = "이 컴퓨터 안의 위치를 말씀해 주세요(예: 집 폴더 아래 %s)." % DEPT_PARENT_NAME
 
 
@@ -199,13 +199,15 @@ def link_unsupported(path):
     except OSError:
         return False
     os.close(fd)
+    mine = [tmp]                                      # 우리가 만든 것만 지운다(둘째 이름이 이미 있던 파일일 수 있다)
     try:
         os.link(tmp, tmp + "-2")
+        mine.append(tmp + "-2")
         return False
     except OSError as e:
         return e.errno in NO_LINK_ERRNO
     finally:
-        for p in (tmp, tmp + "-2"):
+        for p in mine:
             try:
                 os.remove(p)
             except OSError:

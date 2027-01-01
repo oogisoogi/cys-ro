@@ -3812,6 +3812,7 @@ def _bd_big_delete(command, places, env, whole=None, depth=0):
     def move(args, run, home_too):
         """cd · pushd 뒤의 (자리, 성공) 들 — 있는 폴더(또는 앞에서 만든 폴더)면 성공만, 아니면 성공과 실패 둘 다."""
         to = [a for a in args if a == "-" or not a.startswith("-")]
+        many = len(to) > 1                                  # `cd my dir`(따옴표를 빠뜨림) — zsh 와 새 bash 는 실패해 제자리에 남는다
         got = words(to[0]) if to else words("~") if home_too else []
         if got == [""]:                                     # 빈 변수 — 따옴표가 있으면 제자리, 없으면 낱말이 사라져 집으로
             return run + [(h, True) for h in words("~") if home_too]
@@ -3822,7 +3823,7 @@ def _bd_big_delete(command, places, env, whole=None, depth=0):
                 raw = new.translate(BD_UNLIT) if new else None
                 new = spot(raw) if raw else None
                 out.append((new, True))
-                if new is None or not there(raw):
+                if many or new is None or not there(raw):
                     out.append((p, False))
         return out
 

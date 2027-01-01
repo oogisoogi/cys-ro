@@ -69,6 +69,7 @@ ROWS = [
     ("mkdir_cd_up", True, "mkdir -p ./x; cd x/y/..; rm -rf *"),
     ("mkdir_cd_up_back", True, "mkdir -p x; cd 'x\\y\\..'; rm -rf *"),
     ("there_cd_up", True, "cd work/y/..; rm -rf *"),
+    ("mkdir_cd_two", True, "mkdir -p ./x; cd x y; rm -rf *"),
     # 가운데에 `..` 가 든 만들기는 링크를 지나 딴 곳에 생길 수 있다 → 만든 것으로 치지 않는다(종전과 같음)
     ("mkdir_dots", True, "mkdir -p link/../x; cd x; rm -rf *"),
     ("mkdir_dots_back", True, "mkdir -p 'link\\..\\x'; cd x; rm -rf *"),

@@ -129,20 +129,27 @@ fn param_f64(params: &Value, key: &str) -> Option<f64> {
 
 /// ★1.1.33 좌석마다 본 대화의 계통 깊이(열쇠 = 좌석 pid · 만든 때). 계통은 `powershell -Command "claude …"` · `cmd /c claude.cmd` 같은
 /// 껍데기도 세므로 본 대화가 늘 2 인 좌석이 있다 — 「2 이상 = 보조」 로 못 가르고, 좌석이 받아들인 깊이와 견준다.
-/// 값 = (깊이 · 0 은 아직 모름, 제 보고에서 못 읽은 횟수).
-fn seat_depths() -> &'static std::sync::Mutex<std::collections::HashMap<(u32, u64), (usize, u8)>> {
-    static DEPTHS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(u32, u64), (usize, u8)>>> = std::sync::OnceLock::new();
+/// 값 = (배운 때의 에이전트 세대, 깊이 · 0 은 아직 모름, 제 보고에서 못 읽은 횟수). 새 에이전트가 앉으면 앞 에이전트의 깊이는 안 쓴다 —
+/// 같은 창에서 껍데기를 한 겹 더 두고 다시 띄운 본 대화를 보조로 몰기 때문이다.
+fn seat_depths() -> &'static std::sync::Mutex<std::collections::HashMap<(u32, u64), (u64, usize, u8)>> {
+    static DEPTHS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(u32, u64), (u64, usize, u8)>>> = std::sync::OnceLock::new();
     DEPTHS.get_or_init(Default::default)
 }
 
-fn seat_depth_key(s: &crate::state::Surface) -> (u32, u64) {
-    (s.pid, s.created_at.to_bits())
+fn seat_depth(s: &crate::state::Surface) -> (usize, u8) {
+    let now = s.agent_epoch.load(Ordering::Acquire);
+    seat_depths().lock().unwrap().get(&(s.pid, s.created_at.to_bits())).filter(|v| v.0 == now).map_or((0, 0), |v| (v.1, v.2))
+}
+
+fn set_seat_depth(s: &crate::state::Surface, depth: usize, misses: u8) {
+    let now = s.agent_epoch.load(Ordering::Acquire);
+    seat_depths().lock().unwrap().insert((s.pid, s.created_at.to_bits()), (now, depth, misses));
 }
 
 /// 좌석의 대화보다 깊은 발신 = 좌석 안에서 띄운 보조 claude. 기준을 모르거나 사슬을 못 읽으면 보조가 아니다(앞과 같음) — 기준을 1 로 어림하면
 /// 데몬만 다시 뜬 껍데기 좌석의 본 대화를 버리고, 그 뒤로 배울 길도 막힌다.
 fn is_seat_helper(s: &crate::state::Surface, lineage: Option<(usize, bool)>) -> bool {
-    let base = seat_depths().lock().unwrap().get(&seat_depth_key(s)).map_or(0, |v| v.0);
+    let base = seat_depth(s).0;
     base > 0 && lineage.is_some_and(|(d, _)| d > base)
 }
 
@@ -13144,7 +13151,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             let helper = prev_registered.is_some() && is_seat_helper(&surface, seen);
             if !helper {
                 if let Some((d, _)) = seen.filter(|(d, _)| *d > 0) {
-                    seat_depths().lock().unwrap().insert(seat_depth_key(&surface), (d, 0));
+                    set_seat_depth(&surface, d, 0);
                 }
                 hand_over(false);
                 *surface.registered_transcript.lock().unwrap() = Some(path.clone());
@@ -13379,14 +13386,16 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             if caller_sid == Some(sid) && cys::is_claude_agent(&agent) && crate::usage::clear_repin_enabled() {
                 let registered = surface.registered_transcript.lock().unwrap().clone();
                 let own = registered.as_deref() == param_str(&params, "session_file").as_deref();
-                let key = seat_depth_key(&surface);
-                let (base, misses) = seat_depths().lock().unwrap().get(&key).copied().unwrap_or_default();
+                let (base, misses) = seat_depth(&surface);
                 let bin = surface.agent_meta.lock().unwrap().as_ref().map(|(_, b)| b.rsplit(['/', '\\']).next().unwrap_or(b).to_string());
                 // 늘 못 읽는 곳(윈도우의 끊긴 사슬 등)이 보고마다 값을 치르지 않게 다섯 번까지만 배워 본다.
                 if let Some((cp, bin)) = caller_pid.zip(bin).filter(|_| registered.is_some() && (!own || (base == 0 && misses < 5))) {
                     let seen = crate::usage::clear_lineage(surface.pid, cp, &bin);
                     if own {
-                        seat_depths().lock().unwrap().insert(key, seen.filter(|v| v.0 > 0).map_or((0, misses + 1), |v| (v.0, 0)));
+                        match seen.filter(|v| v.0 > 0) {
+                            Some((d, _)) => set_seat_depth(&surface, d, 0),
+                            None => set_seat_depth(&surface, 0, misses + 1),
+                        }
                     } else if is_seat_helper(&surface, seen) {
                         return Reply::Single(ok_response(&id, json!({"surface_id": sid, "skipped": "helper"})));
                     }
@@ -29540,6 +29549,30 @@ mod tests {
         crate::usage::clear_lineage_seam::set(Some(Some(2)));
         usage_register(&daemon, sid, &r3_1_path(R3_N), Some(994_367));
         assert_eq!(*s.registered_transcript.lock().unwrap(), Some(r3_1_path(R3_A)), "한 번 못 읽은 뒤로 보조를 못 갈랐다");
+    }
+
+    /// 같은 창에서 새 에이전트를 껍데기 한 겹과 함께 다시 띄우면 깊이가 1 → 2 다 — 그 본 대화는 보조가 아니다. 그 뒤의 더 깊은 것은 여전히 보조다.
+    #[test]
+    fn cysr_1133_relaunched_agent_is_not_a_helper() {
+        let daemon = isolated_daemon();
+        let pid = Some(994_372);
+        let sid = r3_1_seat(&daemon, "worker-1", R3_A, 994_372);
+        let s = daemon.get_surface(sid).unwrap();
+        crate::usage::clear_lineage_seam::set(Some(Some(1)));
+        usage_register_src(&daemon, sid, &r3_1_path(R3_A), Some("startup"), pid);
+        usage_report(&daemon, sid, json!({"session_file": r3_1_path(R3_A), "ctx_pct": 40}), pid);
+        s.bump_agent_epoch(); // 앞 에이전트가 끝나고 새 에이전트가 앉음(surface.set_meta)
+        crate::usage::clear_lineage_seam::set(Some(Some(2)));
+        usage_register_src(&daemon, sid, &r3_1_path(R3_B), Some("startup"), pid);
+        usage_report(&daemon, sid, json!({"session_file": r3_1_path(R3_B), "ctx_pct": 55}), pid);
+        let got = || (s.registered_transcript.lock().unwrap().clone(), s.observed_usage.lock().unwrap().clone().map(|u| (u.session_file, u.ctx_pct)));
+        let b = (Some(r3_1_path(R3_B)), Some((r3_1_path(R3_B), Some(55))));
+        assert_eq!(got(), b, "다시 띄운 본 대화를 보조로 버렸다");
+        crate::usage::clear_lineage_seam::set(Some(Some(3)));
+        usage_register_src(&daemon, sid, &r3_1_path(R3_C), Some("startup"), pid);
+        usage_report(&daemon, sid, json!({"session_file": r3_1_path(R3_C), "ctx_pct": 9}), pid);
+        assert_eq!(got(), b, "새 좌석의 보조가 본 대화를 덮었다");
+        crate::usage::clear_lineage_seam::set(None);
     }
 
     /// 폴더 이름이 「claude kim」 인 사용자의 /clear — 대화 경로를 든 timeout 이 claude 실행으로 세어져도 본 대화를 버리지 않는다.

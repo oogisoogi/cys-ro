@@ -175,6 +175,10 @@ NO_LINK_DISK = "부서 폴더를 둘 수 없는 형식(USB·외장 디스크에 
 NO_LINK_TODO = "이 컴퓨터 안의 위치를 말씀해 주세요(예: 집 폴더 아래 %s)." % DEPT_PARENT_NAME
 
 NO_WRITE_TODO = "쓸 수 있는 다른 위치를 말씀해 주세요(예: 집 폴더 아래 %s)." % DEPT_PARENT_NAME
+# 맥의 개인정보 보호(문서 · 바탕화면 · 내려받기 · 이동식 디스크)나 잠근 폴더가 막으면 EPERM 이다 — 권한 비트가 막으면 EACCES.
+NOT_ALLOWED = "맥이 그 위치에 쓰는 것을 막았습니다(cysr 이 아직 허락받지 못했거나 잠긴 폴더)."
+NOT_ALLOWED_TODO = ("「시스템 설정 → 개인정보 보호 및 보안 → 파일 및 폴더」에서 cysr 을 허락하신 뒤 다시 말씀해 주시거나, "
+                    "다른 위치를 말씀해 주세요(예: 집 폴더 아래 %s)." % DEPT_PARENT_NAME)
 
 
 def _same_disk_as_home(d):
@@ -190,23 +194,24 @@ def _place_errno(e):
         return "folder_no_write"
     if e.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)):
         return "disk_full"
+    if e.errno == errno.EPERM and sys.platform == "darwin":
+        return "folder_not_allowed"
     return None
 
 
 def place_problem(path):
     """★N27 · K2-2(1.1.33) 그 자리에 부서 안내 파일을 놓을 수 있는가 — 못 놓으면 까닭(FAIL_SAY 의 열쇠), 괜찮거나 모르면 None.
     등록까지 해 놓고 까닭 없는 「내부 오류」 로 끝나던 것을 미리 알아본다. 안내 파일(CLAUDE.md)은 「없을 때만 놓기」 를 하드링크로 하므로
-    하드링크도 본다. 가장 가까운 있는 폴더에서 재고, 집과 같은 디스크면 권한만 묻는다(아무것도 쓰지 않는다). 다른 디스크면 빈 시험
-    파일을 만들어 걸어 보고 바로 지운다."""
+    하드링크도 본다. 가장 가까운 있는 폴더에서 재고, 집과 같은 디스크에서 권한이 된다고 하면 아무것도 쓰지 않는다. 다른 디스크이거나
+    권한이 안 된다고 하면 빈 시험 파일을 만들어 걸어 보고 바로 지운다 — 권한 물음의 「안 됨」 만으로 닫지 않는다(맥의 폴더 허락 창은
+    실제로 써 볼 때 뜰 수 있다)."""
     d = os.path.abspath(path)
     while not os.path.isdir(d):
         up = os.path.dirname(d)
         if up == d:
             return None
         d = up
-    if not os.access(d, os.W_OK | os.X_OK):
-        return "folder_no_write"
-    if _same_disk_as_home(d):
+    if os.access(d, os.W_OK | os.X_OK) and _same_disk_as_home(d):
         return None
     try:
         fd, tmp = tempfile.mkstemp(dir=d, prefix=".cys-disk-check-")
@@ -245,6 +250,7 @@ def resolve_folder(raw, display):
     if bad:
         return None, {"disk_no_link": "그 위치(%s)의 디스크는 %s입니다. %s" % (parent, NO_LINK_DISK, NO_LINK_TODO),
                       "folder_no_write": "그 위치(%s)에는 쓸 수 없습니다(읽기 전용이거나 권한이 없음). %s" % (parent, NO_WRITE_TODO),
+                      "folder_not_allowed": "%s 위치 = %s. %s" % (NOT_ALLOWED, parent, NOT_ALLOWED_TODO),
                       "disk_full": "그 위치(%s)의 디스크가 꽉 차 있습니다. 공간을 비우시거나 다른 위치를 말씀해 주세요." % parent}[bad]
     return parent, None
 
@@ -1125,6 +1131,7 @@ FAIL_SAY = {
                           "다른 저장 위치나 다른 이름을 말씀해 주시거나 그 파일을 옮겨 주세요.",
     "disk_no_link": "그 위치의 디스크가 %s이라서 만들지 않았습니다. %s" % (NO_LINK_DISK, NO_LINK_TODO),
     "folder_no_write": "그 위치에는 쓸 수 없어서(읽기 전용이거나 권한이 없음) 만들지 않았습니다. %s" % NO_WRITE_TODO,
+    "folder_not_allowed": "%s 그래서 만들지 않았습니다. %s" % (NOT_ALLOWED, NOT_ALLOWED_TODO),
     "disk_full": "그 위치의 디스크가 꽉 차서 만들지 못했습니다. 공간을 비우신 뒤 다시 말씀해 주시거나 다른 위치를 말씀해 주세요.",
     "claude_md_changed": "부서에 적어 둘 안내가 확인 뒤에 바뀌어서 만들지 않았습니다. 다시 말씀해 주세요.",
     "catalog_unreadable": "부서 목록 파일(dept-catalog.json)을 읽지 못해서 만들지 않았습니다. 파일은 그대로 두었습니다. "

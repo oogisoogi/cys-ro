@@ -769,6 +769,47 @@ class TestNoHardlinkDisk(Base):
             self.assertIn(want, o["say"])
             self.assertNotIn("내부 오류", o["say"])
 
+    def blocked(self, code, access=False):
+        """맥의 폴더 허락 막힘 흉내 — 권한 물음은 거짓, 실제로 써 보면 code."""
+        from unittest import mock
+        return (mock.patch.object(self.m.os, "access", return_value=access),
+                mock.patch.object(self.m.tempfile, "mkstemp", side_effect=OSError(code, "x")))
+
+    def test_access_denied_alone_does_not_close(self):
+        """708 의 「못 본 것」: os.access 의 거짓만으로 닫으면 맥의 허락 창이 뜰 기회가 없다 — 실제로 써 보고, 써지면 괜찮은 자리."""
+        from unittest import mock
+        docs = os.path.join(self.home, "문서")
+        os.makedirs(docs)
+        with mock.patch.object(self.m.os, "access", return_value=False):
+            self.assertIsNone(self.m.place_problem(os.path.join(docs, "부서")))
+        self.assertEqual(os.listdir(docs), [], "시험 파일이 남았다")
+        for code, want in ((errno.EACCES, "folder_no_write"), (errno.EROFS, "folder_no_write"), (errno.EIO, None)):
+            a, t = self.blocked(code)
+            with a, t:
+                self.assertEqual(self.m.place_problem(os.path.join(docs, "부서")), want, code)
+
+    def test_mac_folder_privacy_says_where_to_allow(self):
+        from unittest import mock
+        before = self.files()
+        a, t = self.blocked(errno.EPERM)
+        with a, t, mock.patch.object(self.m.sys, "platform", "darwin"):
+            rc, o = self.propose(folder=os.path.join(self.home, "문서"))
+        self.assertEqual((rc, o.get("reason")), (2, "folder"), o)
+        self.assertIn("파일 및 폴더", o["say"])
+        self.assertNotIn("쓸 수 없", o["say"])
+        self.assertEqual(self.files(), before)
+        with a, t, mock.patch.object(self.m.sys, "platform", "linux"):       # 맥이 아니면 그 설정이 없다 — 종전 길
+            self.assertIsNone(self.m.place_problem(os.path.join(self.home, "문서")))
+
+    def test_mac_folder_privacy_at_last_write_says_where_to_allow(self):
+        from unittest import mock
+        rid = self.proposed_confirmed()
+        real = self.m._write_claude_md
+        a, t = self.blocked(errno.EPERM, access=True)                       # 권한 물음은 지나가고 실제 쓰기만 막힌 꼴
+        with a, t, mock.patch.object(self.m.sys, "platform", "darwin"):
+            self.assertEqual(real(self.req(rid)), "folder_not_allowed")
+        self.assertIn("파일 및 폴더", self.m.FAIL_SAY["folder_not_allowed"])
+
     def test_place_locked_after_confirm_registers_nothing(self):
         rid = self.proposed_confirmed()
         os.chmod(self.home + "/CYSjavis", 0o555) if os.path.isdir(self.home + "/CYSjavis") else os.makedirs(self.home + "/CYSjavis", 0o555)

@@ -192,6 +192,7 @@ import {
   errorText,
   FEEDBACK_NOTICE_TEXT,
   formatBytes,
+  lostFilesText,
   resultMessage,
   validateText,
   type Attached,
@@ -12899,8 +12900,12 @@ async function openFeedbackModal() {
 document.getElementById("btn-feedback")!.addEventListener("click", () => void openFeedbackModal());
 // 보내지 못해 둔 피드백을 다시 보낸다 — 켜고 30초 뒤 한 번, 그 뒤 10분마다(때가 안 된 건은 Rust 가 건너뛴다).
 const FEEDBACK_FLUSH_MS = 10 * 60_000;
-setTimeout(() => void invoke("feedback_flush").catch(() => {}), 30_000);
-setInterval(() => void invoke("feedback_flush").catch(() => {}), FEEDBACK_FLUSH_MS);
+const flushFeedback = async () => {
+  const lost = lostFilesText(await invoke("feedback_flush").catch(() => null));
+  if (lost) toast("watchdog", "의견의 첨부를 보내지 못했어요", lost);
+};
+setTimeout(() => void flushFeedback(), 30_000);
+setInterval(() => void flushFeedback(), FEEDBACK_FLUSH_MS);
 
 // ---------- 「자동 보고」(TICKET=cysr-1110-counsel-off ⓑ → 1.1.19 · cysr-1119-s10b AG5 · DESIGN §8-3 → 1.1.24) ----------
 // ★(1.1.19) 상단 「상담소」 창·45초 배지·「아고라」 단추·30분 반복 확인은 화면에서 뺐다(AG4·AG5).

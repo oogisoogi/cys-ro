@@ -310,9 +310,9 @@ describe("main.ts 소스 핀 — 이벤트·점검 배선(새 setInterval 0 · �
     expect(CODE.split("setInterval(refreshPaneTitles, 3000);").length - 1).toBe(1); // 기존 3초 틱은 그대로 하나
     // ★총수 핀: v0.14.42 기준 main.ts 의 `setInterval(` 은 9곳이었고, 이 티켓이 더한 것은 renderDeptPending 의 엘리먼트 수명 타이머 1곳(= 10)뿐이다.
     //   다른 티켓이 합법적으로 타이머를 더하면 이 수를 올리면서 사유를 남긴다 — 팀원 부팅 안내용 새 타이머가 슬쩍 들어오는 길을 막는 핀이다.
-    // (1.1.8 병합) 우리 판 main.ts 는 피드백 2단계 보관함 재시도 타이머(setInterval(() => void invoke("feedback_flush")…) 1곳이 더 있다(우리 cys-feedback-menu) — 10 → 11.
+    // (1.1.8 병합) 우리 판 main.ts 는 피드백 2단계 보관함 재시도 타이머(1.1.33 부터 버린 첨부를 알리는 flushFeedback 을 부른다) 1곳이 더 있다(우리 cys-feedback-menu) — 10 → 11.
     //   팀원 부팅 안내용 타이머가 아니다(아래 정규식 핀이 그것을 따로 막는다).
-    expect(CODE.includes('setInterval(() => void invoke("feedback_flush").catch(() => {}), FEEDBACK_FLUSH_MS);')).toBe(true);
+    expect(CODE.includes("setInterval(() => void flushFeedback(), FEEDBACK_FLUSH_MS);")).toBe(true);
     // (1.1.8 U4 · 설계 §5-2) 앱 업데이트 6시간 확인 타이머(setInterval(() => updateCheckIfStale(…))를 경로와 함께 지웠다 — 11 → 10.
     // (1.1.8 U4 2판 · codex 1R ②) 📌18 고정 안내 저율 폴링 setInterval(() => void refreshSeatsBlockedNote(), SEATS_NOTE_POLL_MS) 1곳 — 10 → 11.
     expect(CODE.includes("setInterval(() => void refreshSeatsBlockedNote(), SEATS_NOTE_POLL_MS);")).toBe(true);

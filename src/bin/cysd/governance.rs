@@ -914,8 +914,9 @@ struct AgentWatch {
 }
 
 // 사람 번호는 쓰기 전에 찍는다. 그때 이미 찍혔지만 뒤늦게 입력줄에 반영된 글은 세대로 가른다.
+// 세대는 글이 바뀐 것만 센다 — 다른 창을 눌러 나간 포커스 보고까지 세면 죽은 프로그램의 초안이 남아 다시 켜기를 막는다.
 fn agent_input_stamp(s: &crate::state::Surface) -> (u64, u64) {
-    (s.human_input_seq.load(Ordering::SeqCst), s.input_gen.load(Ordering::Acquire))
+    (s.human_input_seq.load(Ordering::SeqCst), s.draft_gen.load(Ordering::Acquire))
 }
 
 // 프로세스 표를 읽은 뒤에는 이미 셸로 돌아왔을 수 있다. 표를 읽기 전 값만 생존 근거와 짝짓는다.
@@ -22133,6 +22134,48 @@ mod tests {
             }
             assert_eq!(s.pending_input_bytes.load(Ordering::Relaxed), 0);
             assert_eq!(close(), Ok(()));
+        }
+    }
+
+    /// 고침 전에는 생존 확인 뒤 다른 창을 눌러 나간 포커스 보고 하나가 입력 세대를 올려, 죽은 프로그램의 초안이 남고 다시 켜기가 막힌다.
+    /// 대조군 = 같은 자리에 글자를 보내면(셸에 새로 쓴 글일 수 있다) 종전대로 남긴다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1132_49_autoreply_after_alive_does_not_keep_dead_draft() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (pack, _env) = wp5_env("49-focus");
+        let _settings = QueueEnvGuard::set(&[("CYS_AGENT_AUTORESTART", "0"), ("CYS_ROLE_RELEASE_GRACE_SECS", "60")]);
+        for (late, kept) in [("\u{1b}[O", false), ("\u{1b}[I", false), ("\u{1b}[24;80R", false), ("x", true)] {
+            let daemon = drill_daemon("49-focus");
+            let s = daemon.create_surface(Some(pack.to_string_lossy().into_owned()), Some("exec cat -".into()),
+                None, Some("master".into()), 24, 80).unwrap();
+            super::test_wait_seat_runs(&s, "cat", &["-"]);
+            *s.agent_meta.lock().unwrap() = Some(("codex".into(), "cat".into()));
+            let send = |text: &str| {
+                let req = cys::Request {
+                    id: serde_json::json!(1),
+                    method: "surface.send_text".into(),
+                    params: serde_json::json!({"surface_id": s.id, "text": text, "quiet": true, "human": true}),
+                };
+                let crate::handlers::Reply::Single(r) = crate::handlers::dispatch(&daemon, req, Some(999_449)) else { panic!("single") };
+                assert_eq!(r["ok"], true, "전제: 전송은 된다 {r}");
+            };
+            let human = || s.pending_input.lock().unwrap().human;
+            let (mut watch, mut rc) = (HashMap::new(), HashMap::new());
+            send("abc");
+            assert_eq!(human(), 3);
+            super::snapshot_agent_inputs(&daemon, &mut watch);
+            let mut live = sysinfo::System::new();
+            live.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+            super::check_agent_death(&daemon, &live, &mut rc, &mut watch);
+            assert!(s.agent_seen.load(Ordering::Relaxed), "전제: 살아 있는 것을 보았다");
+            let gen0 = s.input_gen.load(Ordering::Acquire);
+            send(late);
+            assert!(s.input_gen.load(Ordering::Acquire) > gen0, "전제: 쓰기 세대는 종전대로 오른다");
+            super::snapshot_agent_inputs(&daemon, &mut watch);
+            super::check_agent_death(&daemon, &sysinfo::System::new(), &mut rc, &mut watch);
+            assert!(s.agent_exit_notified.load(Ordering::Relaxed), "전제: 종료를 알렸다");
+            assert_eq!(human() > 0, kept, "{late:?} 뒤의 사람 몫 = {}", human());
         }
     }
 

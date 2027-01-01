@@ -1007,7 +1007,7 @@ fn close_if_empty(daemon: &Arc<Daemon>, id: &Value, sid: u64, caller_pid: Option
                    "caller_pid": caller_pid, "reason": reason, "late_children": late_children}),
         );
         let hint = match reason {
-            "input_line_has_human_draft" => " · 쓰다 만 글이 있어 창을 남겨 뒀어요. 필요한 글을 복사한 뒤 입력줄을 비워 주세요.",
+            "input_line_has_human_draft" => " · 쓰다 만 글이 있어 창을 남겨 뒀어요. 필요한 글을 복사한 뒤 그 창에서 Ctrl-C 로 입력줄을 비우고, 30초쯤 뒤에 다시 시도해 주세요.",
             "paste_open" => " · 붙여넣기가 끝나면 다시 시도해 주세요.",
             _ => "",
         };

@@ -2750,6 +2750,9 @@ pub struct Surface {
     /// 마다 +1. stale 리셋 판정이 "같은 바이트 수" 가 아니라 "같은 세대" 를 본다: 옛 초안을 제출하고
     /// 같은 길이의 새 초안을 친 ABA 를 바이트 수는 구분하지 못한다(codex 설계 검토 Q4).
     pub input_gen: AtomicU64,
+    /// 입력줄의 **글이 바뀐** 세대 — `input_gen` 과 함께 오르되, 글을 남기지 않는 터미널 자동 응답(포커스 · 커서 보고)에는 오르지 않는다.
+    /// 죽은 프로그램의 초안인지 가르는 판정(`governance::agent_input_stamp`)이 창을 한 번 클릭한 것을 새 글로 보지 않게 한다. 휘발.
+    pub draft_gen: AtomicU64,
     /// ★R1-blocking-2 입력줄 게이트 — **직접 write 경로와 큐 Inject 경로의 상호배제**.
     ///
     /// 왜 필요한가(codex 감사 실측): `surface.send_text` 는 writer 에 Program 을 넣은 **뒤**
@@ -3471,6 +3474,7 @@ impl Surface {
     /// count 만 바꾸는 경로(큐 Inject·롤백)용 — 붙여넣기 상태는 건드리지 않는다.
     pub fn set_pending_input(&self, bytes: u64) {
         self.pending_input_bytes.store(bytes, Ordering::Relaxed);
+        self.draft_gen.fetch_add(1, Ordering::AcqRel);
         self.input_gen.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -3569,12 +3573,19 @@ impl Surface {
         if next.esc_exempt_pgid == crate::governance::ESC_EXEMPT_PGID_PENDING {
             next.esc_exempt_pgid = fg_used;
         }
+        let line_untouched = (next.count, next.human, next.in_paste) == (st.count, st.human, st.in_paste)
+            && next.tail == st.tail
+            && std::str::from_utf8(chunk).is_ok_and(cys::mousereport::is_pure_terminal_autoreply);
         *st = next.clone();
         // 원자 미러 — leaf 를 쥔 채 쓴다(진실 = leaf 상태).
         #[cfg(unix)]
         self.esc_exempt_pgid.store(next.esc_exempt_pgid, Ordering::Relaxed);
         drop(st);
-        self.set_pending_input(next.count);
+        if line_untouched {
+            self.input_gen.fetch_add(1, Ordering::AcqRel); // 쓰기는 있었지만 글은 그대로다 — `draft_gen` 은 올리지 않는다
+        } else {
+            self.set_pending_input(next.count);
+        }
         next
     }
 
@@ -9045,6 +9056,7 @@ impl Daemon {
             #[cfg(unix)]
             esc_exempt_pgid: AtomicI32::new(0),
             input_gen: AtomicU64::new(0),
+            draft_gen: AtomicU64::new(0),
             input_gate: std::sync::Mutex::new(()),
             // ★(0.14.42 · A2) 흡수 표는 휘발 — 재기동·재생성 좌석은 빈 채로 출발(= 종전 동작).
             return_tickets: Mutex::new(HashMap::new()),

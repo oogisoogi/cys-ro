@@ -13359,7 +13359,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             // ★1.1.33 좌석 안의 보조 claude(`claude -p` 등)가 낸 등록은 좌석의 대화를 바꾸지 않는다. 앞에는 수집기가 이 값을 따라가
             //   수치와 복원 번호까지 보조의 것으로 저장해, 다시 켜면 엉뚱한 대화가 이어졌다. 지킬 등록이 없으면 받아들인다.
             let prev_registered = surface.registered_transcript.lock().unwrap().clone();
-            let seen = (repin_on && caller_sid == Some(sid) && agent.as_deref().is_some_and(cys::is_claude_agent)).then(&lineage).flatten();
+            // 대화 경로가 낱말로 끊겨 claude 로 읽히면(폴더 이름 「claude kim」) 그 경로를 인자로 든 timeout 까지 세어진다(/clear 때만) → 견주지 않는다.
+            let path_counts = crate::governance::cmdline_matches_agent_exec(&path, &agent_bin);
+            let seen = (repin_on && !path_counts && caller_sid == Some(sid) && agent.as_deref().is_some_and(cys::is_claude_agent)).then(&lineage).flatten();
             let helper = prev_registered.is_some() && is_seat_helper(&surface, seen);
             if !helper {
                 if let Some((d, _)) = seen.filter(|(d, _)| *d > 0) {
@@ -29759,6 +29761,19 @@ mod tests {
         crate::usage::clear_lineage_seam::set(Some(Some(2)));
         usage_register(&daemon, sid, &r3_1_path(R3_N), Some(994_367));
         assert_eq!(*s.registered_transcript.lock().unwrap(), Some(r3_1_path(R3_A)), "한 번 못 읽은 뒤로 보조를 못 갈랐다");
+    }
+
+    /// 폴더 이름이 「claude kim」 인 사용자의 /clear — 대화 경로를 든 timeout 이 claude 실행으로 세어져도 본 대화를 버리지 않는다.
+    #[test]
+    fn cysr_1133_home_named_claude_keeps_clear() {
+        let daemon = isolated_daemon();
+        let sid = r3_1_seat(&daemon, "worker-1", R3_A, 994_368);
+        let s = daemon.get_surface(sid).unwrap();
+        usage_report(&daemon, sid, json!({"session_file": r3_1_path(R3_A), "ctx_pct": 35}), Some(994_368));
+        crate::usage::clear_lineage_seam::set(Some(Some(2)));
+        let c = os_abs(&format!("/Users/claude kim/.claude/projects/-p/{R3_C}.jsonl"));
+        usage_register_src(&daemon, sid, &c, Some("clear"), Some(994_368));
+        assert_eq!(*s.registered_transcript.lock().unwrap(), Some(c));
     }
 
     /// 사슬을 못 읽는 곳 · 끔(`CYS_CLEAR_REPIN=0`)은 앞과 같다.

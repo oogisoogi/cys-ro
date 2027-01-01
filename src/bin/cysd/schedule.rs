@@ -1123,31 +1123,33 @@ fn jobs_of(root: &serde_json::Value) -> Vec<Job> {
     }
 }
 
-fn load_state(daemon: &Daemon) -> ScheduleState {
+// 읽을 수 없는 원본이 남으면 None — 메모리 기록만으로 그 파일을 덮지 않는다.
+fn load_state(daemon: &Daemon) -> Option<ScheduleState> {
     let path = state_path(daemon);
     let content = match std::fs::read_to_string(&path) {
         Ok(c) => c,
         // 부재 = 정상(최초 가동). 기본 상태로 시작한다.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ScheduleState::default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(ScheduleState::default()),
         Err(e) => {
             eprintln!(
                 "[cysd] schedule_state.json 읽기 실패({}): {e} — 기본 상태로 진행",
                 path.display()
             );
-            return ScheduleState::default();
+            return None;
         }
     };
     match serde_json::from_str::<ScheduleState>(&content) {
-        Ok(s) => s,
+        Ok(s) => Some(s),
         Err(e) => {
             // 손상 fire-state를 조용히 default로 대체하면 last_fired 소실 → 전 job 재발화.
             // 격리 + loud로 운영자가 인지하게 한다(재발화는 보고성 job엔 무해하나 신호는 남긴다).
-            let note = match quarantine_corrupt(&path) {
+            let backup = quarantine_corrupt(&path);
+            let note = match &backup {
                 Some(b) => format!("손상본을 {}로 격리", b.display()),
                 None => "손상본 격리 실패".to_string(),
             };
             eprintln!("[cysd] schedule_state.json 파싱 실패: {e} — {note}; 기본 상태로 진행");
-            ScheduleState::default()
+            backup.map(|_| ScheduleState::default())
         }
     }
 }
@@ -1169,16 +1171,19 @@ fn mem_last_fired() -> &'static std::sync::Mutex<HashMap<String, i64>> {
     MEM.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-fn mem_merge_into(state: &mut ScheduleState) {
+fn mem_merge_into(state: &mut ScheduleState) -> bool {
+    let mut changed = false;
     if let Ok(m) = mem_last_fired().lock() {
         for (k, v) in m.iter() {
             // 메모리가 더 최신이면 그것이 진실이다(디스크 쓰기 실패분을 복원).
             let cur = state.last_fired.get(k).copied().unwrap_or(0);
             if *v > cur {
                 state.last_fired.insert(k.clone(), *v);
+                changed = true;
             }
         }
     }
+    changed
 }
 
 fn mem_record(id: &str, ts: i64) {
@@ -1516,16 +1521,18 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
     };
     let jobs = load_jobs_hot_reload(); // 핫 리로드: CLI가 schedule.json만 고치면 됨 · 이 틱이 유일한 데몬 writer 자리다
     prune_pace(&jobs); // ★1.1.24: 지워졌거나 꺼졌거나 대상에서 빠진 잡의 느림 기록을 걷는다(붙잡힘 알림이 영영 안 걷히지 않게 · codex R1 6번)
-    if jobs.is_empty() {
-        return;
-    }
     let now = Local::now();
     let now_ts = now.timestamp();
-    let mut state = load_state(daemon);
+    let loaded = load_state(daemon);
+    let can_save = loaded.is_some();
+    let mut state = loaded.unwrap_or_default();
     state.schema_version = SCHEDULE_STATE_VERSION; // 구파일(0) → 현재 버전 스탬프(다음 save 시 영속)
     // ★디스크 쓰기가 실패해도 간격을 지키도록 메모리 기록을 먼저 덮는다(mem_last_fired 주석 참조).
-    mem_merge_into(&mut state);
-    let mut dirty = false;
+    // 마지막 원샷이 파일에서 빠진 뒤에도 저장 실패분은 새 발화 없이 다시 쓴다.
+    let mut dirty = mem_merge_into(&mut state);
+    if jobs.is_empty() && !dirty {
+        return;
+    }
     // ★P2-2 ⑥(완전 초기화 시뮬레이션 확정 2026-08-16): 상태 파일이 **없는 첫 가동**(신규 설치·
     // 완전 초기화 직후)에는 last_fired 가 0이라 전 주기 잡의 만기가 **동시에** 성립한다. 그러면
     // ①마스터가 있으면 6h·24h·주간 잡이 한꺼번에 주입돼 갓 각성한 마스터를 큐로 덮치고(폭주 결함군)
@@ -1553,7 +1560,7 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
             })
         })
         .unwrap_or(false);
-    if state.last_fired.is_empty() && !state_path(daemon).exists() && !had_corrupt {
+    if can_save && state.last_fired.is_empty() && !state_path(daemon).exists() && !had_corrupt {
         let mut seeded: HashMap<String, i64> = HashMap::new();
         for job in jobs.iter().filter(|j| j.every_minutes.is_some()) {
             // ★복구 소스를 만드는 잡(phoenix 세대 스냅샷)은 **시드하지 않는다** — 시드하면
@@ -1635,7 +1642,10 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
                 RestoreWait::Go { waited } => waited,
             };
             state.last_fired.insert(job.id.clone(), at);
+            mem_record(&job.id, at);
             dirty = true;
+            // fire가 동결된 원샷을 되돌리기 전에 기존 회차의 삭제를 끝낸다.
+            remove_job_from_file(&job.id);
             if now_ts - at > MISS_WINDOW_SECS && !waited {
                 daemon.bus.publish(
                     "schedule.missed",
@@ -1649,7 +1659,6 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
                 let p = PendingGuard::new(run_ledger(), now_ts);
                 tokio::spawn(async move { let _p = p; fire(d, j).await });
             }
-            remove_job_from_file(&job.id);
             continue;
         }
         // 어제 인스턴스도 평가 — 자정 경계에서 전날 미처리분이
@@ -1673,6 +1682,7 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
                 RestoreWait::Go { waited } => waited,
             };
             state.last_fired.insert(job.id.clone(), sched_ts);
+            mem_record(&job.id, sched_ts);
             dirty = true;
             if now_ts - sched_ts > MISS_WINDOW_SECS && !waited {
                 daemon.bus.publish(
@@ -1690,7 +1700,7 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
             tokio::spawn(async move { let _p = p; fire(d, job).await });
         }
     }
-    if dirty {
+    if dirty && can_save {
         if let Err(e) = save_state(daemon, &state) {
             // 조용히 삼키지 않는다 — 이 실패가 지속되면 재시작 시 간격이 초기화된다.
             eprintln!("[cysd] schedule: 상태 저장 실패({e}) — 메모리 기록으로 계속 진행");
@@ -1820,7 +1830,11 @@ pub fn run_now(daemon: &Arc<Daemon>, job_id: &str) -> Result<(), String> {
 /// 는 판별자로 부적격(GUI ensure_daemon 이 base cysd 를 env_remove 없이 스폰) — 판별은
 /// 데몬 자신의 socket_path(is_dept_socket) 하나다.
 fn base_only_blocked(job: &Job, socket_path: &std::path::Path) -> bool {
-    job.base_only && cys::is_dept_socket(socket_path)
+    // 부서 필터 뒤 재설치된 구 파일에도 적용한다. 이름만 같은 사용자 잡은 남긴다.
+    cys::is_dept_socket(socket_path)
+        && (job.base_only
+            || (matches!(job.id.as_str(), "fleet-digest" | "learn-ttl-audit")
+                && job.text_command.as_deref().is_some_and(is_trusted_builtin_text_command)))
 }
 
 async fn fire(daemon: Arc<Daemon>, job: Job) {
@@ -2350,7 +2364,7 @@ fn deliver_push_with(
         //   · pause(틱 확인과 push 사이의 늦은 kill-switch · ⓒ) → Err(delivery_frozen) — 주입도 적재도 없다.
         //   · 모달(종전 U8 P1)·quiescing(사이클 창)·사람 입력 30s·화면 초안 → 좌석 큐로 **우회**한다. 큐 게이트가
         //     같은 술어로 그 축이 풀린 뒤 배달한다(quiescing 창은 H1 이 붙잡는다). 1발화 = 큐 1항목 · 같은 잡
-        //     발신은 병합 · 보호선 [`SCHEDULE_FALLBACK_HEADROOM`](50) · 주기 잡 TTL ≤ 주기(대기 1회분).
+        //     발신은 반복 잡만 병합 · 보호선 [`SCHEDULE_FALLBACK_HEADROOM`](50) · 주기 잡 TTL ≤ 주기(대기 1회분).
         //   · 관측 불능(마커 미정의·커서행 미관측·alt 파손·계수 단독)과 판정 패닉은 **종전 직접 주입**이다 — UI 가
         //     깨져도 하트비트·wakeup·자기 예약 wake 의 생명선이 끊기지 않는다(③). 시간 면제(ceiling)는 없다(§8-3).
         //   · busy(작업 중)는 막지 않는다(잔여) — §8 안에서 막는 유일한 방법이 큐 보류이고 그것이 ③ 을 만든다.
@@ -2443,7 +2457,7 @@ fn schedule_hold_axes(fresh: bool) -> crate::governance::MachineHoldAxes {
 fn schedule_divert_ttl_secs(job: &Job) -> Option<u64> {
     // ★(0.14.42 · R3SH-5 ①) 자기 예약 원샷 wake(`at`)는 발화 시점에 파일에서 지워져 **다시 오지 않는다** — 우회 항목이
     //   데몬 기본 TTL(6h)로 만료되면 그 wake 는 조용히 사라진다(오너 밤샘 부재 = 초안 보류 6h 초과). 만료 없음(0)으로
-    //   두고 초안이 풀리면 배달한다. 같은 잡의 대기는 1회분이라(R1-F3 적재 중복 제거) 쌓이지 않는다.
+    //   두고 초안이 풀리면 배달한다. 같은 이름으로 다시 예약한 글도 각자 기다린다.
     //   fresh 원샷은 제외한다 — 회수 타이머가 미처분 항목을 기다리므로 만료 없는 항목이면 갓 띄운 좌석이 영영 회수되지 않는다.
     if job.at.is_some() && !job.fresh && job.every_minutes.filter(|m| *m > 0).is_none() {
         return Some(0);
@@ -2453,7 +2467,7 @@ fn schedule_divert_ttl_secs(job: &Job) -> Option<u64> {
     (base > 0).then(|| period.min(base))
 }
 
-/// ★(0.14.42 · R1-F3) 하드축 우회 적재 — **같은 잡의 미배달 항목이 이미 이 좌석 큐에 있으면 새로 싣지 않는다**
+/// ★(0.14.42 · R1-F3) 하드축 우회 적재 — **같은 반복 잡의 미배달 항목이 이미 이 좌석 큐에 있으면 새로 싣지 않는다**
 /// (`Ok(false)`). 반환 `Ok(true)` = 적재함.
 ///
 /// 【왜】 주기 잡 TTL 을 주기로 묶어도(대기 1회분) 다음 회차 발화가 만료 패스보다 먼저 오면 같은 잡의 옛 항목과 새 항목이
@@ -2470,11 +2484,15 @@ fn enqueue_schedule_divert(
     cap: usize,
     ttl_secs: Option<u64>,
 ) -> Result<bool, String> {
-    let from = format!("{SCHEDULE_QUEUE_ORIGIN}:{}", job.id);
-    if let Some(s) = daemon.get_surface(sid) {
-        let q = s.pending_queue.lock().unwrap_or_else(|e| e.into_inner());
-        if q.iter().any(|e| e.from.as_deref() == Some(from.as_str())) {
-            return Ok(false);
+    // 원샷은 틱에서 (id, at)으로 이미 거른다. 큐의 발신 표시에는 예정 시각이 없어
+    // 같은 이름의 옛 글과 같은 회차인지 알 수 없으므로 다시 합치지 않는다.
+    if job.at.is_none() || job.every_minutes.is_some() {
+        let from = format!("{SCHEDULE_QUEUE_ORIGIN}:{}", job.id);
+        if let Some(s) = daemon.get_surface(sid) {
+            let q = s.pending_queue.lock().unwrap_or_else(|e| e.into_inner());
+            if q.iter().any(|e| e.from.as_deref() == Some(from.as_str())) {
+                return Ok(false);
+            }
         }
     }
     enqueue_schedule_push(daemon, job, sid, text, role_guard, cap, ttl_secs).map(|_| true)
@@ -2639,7 +2657,10 @@ fn enqueue_schedule_push(
         ttl_secs,
     )
     .map(|_| ())
-    .map_err(|e| format!("via_queue enqueue failed: {}", e.as_str()))
+    .map_err(|e| match e {
+        crate::alert_route::EnqueueErr::Frozen => SCHEDULE_FROZEN_ERR.to_string(),
+        other => format!("via_queue enqueue failed: {}", other.as_str()),
+    })
 }
 
 /// 선두 라벨(`[...]`) 유무 판정 — 판독자 `javis_mission._label_head` 와 **같은 규칙**이다:
@@ -4108,7 +4129,7 @@ async fn fire_command(daemon: &Arc<Daemon>, job: &Job) -> Result<String, String>
 /// 둘을 함께 봐야 "제때 돌았는데 매번 실패"를 구분한다. 원장은 데몬 메모리라 재시작 이후분만 있다.
 pub fn status(daemon: &Daemon) -> serde_json::Value {
     let jobs = load_jobs();
-    let state = load_state(daemon);
+    let state = load_state(daemon).unwrap_or_default();
     let job_results = job_result_ledger()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -6741,6 +6762,7 @@ mod b2_job_results {
 #[cfg(test)]
 mod h2_schedule_hold_tests {
     use super::*;
+    use crate::governance::queue_45_tests::{fixture, seat, Seat};
     use crate::governance::{h_ledger_count, h_paint, HKnobGuard, H_DRAFT_SCREEN, H_IDLE_SCREEN};
     use serde_json::json;
     use std::sync::atomic::Ordering;
@@ -7119,6 +7141,158 @@ mod h2_schedule_hold_tests {
             assert!(matches!(r, Ok("queued(gate:draft)") | Ok("queued(dedup)")), "#{n}: 오너 초안 위에 직접 주입했다: {r:?}");
         }
         done(&s);
+    }
+
+    fn waiting_master(d: &Arc<Daemon>) -> Seat {
+        let master = seat(d, "master");
+        *master.0.agent_meta.lock().unwrap() = Some(("claude".into(), "fixture".into()));
+        h_paint(&master.0, cys::first_run_gates::fixtures::LIVE_PERMISSION_PROMPT);
+        master
+    }
+
+    // 단일 스레드에서 틱과 발화 사이를 고정한다. 아래 잡은 셸·타이머 없이 큐에서 끝난다.
+    fn tick_and_drain(d: &Arc<Daemon>, pause_before_push: bool) {
+        let _update = cys::pack::EnvGuard::set(cys::update::buildinfo::ENV_STATE_DIR, state_dir(&d.socket_path));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            scheduler_tick(d);
+            if pause_before_push {
+                d.set_paused(true);
+            }
+            for _ in 0..16 {
+                if rt.metrics().num_alive_tasks() == 0 {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+            panic!("예약 발화가 끝나지 않았다");
+        });
+    }
+
+    // 앞 판은 부서 필터 뒤 재설치된 두 잡에 base_only가 없어 본부 명령까지 통과시킨다.
+    #[test]
+    fn cysr_1131_70_dept() {
+        fixture(|_, root| {
+            let d = Daemon::new(root.path().join("cys-dept-test/cysd.sock"));
+            let master = waiting_master(&d);
+            let ids = ["fleet-digest", "learn-ttl-audit"];
+            let mut kept = builtin_jobs();
+            kept.retain(|j| !ids.contains(&j["id"].as_str().unwrap()));
+            let path = schedule_path();
+            std::fs::write(&path, b"{").unwrap();
+            assert!(load_jobs_at(&path, LoadMode::ReadOnly).is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), b"{");
+            assert!(write_schedule_atomic(&path, &json!({"jobs": kept})));
+            ensure_builtin_jobs_at(&path);
+            let jobs = load_jobs_at(&path, LoadMode::ReadOnly);
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            for id in ids {
+                let mut j = jobs.iter().find(|j| j.id == id).unwrap().clone();
+                j.base_only = false; // 구 파일
+                assert!(base_only_blocked(&j, &d.socket_path));
+                assert!(base_only_blocked(&j, std::path::Path::new(r"\\.\pipe\cys-dept-test")));
+                assert!(!base_only_blocked(&j, std::path::Path::new("cys/cysd.sock")));
+                rt.block_on(fire(d.clone(), j));
+                let mine = job(json!({"id": id, "action": "push", "text": "mine"}));
+                assert!(!base_only_blocked(&mine, &d.socket_path));
+            }
+            assert_eq!(events(&d, "schedule.skipped").len(), 2);
+            assert!(events(&d, "schedule.fired").is_empty());
+            assert!(events(&d, "schedule.error").is_empty());
+            assert!(queue(&master.0).is_empty());
+            assert_eq!(h_ledger_count(&d, "schedule"), 0);
+        });
+    }
+
+    // 앞 판은 승인 대기 중 이름을 다시 쓴 다음 회차까지 첫 글과 합친다.
+    #[test]
+    fn cysr_1131_70_reuse() {
+        fixture(|d, _| {
+            let master = waiting_master(d);
+            let now = Local::now().timestamp();
+            for (at, text) in [(now - 60, "[wake] A"), (now, "[wake] B")] {
+                let j = json!({"id": "wake-70", "at": at, "action": "push", "to": "master", "text": text});
+                assert!(write_schedule_atomic(&schedule_path(), &json!({"jobs": [j]})));
+                tick_and_drain(d, false);
+                assert!(load_jobs().is_empty());
+            }
+            let q = queue(&master.0);
+            assert_eq!(q.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["[wake] A", "[wake] B"]);
+            assert!(q.iter().all(|e| e.ttl_secs == Some(0)));
+            let hb = periodic("hb-70", 1);
+            assert_eq!(deliver_push(d, &hb, master.0.id, "1", None), Ok("queued(modal)"));
+            assert_eq!(deliver_push(d, &hb, master.0.id, "2", None), Ok("queued(dedup)"));
+        });
+    }
+
+    // 앞 판은 큐의 Frozen을 복구하지 않고, 발화 뒤에 원샷을 지워 복구분까지 지울 수 있다.
+    #[test]
+    fn cysr_1131_70_pause() {
+        fixture(|d, _| {
+            let master = waiting_master(d);
+            // 첫 pause 검사만 가려 실제 큐 삽입 지점에서 동결을 만나게 한다.
+            let _mask = HKnobGuard::set(&[("CYS_MACHINE_INJECT_HOLD_AXES", "modal")]);
+            let at = Local::now().timestamp() - 5;
+            let j = json!({"id": "pause-70", "at": at, "action": "push", "to": "master", "text": "[wake] A"});
+            assert!(write_schedule_atomic(&schedule_path(), &json!({"jobs": [j]})));
+            tick_and_drain(d, true);
+            assert!(queue(&master.0).is_empty());
+            assert_eq!(events(d, "schedule.oneshot_requeued").len(), 1);
+            assert_eq!(load_jobs()[0].at, Some(at + 1));
+            d.set_paused(false);
+            tick_and_drain(d, false);
+            tick_and_drain(d, false);
+            assert!(load_jobs().is_empty());
+            let q = queue(&master.0);
+            assert_eq!(q.len(), 1);
+            assert_eq!(q[0].text, "[wake] A");
+            let src = include_str!("schedule.rs");
+            let once = src.split_once("if let Some(at) = job.at {").unwrap().1.split_once("let mut dates").unwrap().0;
+            assert!(once.find("remove_job_from_file(").unwrap() < once.find("tokio::spawn(").unwrap());
+        });
+    }
+
+    // 앞 판은 저장에 실패하면 매 틱 전날 기록을 다시 써 같은 글을 거듭 보내고, 복구 뒤에도 저장하지 않는다.
+    #[test]
+    fn cysr_1131_70_disk() {
+        fixture(|d, _| {
+            let master = waiting_master(d);
+            let now = Local::now();
+            let daily = job(json!({"id": "daily-70", "time": now.format("%H:%M").to_string(),
+                "action": "push_queued", "to": "master", "text": "[daily] A"}));
+            let today = schedule_for(&daily, now.date_naive()).unwrap();
+            let yesterday = schedule_for(&daily, now.date_naive().pred_opt().unwrap()).unwrap();
+            let path = state_path(d);
+            let tmp = path.with_extension("json.tmp");
+            let old = json!({"last_fired": {"daily-70": yesterday, "other-70": 42}}).to_string();
+            std::fs::write(&path, &old).unwrap();
+            std::fs::create_dir(&tmp).unwrap();
+            let once = json!({"id": "once-70", "at": today, "action": "push_queued", "to": "master", "text": "[once] B"});
+            let both = json!({"jobs": [daily, once]});
+            for _ in 0..4 {
+                // 원샷 삭제까지 실패해 두 잡이 그대로 다시 읽히는 경우.
+                assert!(write_schedule_atomic(&schedule_path(), &both));
+                tick_and_drain(d, false);
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+            }
+            let q = queue(&master.0);
+            for text in ["[daily] A", "[once] B"] {
+                assert_eq!(q.iter().filter(|e| e.text == text).count(), 1);
+            }
+            std::fs::remove_dir(&tmp).unwrap();
+            // 판독 불가면 덮지 않는다. 원본이 돌아오면 다른 잡의 기록을 살려 합친다.
+            std::fs::write(&path, [0xff]).unwrap();
+            tick_and_drain(d, false);
+            assert_eq!(std::fs::read(&path).unwrap(), [0xff]);
+            std::fs::write(&path, old).unwrap();
+            tick_and_drain(d, false);
+            let saved = parse_schedule(&std::fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(saved["last_fired"]["other-70"], 42);
+            for id in ["daily-70", "once-70"] {
+                assert_eq!(saved["last_fired"][id], today);
+            }
+            assert_eq!(events(d, "schedule.fired").len(), 2);
+        });
     }
 
     /// ★(R1-F3) 같은 잡의 우회 항목은 좌석 큐에 **1건만** 선다 — 주기 경계 발화가 만료 패스보다 먼저 와도 공존하지 않는다.

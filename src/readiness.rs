@@ -1295,11 +1295,71 @@ pub fn numbered_item_row(line: &str) -> bool {
     is_numbered_item_row(line)
 }
 
-/// 모달 거부의 생애 창 — [`gate_axis_window_closed`] 와 **같은 부호**(부트 상수 개방 · 재주입은
-/// 전경 판정으로만 닫힘). `true` = 이 모달 문면은 역사다(창 닫힘 · 거부하지 않는다).
+/// ★N25(1.1.33 · TICKET=cysr1133-d-0102) [`modal_is_sent_message_echo`] 가 지나간 말로 볼 수 있는 서명 갈래 — 사람이 보낸 말(`❯ 1. …` ·
+/// `❯ 2` · `❯ Yes` · `❯ Not now`)이 만드는 셋뿐이다. 종료 선택지 · 코퍼스 선택지 행 · 확인 푸터가 하나라도 섞이면 종전대로 보류다.
+const SENT_ECHO_KINDS: [&str; 3] = ["cursor-on-numbered-item", "clipped-choice-row", "cursor-on-choice-label"];
+/// claude 가 답 · 도구 줄 앞에 그리는 글리프(맥 `⏺` · 그 밖 `●` · 결과와 끊김 줄 `⎿`). 확인 창에는 없다.
+const ANSWER_MARKS: [char; 3] = ['⏺', '●', '⎿'];
+
+/// ★N25(1.1.33) 화면의 모달 서명이 전부 **이미 답을 받은, 보낸 말의 에코**인가 — 부트 판정([`judge`])과 주입 가드
+/// ([`crate::inject_guard::decide`])가 함께 쓴다(판정 분리 금지).
+///
+/// 【무엇이 틀렸었나】 claude 는 보낸 말을 입력 줄과 같은 글리프로 그린다(`❯ 1. 원고 다듬어 줘`). 부트 창은 상수로 열려 있어, 그런 말이
+/// 화면에 남은 좌석을 다시 켜면 없는 확인 창에 걸려 지시를 못 받았다(재주입 자리는 같은 화면을 지나간 글로 본다).
+///
+/// 【참이 되는 조건 — 전부 AND】 하나라도 모자라면 거짓 = 종전대로 보류.
+///   ⓐ 서명 갈래가 [`SENT_ECHO_KINDS`] 안이고 커서가 종료 선택지 위가 아니다.
+///   ⓑ 맨 아래에 **닫힌 빈 입력 상자**가 있다: 마지막 마커 행이 비었고, 바로 위가 윗선(이름표 윗선 포함), 바로 아래가 아랫선이다.
+///      확인 창은 입력 상자 자리에 그려지므로 둘은 함께 있지 않다. 서명은 모두 그 상자보다 위다.
+///   ⓒ 서명을 만든 마커 행마다, 그 아래 첫 본문 행이 답이다([`ANSWER_MARKS`]). 답이 없는 행은 그리는 중인 창과 가를 수 없다.
+/// 재주입 판([`modal_left_behind`])보다 엄하다 — 부트의 미탐은 「확인 창에 지시를 붙여 넣음」 이라서다.
+pub fn modal_is_sent_message_echo(sig: &ModalSignature, screen: &str, marker: &str) -> bool {
+    if marker.is_empty() || sig.cursor_on_exit || !sig.kinds.iter().all(|k| SENT_ECHO_KINDS.contains(k)) {
+        return false; // ⓐ
+    }
+    if !modal_text_before_marker(sig, screen, marker) || !scan_composer(screen, marker, None).is_some_and(|sc| sc.strong) {
+        return false;
+    }
+    let lines: Vec<&str> = screen.lines().collect();
+    let Some(li) = lines.iter().rposition(|l| crate::agent_markers::leading_marker_index(marker, l).is_some()) else {
+        return false;
+    };
+    // ⓑ 상자의 두 선은 입력 줄에 **붙어** 있어야 한다.
+    let Some(width) = lines.get(li + 1).and_then(|l| closed_box_width(&[l])) else {
+        return false;
+    };
+    let top = li > 0 && {
+        let l = lines[li - 1];
+        (!l.starts_with(char::is_whitespace) && is_rule_line(l)) || is_labelled_top_border(l, marker, width)
+    };
+    top && (0..li).all(|k| {
+        let l = lines[k];
+        if !l.contains('❯') && !l.contains(marker) {
+            return true;
+        }
+        // 그 행 하나만 놓고도 서명이 서는 행 = 창으로 읽힌 행이다(접힌 라벨의 첫 행도 여기 걸린다).
+        modal_signature_with_marker(l, Some(marker)).is_none() || (l.starts_with(marker) && answered_below(&lines[k + 1..li]))
+    })
+}
+
+/// 보낸 말의 행 아래 첫 본문 행이 답인가 — 빈 줄과 들여쓴 이어짐 행(여러 줄로 보낸 말)은 건너뛴다.
+fn answered_below(rows: &[&str]) -> bool {
+    for l in rows {
+        if l.trim_start().starts_with(ANSWER_MARKS) {
+            return true;
+        }
+        if !l.trim().is_empty() && !l.starts_with(char::is_whitespace) {
+            return false;
+        }
+    }
+    false
+}
+
+/// 모달 거부의 생애 창 — [`gate_axis_window_closed`] 와 **같은 부호**(재주입은 전경 판정으로 닫힘). 부트는 상수로 열려 있되, 답을
+/// 받은 보낸 말의 에코 하나만 뺀다([`modal_is_sent_message_echo`] · N25). `true` = 이 모달 문면은 역사다(창 닫힘 · 거부하지 않는다).
 fn modal_window_closed(o: &Observed, sig: &ModalSignature) -> bool {
     match o.site {
-        Site::Boot => false,
+        Site::Boot => marker_of(o).is_some_and(|m| modal_is_sent_message_echo(sig, o.screen, m)),
         Site::Reinject => modal_left_behind(sig, o.screen, marker_of(o)),
     }
 }
@@ -3784,6 +3844,105 @@ mod tests {
             modal_foreground(&foreground, Some("❯")).is_some(),
             "마커 뒤의 잘린 선택기까지 역사로 접힌다 — 축 ②가 죽었다"
         );
+    }
+
+    /// 보낸 말 하나가 남은 평소 화면(claude 2.1.358 실화면 꼴) — `said` 는 에코, `answer` 는 그 아래, 맨 아래는 닫힌 빈 입력 상자.
+    fn n25_screen(said: &str, answer: &str, top: &str) -> String {
+        let rule = "─".repeat(60);
+        format!("❯ {said}\n\n{answer}\n\n✻ Baked for 2s · done 오후 11:07\n\n{top}\n❯ \n{rule}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n")
+    }
+
+    /// ★N25(1.1.33) 보낸 말의 에코(`❯ 1. …` · `❯ 2` · `❯ Yes` · `❯ No`)는 확인 창이 아니다 — 부트 판정과 주입 가드가 **함께** 지나가야 한다.
+    #[test]
+    fn n25_sent_message_echo_is_not_a_modal_at_boot() {
+        let gates = first_run_gates::builtin();
+        let rule = "─".repeat(60);
+        let label = format!("{} 작업 ─", "─".repeat(53));
+        let mut fails: Vec<String> = Vec::new();
+        for said in ["1. 설교 원고 다듬어 줘", "12. 마지막 항목만 다시", "2", "Yes", "No", "1. 첫째\n  2. 둘째\n  3. 셋째", "2.", "Not now"] {
+            for answer in ["⏺ 네, 다 했습니다.", "● 네, 다 했습니다.", "  ⎿  Interrupted · What should Claude do instead?"] {
+                for top in [&rule, &label] {
+                    let screen = n25_screen(said, answer, top);
+                    for s in [screen.clone(), crlf(&screen), screen.replace("❯ \n", "❯\u{a0}\n")] {
+                        // 전제: 서명 자체는 선다(이 검체가 재는 것은 그 뒤의 「지나간 말」 판정이다).
+                        assert!(modal_signature(&s).is_some(), "전제 붕괴: 서명이 없다\n{s}");
+                        for g in [&gates[..], &[][..]] {
+                            if !judge(&boot_all_open(&s, g)).is_ready() {
+                                fails.push(format!("부트 보류: ❯ {said} / {answer}"));
+                            }
+                            let d = crate::inject_guard::decide(&crate::inject_guard::Observed {
+                                screen: &s,
+                                gates: g,
+                                awakened: Some(false),
+                                guard_off: false,
+                                readiness_legacy: false,
+                                cli_versions: &[],
+                                version_pin_legacy: false,
+                            });
+                            if d != crate::inject_guard::Decision::Send {
+                                fails.push(format!("주입 보류: ❯ {said} / {answer}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        fails.dedup();
+        assert!(fails.is_empty(), "보낸 말이 확인 창으로 읽혔다:\n{}", fails.join("\n"));
+    }
+
+    /// ★N25 반대쪽 — 진짜 확인 창은 하나도 놓치지 않는다. 지나간 말로 볼 증거(답 · 닫힌 빈 입력 상자)가 하나라도 모자라면 보류다.
+    #[test]
+    fn n25_real_modals_stay_held_at_boot() {
+        let gates = first_run_gates::builtin();
+        let rule = "─".repeat(60);
+        let ok = n25_screen("1. 다듬어 줘", "⏺ 네.", &rule);
+        assert!(judge(&boot_all_open(&ok, &gates)).is_ready(), "대조군이 안 지나간다 — 아래 단언이 공허하다");
+        let echo = "❯ 1. 다듬어 줘\n\n⏺ 네.\n\n";
+        let below = format!("{rule}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n");
+        let mut cases: Vec<(String, String)> = vec![
+            ("답이 없는 커서 행(그리는 중인 창일 수 있음)".into(), format!("❯ 1. Dark mode\n\n{rule}\n❯ \n{below}")),
+            ("번호 항목만 이어짐".into(), format!("❯ 1. Dark mode\n  2. Light mode\n\n{rule}\n❯ \n{below}")),
+            ("윗선 없는 입력 줄".into(), format!("{echo}❯ \n{below}")),
+            ("아랫선 없는 입력 줄".into(), format!("{echo}{rule}\n❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n")),
+            ("꼬리가 빈 입력 줄".into(), format!("{echo}{rule}\n❯ \n")),
+            ("입력 상자에 글이 있음".into(), format!("{echo}{rule}\n❯ 1. Yes\n{below}")),
+            ("지나간 말 아래 진짜 창".into(), format!("{echo}{rule}\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel · Tab to amend\n")),
+            ("들여쓴 커서 행은 에코가 아님".into(), n25_screen("x", " ❯ 1. Yes\n⏺ 네.", &rule)),
+            ("종료 선택지".into(), n25_screen("No, exit", "⏺ 네.", &rule)),
+            ("번호 붙은 종료 선택지".into(), n25_screen("1. No, exit", "⏺ 네.", &rule)),
+            ("코퍼스 선택지 행".into(), n25_screen("1. Yes, I accept", "⏺ 네.", &rule)),
+            ("확인 푸터가 함께".into(), n25_screen("1. 다듬어 줘", "⏺ 네.\n  Enter to confirm · Esc to cancel", &rule)),
+        ];
+        // 실측 관문 전부 × (그대로 · 위에 지나간 말) — 자르는 높이마다 모달로 읽히는 것은 부트에서도 보류여야 한다.
+        for &(id, screen) in GATE_SCREENS {
+            let lines: Vec<&str> = screen.lines().collect();
+            for cut in 0..lines.len() {
+                let tail = format!("{}\n", lines[cut..].join("\n"));
+                if modal_signature(&tail).is_some() {
+                    cases.push((format!("{id} 위에서 {cut}줄 잘림"), tail.clone()));
+                    cases.push((format!("{id} 위에서 {cut}줄 잘림 + 지나간 말"), format!("{echo}{tail}")));
+                }
+            }
+        }
+        let mut fails: Vec<&str> = Vec::new();
+        for (name, screen) in &cases {
+            let held = !judge(&boot_all_open(screen, &gates)).is_ready();
+            let guard = crate::inject_guard::decide(&crate::inject_guard::Observed {
+                screen,
+                gates: &gates,
+                awakened: Some(false),
+                guard_off: false,
+                readiness_legacy: false,
+                cli_versions: &[],
+                version_pin_legacy: false,
+            });
+            if !held || guard == crate::inject_guard::Decision::Send {
+                fails.push(name);
+            }
+        }
+        assert!(cases.len() > 40, "관문 검체가 줄었다: {}", cases.len());
+        assert!(fails.is_empty(), "진짜 확인 창이 열렸다: {fails:?}");
     }
 
     /// ★(0.14.31 · 리뷰 R2(R7회차) · codex 설계 검토 D1 반례) **다른 라벨의 공통 접두**가 완결된

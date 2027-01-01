@@ -285,6 +285,9 @@ pub fn decide(o: &Observed) -> Decision {
                 return Decision::Send;
             }
             match modal {
+                // ★N25(1.1.33) 답을 받은 보낸 말의 에코(`❯ 1. …` · `❯ 2`)는 창이 아니다 — 부트 판정과 **같은 함수**다. 한쪽만 고치면
+                //   부트는 ready 인데 주입이 여기서 걸린다. 마커는 claude 것만 본다(서명도 이 자리에서는 그것만 본다).
+                Some(m) if crate::readiness::modal_is_sent_message_echo(&m, o.screen, "❯") => return Decision::Send,
                 Some(m) => GateHit {
                     id: crate::readiness::MODAL_UNKNOWN_ID.to_string(),
                     title: m.title(),

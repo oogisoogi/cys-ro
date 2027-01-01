@@ -106,14 +106,16 @@ export function hhmm(epochSec: number): string {
 export function normalizeProfile(p: string): string {
   return p.replace(/\\/g, "/").replace(/\/+$/, "");
 }
+/** 사람이 끝 폴더 이름에 적은 이메일을 접는다(`.claude-kim@example.com` → `.claude-…` · 그 밖의 이름 → `…`) — 이름과 짧은 경로는 화면 공유에 찍힌다. */
+const foldEmail = (path: string): string => path.replace(/[^/]*@[^/]*$/, (last) => (/^\.?claude-/i.exec(last)?.[0] ?? "") + "…");
 /** 🔒 가림용 짧은 표기 — 좌석·부서 폴더는 `.cys/<이름>`, 그 밖은 끝 이름(`.claude-2`). 윈도우에서 프로필이
  *  절대경로(`C:\Users\<OS 사용자명>\…`)로 오면 원문 그대로는 사용자명이 툴팁에 찍힌다(리뷰1 M9). */
 export function profileTail(p: string): string {
   const n = normalizeProfile(p);
   const cys = /(?:^|\/)(\.cys\/[^/]+)$/.exec(n);
-  if (cys) return cys[1];
+  if (cys) return foldEmail(cys[1]);
   const i = n.lastIndexOf("/");
-  return i >= 0 ? n.slice(i + 1) : n;
+  return foldEmail(i >= 0 ? n.slice(i + 1) : n);
 }
 export function normalizeProfiles(ps: unknown): string[] {
   if (!Array.isArray(ps)) return [];
@@ -124,7 +126,7 @@ export function normalizeProfiles(ps: unknown): string[] {
 
 /** 프로필 하나의 화면 라벨과 우선순위(작을수록 먼저). 해당 없으면 null. 비앵커 — 윈도우 절대경로도 받는다. */
 function profileLabel(p: string): { rank: number; label: string } | null {
-  const n = normalizeProfile(p);
+  const n = foldEmail(normalizeProfile(p));
   const home = /(?:^|\/)\.(claude(?:-[^/]+)?)$/.exec(n);
   if (home) return { rank: 0, label: home[1] };
   if (/(?:^|\/)\.cys\/claude$/.test(n)) return { rank: 1, label: "좌석" };
@@ -143,12 +145,12 @@ export function providerLabel(provider: unknown): string {
   return p || "계정";
 }
 
-/** 별명 — 문자열이고 앞뒤 공백을 걷은 뒤 비어 있지 않을 때만(24자 초과분은 자른다). 없으면 빈 문자열. 타입부터 의심한다. */
+/** 별명 — 문자열이고 앞뒤 공백을 걷은 뒤 비어 있지 않고 이메일이 아닐 때만(이메일은 이름으로 쓰지 않는다 · 데몬이 잘라 도메인이 없어도 · 24자 초과분은 자른다). 없으면 빈 문자열. 타입부터 의심한다. */
 export function acctAlias(a: AcctRow): string {
   const v: unknown = isObj(a) ? a.alias : undefined;
   if (typeof v !== "string") return "";
   const t = v.trim();
-  if (!t) return "";
+  if (!t || /\S@/.test(t)) return "";
   const cs = Array.from(t); // 코드 포인트 단위 — 이모지 같은 서로게이트 쌍을 반으로 자르지 않는다
   return cs.length > USAGE_ALIAS_MAX ? cs.slice(0, USAGE_ALIAS_MAX).join("") : t;
 }
@@ -775,8 +777,8 @@ export function buildUsageBarModel(
   const footer = !failing
     ? ""
     : fetch.everOk && fetch.okAtSec
-      ? `데몬 응답 없음 — ${hhmm(fetch.okAtSec)} 기준 값(자동 재시도 중)`
-      : "데몬 응답 없음 — 사용량을 가져오지 못했습니다(자동 재시도 중)";
+      ? `엔진 응답 없음 — ${hhmm(fetch.okAtSec)} 기준 값(자동 재시도 중)`
+      : "엔진 응답 없음 — 사용량을 가져오지 못했습니다(자동 재시도 중)";
   const empty: UsageBarModel = {
     headline: "",
     headlineSev: "",

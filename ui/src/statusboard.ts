@@ -134,12 +134,16 @@ export function limitTitle(rows: readonly RateRow[], nowSecs: number): string | 
   return `${pct} · ${resetDayTime(top.resetsAt)} 초기화(${d > 0 ? `${d}일 ${h}시간` : `${h}시간 ${m}분`} 남음)${staleNote(top)}`;
 }
 
+/** 이전 로그인이 확실한(쓰지 않음까지 확인된) 계정의 값은 표에도 한 줄에도 내지 않는다 — 표에서만 빼면 계정이 하나가 되어 바뀐 한 줄이 그 계정의 높은 값을 지금 계정 것처럼 말한다. */
+const loggedIn = (accounts: readonly AccountLike[] | null | undefined): AccountLike[] =>
+  [...(accounts ?? [])].filter((a) => a && !((a as unknown as AcctRow).in_use === false && isPreviousLogin(a as unknown as AcctRow)));
+
 const WAITING_LINE = "자료 기다리는 중";
 /** (TICKET=cysr-1125-winpriv-1224) 상황판 한도 한 줄 — 값이 있으면 종전 그대로(limitLine · limitTitle · limitPct · limitStale).
  *  값이 하나도 없는데 쓰는 claude 계정이 상태줄 값을 기다리는 중이면(맥 밖 · 다시 켠 직후) 줄을 숨기지 않고 그렇게 말한다.
  *  ★로그인과는 다른 일이다 — 「로그인 필요」 는 좌석 화면의 글(health.alert)에서만 온다. */
 export function limitOrWaiting(accounts: readonly AccountLike[] | null | undefined, nowSecs: number): { line: string; title: string; pct: number | null; stale: boolean } | null {
-  const rows = accountRates([...(accounts ?? [])], nowSecs).map(railRateRow);
+  const rows = accountRates(loggedIn(accounts), nowSecs).map(railRateRow);
   const line = limitLine(rows, nowSecs);
   if (line !== null) return { line, title: limitTitle(rows, nowSecs) ?? line, pct: limitPct(rows), stale: limitStale(rows) };
   const waiting = (accounts ?? []).some((a) => a?.source_error === NO_SOURCE_CODE && a.in_use !== false && !a.rate?.length && !a.scoped?.length);
@@ -184,10 +188,11 @@ export const FIVE_HOUR_ABSENT_NOTE = "5시간 한도: 출처가 현재 제공하
  *  이미 정렬돼 온다(TICKET=cysr-1124-acctorder-1218 · 종전 = 폴더 라벨·별명 사전순이라 다른 화면(설정 숨기기 목록 = 받은 차례)과 어긋날 수 있었다) · 같은 이름이면 뒤에 번호.
  *  짧은 줄 = 「43% · 금 06:00」(216px 에 이름과 함께 들도록 「초기화」 낱말은 툴팁으로). */
 export function accountLimitRows(accounts: readonly AccountLike[] | null | undefined, nowSecs: number, masterKey?: string | null): AcctLimitRow[] {
+  const shown = loggedIn(accounts);
   const byKey = new Map<string, AcctRow>();
-  for (const a of accounts ?? []) if (a) byKey.set(acctKey(a as unknown as AcctRow), a as unknown as AcctRow); // 같은 행 · 라벨 함수(usagebar)가 받는 꼴로
+  for (const a of shown) byKey.set(acctKey(a as unknown as AcctRow), a as unknown as AcctRow); // 같은 행 · 라벨 함수(usagebar)가 받는 꼴로
   const best = new Map<string, RateRow>();
-  for (const w of accountRates([...(accounts ?? [])], nowSecs)) {
+  for (const w of accountRates(shown, nowSecs)) {
     if (w.label !== "7d" || !Number.isFinite(w.usedPct)) continue;
     const r = railRateRow(w);
     const k = `${w.agent === "?" ? "" : w.agent}:${w.accountId}`;
@@ -197,14 +202,14 @@ export function accountLimitRows(accounts: readonly AccountLike[] | null | undef
   }
   // (A) 계정마다 모델 스코프 게이지 하나 — 7d 와 같은 고르기(신선한 것 먼저 · 같은 신선도면 높은 값).
   const scopedBest = new Map<string, { model: string; r: RateRow }>();
-  for (const w of scopedRates([...(accounts ?? [])], nowSecs)) {
+  for (const w of scopedRates(shown, nowSecs)) {
     const r = railRateRow(w);
     const k = `${w.agent === "?" ? "" : w.agent}:${w.accountId}`;
     const cur = scopedBest.get(k)?.r;
     if (!cur || (cur.old && !r.old) || (!!cur.old === !!r.old && r.usedPct > cur.usedPct)) scopedBest.set(k, { model: w.label.replace(/^7d·/, ""), r });
   }
   const has5h = new Set(
-    accountRates([...(accounts ?? [])], nowSecs)
+    accountRates(shown, nowSecs)
       .filter((w) => w.label === "5h" && Number.isFinite(w.usedPct))
       .map((w) => `${w.agent === "?" ? "" : w.agent}:${w.accountId}`),
   );
@@ -298,7 +303,7 @@ export function limitBesideWaiting<T extends { line: string }>(lim: T | null, wa
 export function chatLimitRows(accounts: readonly AccountLike[] | null | undefined, nowSecs: number): { name: string | null; pct: number; line: string; title: string; stale: boolean }[] {
   const multi = accountLimitRows(accounts, nowSecs);
   if (multi.length >= 2) return multi.map((r) => ({ name: r.name, pct: r.pct, line: r.line, title: r.title, stale: r.stale }));
-  const rows = accountRates([...(accounts ?? [])], nowSecs).map(railRateRow);
+  const rows = accountRates(loggedIn(accounts), nowSecs).map(railRateRow);
   const line = limitLine(rows, nowSecs);
   const pct = limitPct(rows);
   if (line === null || pct === null) return [];

@@ -121,13 +121,13 @@ export function deptStageLabel(stage: string | null | undefined): string | null 
     case "reserve":
       return "팀 번호를 잡는 중";
     case "probe":
-      return "이미 켜진 데몬이 있는지 확인하는 중(보통 10~30초 · 느린 컴퓨터는 더 걸립니다)"; // 실측: 개발 맥 12.8초 · 윈도우 11 러너(ARM64 의 x64 에뮬레이션) 28.4초(W11 런 37181589178)·27.4초(37187332486)·**31.9초**(37251762864 — 종전 문구 「(10~30초)」 의 상한을 넘었다) — 한 숫자로도, 닫힌 범위로도 약속하지 않는다
+      return "이미 켜진 엔진이 있는지 확인하는 중(보통 10~30초 · 느린 컴퓨터는 더 걸립니다)"; // 실측: 개발 맥 12.8초 · 윈도우 11 러너(ARM64 의 x64 에뮬레이션) 28.4초(W11 런 37181589178)·27.4초(37187332486)·**31.9초**(37251762864 — 종전 문구 「(10~30초)」 의 상한을 넘었다) — 한 숫자로도, 닫힌 범위로도 약속하지 않는다
     case "spawn":
-      return "데몬을 켜는 중";
+      return "엔진을 켜는 중";
     case "wait":
-      return "데몬이 팩을 설치하는 중(파일 수백 개)";
+      return "엔진이 팩을 설치하는 중(파일 수백 개)";
     case "up":
-      return "데몬이 켜졌습니다 — 설정을 심는 중";
+      return "엔진이 켜졌습니다 — 설정을 심는 중";
     case "seat":
       return "부서장 자리를 여는 중";
     case "done":
@@ -269,7 +269,7 @@ export function deptFormationText(o: { seats: number; elapsedSec: number; state?
       };
     case "silent":
       return {
-        title: "팀 데몬이 응답하지 않습니다 — 확인 필요",
+        title: "팀 엔진이 응답하지 않습니다 — 확인 필요",
         body: `좌석 목록을 받지 못했습니다 — Control Center 에서 팀 상태를 확인하세요 · 경과 ${formatDeptMinutes(sec)}`,
       };
     case "stall":

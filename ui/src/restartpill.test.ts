@@ -155,7 +155,7 @@ describe("main.ts 실제 본문 — 사건열 표(저장 → 재시작 → 복�
     f.set(pillStart(clock.now));
     f.restartNote("save", "feed", "↻ 저장 검증", "검증하는 중…");
     f.restartNote("save", "feed", "↻ 저장 검증", "끝났습니다.");
-    f.restartNote("restart", "feed", "↻ 데몬 재시작", "다시 시작하는 중…");
+    f.restartNote("restart", "feed", "↻ 엔진 재시작", "다시 시작하는 중…");
     restore("start", 3);
     f.restartResultToast([], false, []);
     restore("done", 3);

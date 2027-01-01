@@ -962,7 +962,7 @@ describe("부서 teardown 배선 — Err 를 삼키는 곳은 이유가 적힌 �
     expect(close).toBeGreaterThan(0);
     const closeSeg = code.slice(close, code.indexOf("return tab;", close));
     expect(closeSeg).toContain("deptCloseAfterStop({ stop: stopped, tombRecorded, error: stopErr })");
-    expect(closeSeg).toContain('toast("watchdog", "부서 데몬 종료 실패", verdict.detail ?? "")');
+    expect(closeSeg).toContain('toast("watchdog", "부서 엔진 종료 실패", verdict.detail ?? "")');
     // 그룹 삭제: 모아서 1회.
     const grp = code.indexOf("async function confirmDeleteGroup(");
     const grpSeg = code.slice(grp, code.indexOf("const UNTITLED", grp));

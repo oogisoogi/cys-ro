@@ -29,7 +29,7 @@ export function deptCreateConfirm(): ConfirmSpec {
   return {
     title: "새 부서를 만들까요?",
     body: [
-      "· 이 컴퓨터에 부서 전용 프로그램(데몬)이 하나 더 켜집니다",
+      "· 이 컴퓨터에 부서 전용 엔진이 하나 더 켜집니다",
       "· 그 부서에 일할 자리 3개(마스터·CSO·워커)가 자동으로 만들어집니다",
       "· 본부 마스터 지침 파일(MASTER_DIRECTIVE.md)이 CEO 규약으로 교체됩니다 — 부서를 모두 지우면 되돌아갑니다",
     ].join("\n"),

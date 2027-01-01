@@ -2469,7 +2469,7 @@ fn cysd_shadow_warning(
             Some(first) if paths_equivalent(first, target_cysd) => None,
             Some(first) => Some(format!(
                 "cysd 확인 결과: 로그인 셸({shell_name}) PATH 앞쪽의 다른 cysd가 우선합니다: {first}. \
-{target_cysd}가 아니라 그쪽이 실행되므로 데몬 버전이 어긋날 수 있습니다."
+{target_cysd}가 아니라 그쪽이 실행되므로 엔진 버전이 어긋날 수 있습니다."
             )),
             // ★G3(2026-08-25 5R) 중복 억제가 `Unmeasured` 분기에만 있고 **가장 흔한 경우**
             // (둘 다 Completed(empty) = PATH 에 /usr/local/bin 이 없다)에는 없었다. 그 경우 cys 축이
@@ -7544,7 +7544,7 @@ async fn allocate_dept_daemon(
             })?;
             let list = rpc("feed.list", json!({"status": null}))
                 .await
-                .map_err(|e| format!("dept-create:1:팀 제안을 확인하지 못했다(기본 데몬 응답 없음): {e}"))?;
+                .map_err(|e| format!("dept-create:1:팀 제안을 확인하지 못했다(본부 엔진 응답 없음): {e}"))?;
             cys::team_spec::match_pending(&list, spec).map_err(|e| format!("dept-create:2:{e}"))?;
             Some(cys::team_spec::to_b64(spec))
         }
@@ -8281,7 +8281,7 @@ fn bootstrap_chain_signal(code: Option<i32>, stdout: &str, stderr: &str) -> Boot
         Some(c) => BootSignal::Warn(format!(
             "팀 기동 체인이 {} 단계에서 멈췄습니다(javis_bootstrap exit {c}).\n{detail}",
             match c {
-                3 => "데몬 확인(②ping)",
+                3 => "엔진 확인(②ping)",
                 4 => "팀 기동(④cysr boot)",
                 6 => "노드 생존 확인(⑤check)",
                 8 => "레인↔팩 정합(⓪lane-pack)",
@@ -9802,7 +9802,7 @@ fn main() {
                         }
                         let _ = handle.emit(
                             "daemon-error",
-                            format!("데몬 대기 중 — 재시도 {attempt}/20 (15초 간격)"),
+                            format!("엔진이 켜지기를 기다리는 중 — 다시 해 보기 {attempt}/20 (15초 간격)"),
                         );
                         if attempt == 4 {
                             let _ = handle.emit("daemon-retry-hint", ());
@@ -9838,9 +9838,9 @@ fn main() {
                     } else if cfg!(windows) {
                         format!("프로그램을 시작하지 못했습니다. 앱을 다시 여세요. 그래도 시작되지 않으면 설치 파일을 다시 실행해 주세요. (까닭: {e})")
                     } else if cfg!(target_os = "macos") {
-                        format!("{e} — 데몬을 시작하지 못했습니다. 시스템 설정 → 일반 → 로그인 항목의 「백그라운드에서 허용」에서 「cysr」와 개발자 이름 줄(「yoonsik choi」)을 모두 켠 뒤 앱을 다시 여세요.")
+                        format!("{e} — 엔진을 시작하지 못했습니다. 시스템 설정 → 일반 → 로그인 항목의 「백그라운드에서 허용」에서 「cysr」와 개발자 이름 줄(「yoonsik choi」)을 모두 켠 뒤 앱을 다시 여세요.")
                     } else {
-                        format!("{e} — 데몬을 시작하지 못했습니다. 앱을 다시 여세요.")
+                        format!("{e} — 엔진을 시작하지 못했습니다. 앱을 다시 여세요.")
                     };
                     let _ = handle.emit("daemon-error", msg);
                     return;

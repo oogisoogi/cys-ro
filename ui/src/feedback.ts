@@ -100,6 +100,14 @@ export interface SubmitResult {
   dropped?: { name: string; error: string }[];
 }
 
+/** 뒤에서 다시 보내다 포기한 첨부의 알림 글(없으면 null). */
+export function lostFilesText(r: unknown): string | null {
+  const names = (r as { lost_files?: unknown } | null)?.lost_files;
+  return Array.isArray(names) && names.length
+    ? `글은 잘 갔고, 이 첨부만 보내지 못했습니다: ${names.join(", ")}\n필요하면 의견 창에서 첨부를 다시 보내 주세요.`
+    : null;
+}
+
 /** 보내기 결과를 사용자 글로. ok=false 면 창을 닫지 않고 고쳐 다시 보내게 한다. */
 export function resultMessage(r: SubmitResult): { ok: boolean; text: string } {
   if (r.state === "sent") {
@@ -109,6 +117,9 @@ export function resultMessage(r: SubmitResult): { ok: boolean; text: string } {
         dropped.map((d) => `${d.name}(${errorText(d.error)})`).join(", ")
       : "";
     return { ok: true, text: `피드백을 보냈습니다. 고맙습니다.${r.id ? ` (번호 ${r.id})` : ""}${tail}` };
+  }
+  if (r.state === "queued" && r.id) {
+    return { ok: true, text: "글은 보냈습니다. 첨부는 연결되면 앱이 이어서 보냅니다(끝내 못 보내면 알려 드립니다)." };
   }
   if (r.state === "queued") {
     return {

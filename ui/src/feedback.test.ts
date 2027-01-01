@@ -6,6 +6,7 @@ import {
   charCount,
   errorText,
   FEEDBACK_NOTICE_TEXT,
+  lostFilesText,
   PHOTO_MAX_BYTES,
   resultMessage,
   validateText,
@@ -105,6 +106,16 @@ describe("resultMessage", () => {
     const m = resultMessage({ state: "queued", error: "network" });
     expect(m.ok).toBe(true);
     expect(m.text).toContain("다시 보냅니다");
+  });
+  test("★1.1.33 글은 갔고 첨부만 막힘 = 글은 보냈다고 말한다 · 보관함의 「못 보냈다」 를 쓰지 않는다", () => {
+    const m = resultMessage({ state: "queued", error: "503", id: "fb_1" });
+    expect(m.ok).toBe(true);
+    expect(m.text).toContain("글은 보냈습니다");
+    expect(m.text).not.toContain("보내지 못해");
+  });
+  test("★1.1.33 뒤에서 다시 보내다 버린 첨부 = 이름을 넣어 한 장 · 없으면 0", () => {
+    expect(lostFilesText({ sent: 1, lost_files: ["사진 0.JPG", "v.mp4"] })).toBe("글은 잘 갔고, 이 첨부만 보내지 못했습니다: 사진 0.JPG, v.mp4\n필요하면 의견 창에서 첨부를 다시 보내 주세요.");
+    for (const r of [null, {}, { lost_files: [] }, { lost_files: "x" }]) expect(lostFilesText(r)).toBe(null);
   });
   test("거절 = 창을 닫지 않는다(고쳐 다시 보냄)", () => {
     const m = resultMessage({ state: "rejected", error: "invalid_title" });

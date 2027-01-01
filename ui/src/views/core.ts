@@ -1694,7 +1694,7 @@ export class ChatCore {
         this.patchMsg(id, {});
         if (was?.step === "checking") this.scheduleReads();
       } else {
-        this.patchMsg(id, { ...merged, step, code, note: step === "queued_hold" ? "업데이트 중이라 차례를 기다려요 — 끝나면 데몬이 전달해요." : undefined });
+        this.patchMsg(id, { ...merged, step, code, note: step === "queued_hold" ? "업데이트 중이라 차례를 기다려요 — 끝나면 저절로 전달돼요." : undefined });
         if (step === "injected" || step === "checking") this.scheduleReads();
       }
     } finally {

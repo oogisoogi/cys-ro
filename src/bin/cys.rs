@@ -6034,6 +6034,11 @@ fn connect() -> Result<ConnStream, String> {
             {
                 return Err(first);
             }
+            // 검토자 좌석은 샌드박스가 접속을 막는 일이 많다(데몬은 살아 있다) — 띄우면 소켓을 못 여는 데몬이 남는다. 검토의 정본은 verdict 파일이라 회신이 안 닿아도 된다.
+            if cys::env_compat(cys::ENV_ROLE).is_some_and(|r| r.trim().to_ascii_lowercase().starts_with("reviewer")) {
+                eprintln!("[cys] 검토자 좌석에서는 데몬을 띄우지 않습니다 — 회신이 닿지 않았어도 다시 시도하지 말고 끝내세요(verdict 파일이 정본입니다).");
+                return Err(first);
+            }
             // ★A3(성찰 확정): 다른 프로세스가 완전 초기화를 **진행 중**이면 데몬을 되살리지
             // 않는다 — 되살아난 cysd 가 격리와 경합하고(살아있는 DB 이동) phoenix 로 조직까지
             // 복원해 "설치 초기 상태" 계약을 깬다. 판정은 fail-open(TTL·pid 생존)이라 리셋이
@@ -27525,7 +27530,10 @@ fn cycle_big_copies(copies: &[std::path::PathBuf], was: u64) -> Vec<Vec<u8>> {
 
 /// 사본의 글 — 이름의 지문과 글이 어긋나면(끊긴 쓰기 · 누가 고침) 사본으로 치지 않는다. 옛 이름(지문 없음 · 1.1.30 ~ 1.1.31)은 그대로 읽는다.
 fn cycle_copy_text(path: &std::path::Path) -> Option<Vec<u8>> {
-    let bytes = std::fs::read(path).ok()?;
+    cycle_copy_whole(path, std::fs::read(path).ok()?)
+}
+
+fn cycle_copy_whole(path: &std::path::Path, bytes: Vec<u8>) -> Option<Vec<u8>> {
     let name = path.file_name()?.to_string_lossy().into_owned();
     let mark = name.strip_suffix(".md")?.rsplit_once('.').map(|(_, m)| m).filter(|m| cycle_copy_mark(m));
     mark.is_none_or(|m| sha256_hex_bytes(&bytes).starts_with(m)).then_some(bytes)
@@ -27608,13 +27616,13 @@ fn cycle_kept_copies(state: &std::path::Path, role_todo: &str, file: &str, short
 }
 
 /// 잘 끝난 순환 뒤에만 사본을 거둔다: 가장 새것 · 가장 큰 것 · 이번 순환에서 쓴 것(`used`)은 늘 남기고, 나머지는 7일이 지났거나 스무 개 밖의 것만. 못 읽은 것은 무엇인지
-/// 모르므로 안 건드린다.
+/// 모르므로 안 건드린다(한 번만 읽는다 — 다시 읽다 막히면 온전한 글이 크기 0 으로 보인다).
 fn cycle_prune_copies(state: &std::path::Path, role_todo: &str, file: &str, used: &std::collections::BTreeSet<std::path::PathBuf>) {
     let stem = cycle_before_stem(role_todo, file);
     let mine = |n: &str| n.strip_prefix(&stem).and_then(|r| r.strip_suffix(".md")).is_some_and(|r| r.is_empty() || r.strip_prefix('.').is_some_and(cycle_copy_mark));
     let mut all: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = std::fs::read_dir(state).into_iter().flatten().flatten()
         .filter(|e| mine(&e.file_name().to_string_lossy()))
-        .filter_map(|e| { let m = e.metadata().ok().filter(|m| m.is_file())?; std::fs::read(e.path()).ok()?; Some((m.modified().ok()?, cycle_copy_text(&e.path()).map_or(0, |b| b.len() as u64), e.path())) })
+        .filter_map(|e| { let m = e.metadata().ok().filter(|m| m.is_file())?; let bytes = std::fs::read(e.path()).ok()?; Some((m.modified().ok()?, cycle_copy_whole(&e.path(), bytes).map_or(0, |b| b.len() as u64), e.path())) })
         .collect();
     all.sort_by(|a, b| b.cmp(a));
     let largest = all.iter().map(|c| c.1).max();
@@ -28768,7 +28776,8 @@ fn run_cycle_agent(
         for f in &files {
             match if force_no_verify { Ok(None) } else { save_hash(f) } {
                 Ok(h) => baseline.push((f.clone(), h)),
-                Err(e) if own.contains(f) => return Err(e),
+                // 몇 줄 아래의 사본 뜨기와 같은 까닭(잠깐 잠긴 파일) = 같은 답: 다시 맡길 수 있는 84 · 사용자 알림.
+                Err(e) if own.contains(f) => return Err(cycle_nocopy(&role_name, &cys::pack::pack_dir().join("state"), CycleCopyErr::Read(f.clone(), e), false)),
                 Err(_) => {}
             }
         }
@@ -29042,6 +29051,7 @@ fn run_cycle_agent(
             eprintln!("[cycle] ⚠ {CYCLE_SHRANK_TAG}: {sizes} — 두 번 거절했으므로 비운다(사본 {copy})");
             tell_head(format!("[순환] {role_name} 의 저장 글이 두 번 다 짧아서({sizes}) 그대로 비웠어요. 저장 앞의 글은 여기 있어요: {copy} / Cleared after two short saves; the text before is kept there."));
         }
+        used.extend(own.iter().flat_map(|f| kept(f))); // 비우기를 허용한 근거의 사본은 이 순환이 거두지 않는다
         let _ = std::fs::remove_file(&short_path);
         // 사용자 문안 또는 실경로 기본값을 clear 클로저 전에 한 번만 확정한다.
         let resume_text = resume_text.unwrap_or_else(|| {
@@ -65208,7 +65218,8 @@ mod b360_tests {
         assert!(c1132_kept(&pack).iter().any(|(_, b)| *b == second));
     }
 
-    /// 굵음 7: 크기를 못 읽는 자리 = 보통 순환만 지시 앞에서 멈춘다.
+    /// 굵음 7: 크기를 못 읽는 자리 = 보통 순환만 지시 앞에서 멈춘다. ★1.1.33: 잠깐 못 읽은 것도 다시 맡길 수 있는 84 이고 사용자에게 까닭을 알린다
+    /// (1 이면 같은 통보를 다시 안 받고 알림도 없었다 — 몇 줄 아래의 사본 뜨기가 같은 까닭으로 멈추면 84 였다).
     #[cfg(unix)]
     #[test]
     fn cysr_1132_52_forced_cycle_passes_an_unreadable_file() {
@@ -65222,7 +65233,9 @@ mod b360_tests {
         let plain = c1132_cycle(&pack, &file, &[], true, false, |_, _| {});
         let forced = c1132_cycle(&pack, &file, &["--force-no-verify"], true, false, |_, _| {});
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!((plain.0, plain.2, plain.3), (1, 0, 0), "{}", plain.1);
+        assert_eq!((plain.0, plain.2, plain.3, plain.4.len()), (84, 0, 0, 1), "{}", plain.1);
+        let body = plain.4[0]["body"].as_str().unwrap();
+        assert!(body.contains(file.to_str().unwrap()) && !format!("{body}{}", plain.1).contains("디스크") && !body.contains("저장 공간"), "까닭과 다른 할 일: {body}");
         assert_eq!((forced.2, forced.3), (1, 1), "{}", forced.1);
     }
 
@@ -65379,6 +65392,61 @@ mod b360_tests {
         let (rc, err, _, cleared, _) = c1132_cycle(&pack, &file, &[], true, false, c1132_saves(vec![b'c'; 1300]));
         let kept = c1132_kept(&pack).iter().any(|(_, b)| *b == first);
         assert!(kept && rc == 84 && cleared == 0, "원문 사본 {kept} · 끝 코드 {rc} · 비우기 요청 {cleared}: {err}");
+    }
+
+    /// LIMITS 1: 거듭 거절된 뒤 비우기를 허용한 근거의 사본을 바로 그 순환이 거뒀다(7일 넘음 · 읽기 전용이라 고친 때를 못 바꿈 · 더 큰 딴 사본).
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1133_c_the_copy_that_allowed_the_clear_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let pack = R2cPack::new();
+        let file = pack.dir.join("WORKER_TODO.md");
+        let first = vec![b'a'; 9_000];
+        for text in [vec![b'z'; 12_000], first.clone()] {
+            std::fs::write(&file, text).unwrap();
+            c1132_cycle(&pack, &file, &[], false, false, |_, _| {});
+        }
+        c1132_marker_ages(&pack, 7); // 12,000 은 딴 일감의 글이다
+        let copy = c1132_copy_path(&pack, &first);
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86_400);
+        std::fs::File::options().write(true).open(&copy).unwrap().set_modified(old).unwrap();
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o444)).unwrap();
+        for (size, want) in [(1200, 84), (1300, 84), (1400, 0)] {
+            let (rc, err, _, cleared, _) = c1132_cycle(&pack, &file, &[], true, true, c1132_saves(vec![b'b'; size]));
+            assert!(rc == want && cleared == usize::from(want == 0), "{size}: {rc} {err}");
+        }
+        assert!(std::fs::read(&copy).is_ok_and(|b| b == first), "저장 앞 글의 사본을 비우자마자 거뒀다");
+    }
+
+    /// LIMITS 8: 거두기가 같은 사본을 두 번 읽어, 둘째만 막히면 가장 큰 글을 크기 0 으로 보고 지웠다. 한 번 읽으면 못 읽음(안 건드림)과 온전함뿐이다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1133_c_prune_trusts_a_single_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cycle-prune-once-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let role = "WORKER_TODO.md";
+        let file = dir.join(role).to_string_lossy().into_owned();
+        let put = |text: &str, days: u64| {
+            let p = dir.join(format!("{}.{}.md", cycle_before_stem(role, &file), &sha256_hex(text)[..12]));
+            std::fs::write(&p, text).unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400)).unwrap();
+            p
+        };
+        let (largest, _new) = (put(&"큰 글".repeat(900), 30), put("새 글", 0));
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                for mode in [0o000, 0o600] { let _ = std::fs::set_permissions(&largest, std::fs::Permissions::from_mode(mode)); }
+            });
+            for _ in 0..20_000 {
+                cycle_prune_copies(&dir, role, &file, &Default::default());
+                if !largest.exists() { break; }
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert!(largest.exists(), "읽기가 잠깐 막힌 사이에 가장 큰 사본을 거뒀다");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Area E · S48 (cycle save instruction): UNKNOWN, and the watched save file changes → the save landed; the cycle
@@ -66829,7 +66897,7 @@ mod b360_tests {
         std::fs::write(&fake, format!("#!/bin/sh\n: > '{}'\n", marker.display())).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let sock = format!("/tmp/p1as-{}.s", std::process::id());
-        let run = |argv: Value| {
+        let run_as = |role: &str, argv: Value| {
             let _guard = super::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let out = std::process::Command::new(&exe)
                 .args(["b360_tests::b360_r2c_child", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
@@ -66839,15 +66907,23 @@ mod b360_tests {
                 .env_remove("JAVIS_NO_AUTOSTART")
                 .env_remove("AITERM_NO_AUTOSTART")
                 .envs(w.pack.envs())
+                .env(cys::ENV_ROLE, role)
                 .env("CYS_B360_CLI_ARGS", argv.to_string())
                 .stdin(std::process::Stdio::null())
                 .output()
                 .expect("spawn");
             (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
         };
+        let run = |argv: Value| run_as("worker", argv);
         let (rc, text) = run(json!(["cys", "daemon", "resume-check", "--role", "worker"]));
         assert_eq!(rc, 93, "{text}");
         assert!(!text.contains("autostarting") && !marker.exists(), "읽기 전용 동사가 데몬을 띄웠다:\n{text}");
+        // ★1.1.33(TICKET=cysr1133-c-0101 P12): 검토자 좌석의 일반 명령도 — 샌드박스가 접속을 막을 뿐 데몬은 살아 있다. 띄우면 소켓을 못 여는 데몬이 남는다.
+        for role in ["reviewer", "reviewer-codex"] {
+            let (rc, text) = run_as(role, json!(["cys", "list"]));
+            assert!(rc != 0 && !text.contains("autostarting") && !marker.exists(), "{role} 좌석이 데몬을 띄웠다:\n{text}");
+            assert!(text.contains("검토자 좌석에서는"), "까닭을 말하지 않는다:\n{text}");
+        }
         // 대조군: 일반 명령은 같은 조건에서 자동 기동을 시도한다.
         let (_, text) = run(json!(["cys", "list"]));
         assert!(text.contains("autostarting") || marker.exists(), "감지기가 자동 기동을 못 본다:\n{text}");

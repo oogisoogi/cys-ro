@@ -194,8 +194,8 @@ export function summarizeWsSigs(
   } else if (fresh.length === 0) {
     lines.push(
       lastOkAt === null
-        ? "상태 수집 전 — 이 작업공간의 데몬 응답을 아직 받지 못했습니다(초록으로 그리지 않습니다)"
-        : `상태 미확인 — 데몬 응답 없음(마지막 성공 ${Math.max(0, Math.round((now - lastOkAt) / 1000))}초 전) · 낡은 값은 표시하지 않습니다`,
+        ? "상태 수집 전 — 이 작업공간의 엔진 응답을 아직 받지 못했습니다(초록으로 그리지 않습니다)"
+        : `상태 미확인 — 엔진 응답 없음(마지막 성공 ${Math.max(0, Math.round((now - lastOkAt) / 1000))}초 전) · 낡은 값은 표시하지 않습니다`,
     );
   } else {
     if (dead) lines.push(`❌ 에이전트 종료 확인 ${dead}`);

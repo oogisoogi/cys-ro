@@ -303,5 +303,5 @@ test("T1: 미리보기 거부 사유는 기존 거부 문구 그대로 보인다
   const lines = trashPreviewOnlyLines([], refused, 1_760_000_000);
   expect(lines[0]).toBe(TRASH_PREVIEW_ONLY_NOTE);
   expect(lines).toContain(`• dept-1-x — ${trashRefusalText("recent_may_be_in_use").text}`);
-  expect(lines).toContain("이번에 지우지 않는 것(데몬이 거부했습니다):");
+  expect(lines).toContain("이번에 지우지 않는 것(엔진이 거부했습니다):");
 });

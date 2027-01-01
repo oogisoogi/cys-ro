@@ -643,9 +643,9 @@ export function sourceGrade(source: string): { mark: string; title: string } {
   if (source === "statusline") return { mark: "●", title: "서버 진실 (statusline 보고)" };
   // (TICKET=cysr-usage-two-accounts) 데몬이 사용량 API를 직접 조회한 값 — 서버 진실이되 주기 조회다.
   //   종전엔 이 분기가 없어 아래 폴백에서 「추정(트랜스크립트 tail)」으로 오분류될 자리였다.
-  if (source === "oauth") return { mark: "◆", title: "서버 진실 (사용량 API 직접 조회 · 데몬 주기 조회)" };
+  if (source === "oauth") return { mark: "◆", title: "서버 진실 (사용량 API 직접 조회 · 엔진 주기 조회)" };
   // 데몬 재시작 직후 예열 — 지난 관측의 복원이지 추정이 아니다(나이가 그대로 보인다).
-  if (source === "snapshot") return { mark: "○", title: "이전 관측 복원 (데몬 재시작 전 마지막 값)" };
+  if (source === "snapshot") return { mark: "○", title: "이전 관측 복원 (엔진 재시작 전 마지막 값)" };
   if (!source) return { mark: "?", title: "출처 불명" };
   const heuristic = source.includes("heuristic");
   return {
@@ -666,7 +666,7 @@ export function scopeHeader(r: RateRow, showScope: boolean, masterKey: string | 
   const tag = shortSocketTag(r.socket);
   const who = r.accountLabel ? `${r.agent} · ${r.accountLabel}` : r.agent;
   const text = tag ? `${who} · ${tag}` : who;
-  const title = `이 아래 값은 ${who}${tag ? ` (데몬 ${tag})` : ""} 계정의 한도 소진율이다 — 다른 계정과 섞지 않는다.`;
+  const title = `이 아래 값은 ${who}${tag ? ` (부서 ${tag})` : ""} 계정의 한도 소진율이다 — 다른 계정과 섞지 않는다.`;
   const master = showScope && masterKey !== null && rateAcctKey(r) === masterKey;
   return { text, title: master ? `${MASTER_ACCT_NOTE}\n${title}` : title, master };
 }

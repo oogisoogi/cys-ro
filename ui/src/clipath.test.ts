@@ -826,7 +826,7 @@ describe("installResultToast — 등급 분리(installed 만 성공)", () => {
   it("★(G14) cysd 그림자 경고 하나만 있어도 성공 등급이 아니다(adv9 계열이 ✅ 안에 숨지 않는다)", () => {
     const cysdWarn =
       "cysd 확인 결과: 로그인 셸(zsh) PATH 앞쪽의 다른 cysd가 우선합니다: /opt/homebrew/bin/cysd. " +
-      "/usr/local/bin/cysd가 아니라 그쪽이 실행되므로 데몬 버전이 어긋날 수 있습니다.";
+      "/usr/local/bin/cysd가 아니라 그쪽이 실행되므로 엔진 버전이 어긋날 수 있습니다.";
     const t = installResultToast(installReport({ warnings: [cysdWarn] }));
     expect(t.category).toBe("watchdog");
     expect(t.body).toContain(cysdWarn); // 등급만 내리고 문장은 한 글자도 줄이지 않는다

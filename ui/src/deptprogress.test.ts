@@ -11,7 +11,7 @@
 //   · 순수 모듈 불변식: 최상위 부수효과 0 · 문서/창/저장소 낱말 0 · 구형 WKWebView 비호환 문법 0.
 //   · ★성찰 2회차 R2F-UI(A2 B-1 · A3 M1): 팀원 안내는 **설치 여부에 기대지 않는다** — 편성 도구는 설치된 프로그램(claude·agy·codex)의 역할만 띄우므로(미설치 역할은 건너뛰어 정상 종결 partial·pending-cli)
 //     「부서장·CSO·워커·리뷰어가 차례로 켜집니다」 를 조건 없이 말하면 거짓이다. 켜는 중 문구는 '설치된 프로그램의 자리' 로 조건을 달고 · 모든 문구의 자리 수는 붙은 의무 역할 수이며(「지금 N자리」 — 탭의 칸 수 — 는 없다) ·
-//     15분 상한(「15분 경과」)은 경고가 아닌 일반 알림이고 · 좌석 목록을 못 받는 팀은 「팀 데몬이 응답하지 않습니다」(경고)로 따로 말한다.
+//     15분 상한(「15분 경과」)은 경고가 아닌 일반 알림이고 · 좌석 목록을 못 받는 팀은 「팀 엔진이 응답하지 않습니다」(경고)로 따로 말한다.
 //   · ★후속(정체 판정 · A2 B-1 최소 수정안 2): 부서장 자리가 붙어 있고(M ≥ 1) M < 3(의무 역할 수 · 1.1.8 DS-1) 인데 붙은 수가 3분(DEPT_FORMATION_STALL_SECS = 180) 동안 늘지 않으면 「팀원 켜기 — 자리가 더 붙지 않습니다」(일반 알림) —
 //     순수 판정(deptFormationStalled)은 경계(179.999초 아직 · 180초부터)·자리 수 조건(0 과 3 은 아님)·모르는 입력(false)을, 문구는 「3분」 이 상수에서 파생되는 것을 이 파일이 지킨다(점검 배선은 deptprogresswiring.test.ts).
 //   · ★후속(정체 판정 — A2 B-1 최소 수정안 2): claude 만 깐 PC 는 3자리에서 더 늘지 않는데 「켜는 중」 이 15분까지 갱신됐다. 부서장 자리가 붙어 있고(M ≥ 1) 셋이 안 됐고(M < 3 · 1.1.8 DS-1 이전 원작자 5석 기준은 M < 5) 붙은 수가 180초 이상 늘지 않으면
@@ -57,10 +57,10 @@ const NORMAL = (elapsed: string): string => `팀을 만드는 중입니다 — �
 const SLOW = (elapsed: string): string => `평소보다 오래 걸리고 있습니다 — 그대로 기다려 주세요(중간에 닫으면 만들던 팀이 정리됩니다) · 경과 ${elapsed}`;
 const STAGES: [string, string][] = [
   ["reserve", "팀 번호를 잡는 중"],
-  ["probe", "이미 켜진 데몬이 있는지 확인하는 중(보통 10~30초 · 느린 컴퓨터는 더 걸립니다)"],
-  ["spawn", "데몬을 켜는 중"],
-  ["wait", "데몬이 팩을 설치하는 중(파일 수백 개)"],
-  ["up", "데몬이 켜졌습니다 — 설정을 심는 중"],
+  ["probe", "이미 켜진 엔진이 있는지 확인하는 중(보통 10~30초 · 느린 컴퓨터는 더 걸립니다)"],
+  ["spawn", "엔진을 켜는 중"],
+  ["wait", "엔진이 팩을 설치하는 중(파일 수백 개)"],
+  ["up", "엔진이 켜졌습니다 — 설정을 심는 중"],
   ["seat", "부서장 자리를 여는 중"],
   ["done", "마무리하는 중"],
 ];
@@ -108,7 +108,7 @@ describe("deptStageLabel — 키 7종 + 모르는 키", () => {
     expect(deptStageLabel(undefined)).toBeNull();
   });
   it("★S4 M1 · W11 5차·9차: 사전 검사 문구는 「보통 10~30초 · 느린 컴퓨터는 더 걸립니다」 — 실측이 맥 12.8초·윈도우 11 러너 27.4·28.4·31.9초라 한 숫자('최대 12초'·'약 12초')로도 닫힌 범위(「10~30초」 — 9차 런에서 31.9초로 넘었다)로도 약속하지 않는다 · 어느 단계 문구에도 '최대'가 없다", () => {
-    expect(deptStageLabel("probe")).toBe("이미 켜진 데몬이 있는지 확인하는 중(보통 10~30초 · 느린 컴퓨터는 더 걸립니다)");
+    expect(deptStageLabel("probe")).toBe("이미 켜진 엔진이 있는지 확인하는 중(보통 10~30초 · 느린 컴퓨터는 더 걸립니다)");
     expect(deptStageLabel("probe")).not.toContain("(10~30초)"); // 닫힌 범위로 되돌리면 붉다 — 윈도우 11 러너 실측 31.9초(W11 런 37251762864)
     expect(deptStageLabel("probe")).not.toContain("12초");
     for (const [key] of STAGES) expect({ 키: key, 최대: (deptStageLabel(key) ?? "").includes("최대") }).toEqual({ 키: key, 최대: false });
@@ -370,8 +370,8 @@ describe("deptFormationText — 5상태(booting · seated · check · silent · 
     // 경과는 제목이 '15분' 으로 말하고 본문에는 따로 싣지 않는다 — 상태가 check 이면 경과 입력과 무관하게 같은 문구
     expect(deptFormationText({ seats: 3, elapsedSec: 5000, state: "check" })).toEqual(deptFormationText({ seats: 3, elapsedSec: 900, state: "check" }));
   });
-  it("★silent(좌석 목록을 못 받는 채 15분 상한) — 제목 「팀 데몬이 응답하지 않습니다 — 확인 필요」 · 본문 「좌석 목록을 받지 못했습니다 — Control Center 에서 팀 상태를 확인하세요 · 경과 T」", () => {
-    expect(deptFormationText({ seats: 0, elapsedSec: 900, state: "silent" })).toEqual({ title: "팀 데몬이 응답하지 않습니다 — 확인 필요", body: SILENT("15분") });
+  it("★silent(좌석 목록을 못 받는 채 15분 상한) — 제목 「팀 엔진이 응답하지 않습니다 — 확인 필요」 · 본문 「좌석 목록을 받지 못했습니다 — Control Center 에서 팀 상태를 확인하세요 · 경과 T」", () => {
+    expect(deptFormationText({ seats: 0, elapsedSec: 900, state: "silent" })).toEqual({ title: "팀 엔진이 응답하지 않습니다 — 확인 필요", body: SILENT("15분") });
     expect(deptFormationText({ seats: 4, elapsedSec: 1000, state: "silent" }).body).toBe(SILENT("16분")); // 자리 수는 말하지 않는다 — 목록을 못 받았다
     expect(deptFormationText({ seats: 4, elapsedSec: 1000, state: "silent" }).body.includes("자리")).toBe(false);
   });

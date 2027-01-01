@@ -282,7 +282,7 @@ describe("master 계정 키와 서명 (TICKET=cysr-master-account-badge-1212)", 
         const who = accountLabel ? `claude · ${accountLabel}` : "claude";
         expect(scopeHeader({ ...rates[0], socket, accountLabel }, true, null)).toEqual({
           text: tag ? `${who} · ${tag}` : who,
-          title: `이 아래 값은 ${who}${tag ? ` (데몬 ${tag})` : ""} 계정의 한도 소진율이다 — 다른 계정과 섞지 않는다.`, master: false,
+          title: `이 아래 값은 ${who}${tag ? ` (부서 ${tag})` : ""} 계정의 한도 소진율이다 — 다른 계정과 섞지 않는다.`, master: false,
         });
       }
     }

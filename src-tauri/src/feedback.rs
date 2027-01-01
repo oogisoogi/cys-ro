@@ -435,7 +435,8 @@ pub trait Transport {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     Sent { id: String, dropped: Vec<(String, String)> },
-    Retry { error: String },
+    /// `id` = 글은 이미 접수됐다(첨부만 남음).
+    Retry { error: String, id: Option<String> },
     Rejected { error: String },
     Expired,
     Missing,
@@ -455,7 +456,7 @@ fn schedule_retry(dir: &Path, meta: &mut Meta, now: u64, error: String) -> Outco
     meta.next_at = now + backoff_secs(meta.attempts - 1);
     meta.last_error = Some(error.clone());
     let _ = write_meta(dir, meta);
-    Outcome::Retry { error }
+    Outcome::Retry { error, id: meta.server_id.clone() }
 }
 
 /// 보낼 건 한 폴더를 끝까지(또는 다음 재시도까지) 진행한다. 끝나면 폴더를 지운다.
@@ -534,9 +535,10 @@ pub fn process(dir: &Path, t: &dyn Transport, base: &str, app_version: &str, now
     Outcome::Sent { id: server_id, dropped }
 }
 
-/// 보관함 전체를 한 번 훑는다: 때가 된 건은 보내고, 오래된 초안은 지운다.
+/// 보관함 전체를 한 번 훑는다: 때가 된 건은 보내고, 오래된 초안은 지운다. `lost_files` = 이번에 포기한 첨부의 이름(화면이 한 번 알린다).
 pub fn flush(outbox: &Path, t: &dyn Transport, base: &str, app_version: &str, now: u64) -> Value {
     let (mut sent, mut pending, mut dropped) = (0, 0, 0);
+    let mut lost: Vec<String> = Vec::new();
     let Ok(rd) = std::fs::read_dir(outbox) else {
         return json!({ "sent": 0, "pending": 0, "dropped": 0 });
     };
@@ -564,7 +566,10 @@ pub fn flush(outbox: &Path, t: &dyn Transport, base: &str, app_version: &str, no
             continue;
         }
         match process(&dir, t, base, app_version, now) {
-            Outcome::Sent { .. } => sent += 1,
+            Outcome::Sent { dropped, .. } => {
+                sent += 1;
+                lost.extend(dropped.into_iter().map(|(name, _)| name));
+            }
             Outcome::Retry { .. } => pending += 1,
             Outcome::Rejected { .. } | Outcome::Expired => {
                 let _ = std::fs::remove_dir_all(&dir);
@@ -573,7 +578,7 @@ pub fn flush(outbox: &Path, t: &dyn Transport, base: &str, app_version: &str, no
             Outcome::Missing => {}
         }
     }
-    json!({ "sent": sent, "pending": pending, "dropped": dropped })
+    json!({ "sent": sent, "pending": pending, "dropped": dropped, "lost_files": lost })
 }
 
 // ---------- curl ----------
@@ -798,7 +803,7 @@ pub async fn feedback_submit(
                 "state": "sent", "id": id,
                 "dropped": dropped.iter().map(|(n, e)| json!({ "name": n, "error": e })).collect::<Vec<_>>(),
             }),
-            Outcome::Retry { error } => json!({ "state": "queued", "error": error }),
+            Outcome::Retry { error, id } => json!({ "state": "queued", "error": error, "id": id }),
             Outcome::Rejected { error } => {
                 // 사용자가 고쳐 다시 보낼 수 있게 초안(첨부)은 남기고 「보낼 건」 표시만 걷는다.
                 let _ = std::fs::remove_file(dir.join("meta.json"));
@@ -1029,6 +1034,26 @@ mod tests {
             Outcome::Sent { dropped, .. } => assert_eq!(dropped[0].1, "upload_window_closed"),
             o => panic!("{o:?}"),
         }
+        let _ = std::fs::remove_dir_all(&ob);
+    }
+
+    /// TICKET=cysr1133-c-0101 P11: 글은 접수됐는데 첨부만 막히면 「못 보냈다」 고 했고, 60분 뒤 그 첨부를 말없이 버렸다.
+    #[test]
+    fn cysr_1133_c_text_sent_but_files_stuck_is_told_and_the_lost_file_is_named_once() {
+        let ob = tmp_outbox("stuck");
+        let dir = sealed(&ob, 1);
+        let fake = Fake::new(vec![resp(201, ACCEPT), resp(503, "")]);
+        let first = process(&dir, &fake, "https://h", "v", 1_000);
+        assert!(matches!(first, Outcome::Retry { .. }) && format!("{first:?}").contains("fb_1"), "글이 간 것을 창이 알 수 없다: {first:?}");
+        let fake = Fake::new(vec![]);
+        let late = 1_000 + UPLOAD_WINDOW_SECS;
+        let v = flush(&ob, &fake, "https://h", "v", late);
+        assert_eq!((&v["sent"], &v["lost_files"]), (&json!(1), &json!(["사진 0.JPG"])), "{v}");
+        assert_eq!(flush(&ob, &fake, "https://h", "v", late + 600)["lost_files"], json!([]), "같은 알림이 또 뜬다");
+        // 글도 못 간 건은 번호가 없다 = 앞의 말 그대로.
+        let dir = sealed(&ob, 1);
+        let net = HttpResp { status: None, body: String::new(), err: Some("network".into()) };
+        assert!(!format!("{:?}", process(&dir, &Fake::new(vec![net]), "https://h", "v", 1_000)).contains("fb_"));
         let _ = std::fs::remove_dir_all(&ob);
     }
 

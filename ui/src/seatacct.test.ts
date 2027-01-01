@@ -110,8 +110,8 @@ describe("부서 카드 — 노드별 계정 묶음", () => {
     expect(u.unknown).toBe(true);
     expect(u.roles).toEqual(["cso", "worker", "worker-2"]);
     expect(u.title).toContain("로그아웃");
-    expect(u.title).toContain("구버전 데몬");
-    expect(u.title).toContain("데몬 응답이 끊겨");
+    expect(u.title).toContain("옛 판 엔진이라");
+    expect(u.title).toContain("엔진 응답이 끊겨");
     // 폴더 이름(.claude-2 → claude-2)으로 짐작한 라벨이 나오지 않는다
     expect(wsAccountLineText(g).includes("claude-2")).toBe(false);
   });

@@ -141,5 +141,5 @@ export type DrainUnreachable = {
 export function drainVerifyUnresponsiveLines(unreachable: DrainUnreachable[] | undefined): string[] {
   return (unreachable ?? [])
     .filter((u) => u.kind === "unresponsive")
-    .map((u) => `• ${u.department || u.dept}: 데몬 응답 없음(연결은 됐으나 무응답) — 그 안의 노드는 저장 신호를 받지 못했습니다`);
+    .map((u) => `• ${u.department || u.dept}: 엔진 응답 없음 — 이 부서의 작업 창에는 저장하라는 말이 닿지 않았습니다`);
 }

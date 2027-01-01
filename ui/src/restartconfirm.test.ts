@@ -101,7 +101,7 @@ describe("↻ 재시작 단추 — 진입 확인 1회", () => {
     const { fns, calls } = setup(false);
     await fns.manualRestartAllDaemons();
     expect(calls[0].args).toEqual([
-      "데몬을 다시 시작할까요?",
+      "엔진을 다시 시작할까요?",
       "일하던 자리들이 잠깐 멈췄다가 대화 기억과 함께 다시 켜집니다.",
       "다시 시작",
       "취소",
@@ -118,7 +118,7 @@ describe("↻ 재시작 단추 — 진입 확인 1회", () => {
     const { fns, calls } = setup(false, { working: [{ no: "57", name: "master" }, { no: "58", name: "worker1" }] });
     await fns.manualRestartAllDaemons();
     expect(calls[0].args).toEqual([
-      "데몬을 다시 시작할까요?",
+      "엔진을 다시 시작할까요?",
       "일하던 자리들이 잠깐 멈췄다가 대화 기억과 함께 다시 켜집니다.\n지금 작업 중 2자리(57 master · 58 worker1)가 잠깐 멈춥니다.",
       "다시 시작",
       "취소",

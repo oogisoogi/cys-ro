@@ -71,7 +71,7 @@ const MSG_SHOW = 120; // 접근 문구에 싣는 프로그램 메시지 길이(�
 const FAMILIES: readonly string[] = ["claude", "codex", "gemini"];
 const MAX_TEXT = 200; // 사유·세대 문자열 상한(IPC 데이터라 전부 의심한다)
 
-const MISSING: ActivityUnknown = { kind: "unknown", reason: "활동 정보 없음(구버전 데몬)", malformed: false };
+const MISSING: ActivityUnknown = { kind: "unknown", reason: "활동 정보 없음(옛 판 엔진)", malformed: false };
 const MALFORMED: ActivityUnknown = { kind: "unknown", reason: "활동 정보 형식 오류", malformed: true };
 
 const isAge = (v: unknown): v is number | null => v === null || (typeof v === "number" && Number.isFinite(v) && v >= 0);

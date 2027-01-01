@@ -235,20 +235,20 @@ describe("패널 모델 — 정직한 공백", () => {
     expect(m.others.every((o) => o.unobserved && o.dim && o.text.startsWith("관측 전"))).toBe(true);
     expect(m.message).toContain("아직 관측된 사용량 없음");
   });
-  it("3회 연속 실패면 값은 유지하고 '데몬 응답 없음 — HH:MM 기준 값'", () => {
+  it("3회 연속 실패면 값은 유지하고 '엔진 응답 없음 — HH:MM 기준 값'", () => {
     const a = acct({ rate: [win("5h", 40)] });
     const m = buildUsageBarModel([a], NOW, { everOk: true, failStreak: 3, okAtSec: NOW - 120 }, noRedact);
     expect(m.primary).not.toBeNull();
     const d = new Date((NOW - 120) * 1000);
     const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-    expect(m.footer).toContain("데몬 응답 없음");
+    expect(m.footer).toContain("엔진 응답 없음");
     expect(m.footer).toContain(hhmm);
     expect(buildUsageBarModel([a], NOW, { everOk: true, failStreak: 2, okAtSec: NOW }, noRedact).footer).toBe("");
   });
   it("한 번도 성공 못 하고 3회 실패 → 값 없이 응답 없음", () => {
     const m = buildUsageBarModel([], NOW, { everOk: false, failStreak: 3, okAtSec: null }, noRedact);
     expect(m.primary).toBeNull();
-    expect(m.footer).toContain("데몬 응답 없음");
+    expect(m.footer).toContain("엔진 응답 없음");
   });
   it("헤드라인 = 주 계정 5h·7d 요약 · codex 5h 누락은 '—'", () => {
     const a = acct({ rate: [win("5h", 78), win("7d", 31)] });
@@ -296,6 +296,9 @@ describe("패널 모델 — 정직한 공백", () => {
     expect(profileTail("/Users/runner/.claude-4")).toBe(".claude-4");
     expect(profileTail(".claude-1")).toBe(".claude-1");
     expect(profileTail("")).toBe("");
+    expect(profileTail("/Users/runner/.claude-kim@example.com")).toBe(".claude-…");
+    expect(profileTail("D:\\acct\\kim@example.com")).toBe("…");
+    expect(profileTail("C:\\Users\\runner\\.cys\\claude-kim@example.com")).toBe(".cys/claude-…");
   });
   it("툴팁은 집계 범위를 정직하게 적는다(0.14.42 RC4-b: 외부 터미널 Claude 세션도 모인다 · 표시용 · 한계)", () => {
     const a = acct({ rate: [win("5h", 5)] });
@@ -518,11 +521,19 @@ describe("0.14.43 라벨 규칙 표 — 별명 > 현재 로그인 폴더 > (구�
     ["current_profiles 원소가 전부 쓸 수 없는 값이면 빈 배열과 같다(이전 로그인)", { current_profiles: [1, null, ""] as unknown as string[] }, "Claude (이전 로그인)"],
     ["current 에 폴더 라벨을 못 만드는 경로뿐이어도 claude 는 '이전 로그인'(티켓 문면: 폴더 라벨을 하나도 못 만들면)", { current_profiles: ["/weird/place"] }, "Claude (이전 로그인)"],
     ["별명은 '이전 로그인' 라벨보다 먼저", { alias: "예비", current_profiles: [] }, "예비"],
+    // TICKET=cysr1133-c-0101 P9: 사람이 별명이나 폴더 이름에 이메일을 적었으면 가림을 켜도 그대로 보였다.
+    ["별명이 이메일이면 쓰지 않는다 → 폴더", { alias: "kim@example.com", current_profiles: [".claude-2"] }, "claude-2"],
+    ["24자에서 잘려 도메인이 없어진 이메일 별명도", { alias: "a-very-long-name@example.com", current_profiles: [".claude-2"] }, "claude-2"],
+    ["폴더 이름이 이메일이면 그 부분만 접는다", { current_profiles: ["/Users/x/.claude-kim-a@example.com"] }, "claude-…"],
+    ["부서 폴더 이름이 이메일이어도", { current_profiles: ["/Users/x/.cys/claude-kim@example.com"] }, "부서 …"],
   ];
   for (const [name, over, want] of rows)
     it(name, () => {
       expect(accountShortLabel(acct({ account_id: "lbl", ...over }))).toBe(want);
     });
+  it("골뱅이로 시작하는 보통 별명은 이메일이 아니다 → 그대로", () => {
+    expect(accountShortLabel(acct({ alias: "@집" }))).toBe("@집");
+  });
   it("어떤 행에서도 이메일(label 필드)은 라벨이 되지 않는다(오너 정책 — 화면 공유 노출 방지)", () => {
     for (const [, over] of rows) expect(accountShortLabel(acct({ ...over, label: "leak@example.com" })).includes("@")).toBe(false);
   });

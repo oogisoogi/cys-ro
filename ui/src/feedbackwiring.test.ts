@@ -16,6 +16,10 @@ const guardSrc = read("./modalguard.ts");
 const mainRs = read("../../src-tauri/src/main.rs");
 const fbRs = read("../../src-tauri/src/feedback.rs");
 
+it("★1.1.33 P11: 글이 접수된 번호가 창까지 간다(화면과 process 의 시험은 이 한 줄이 빠져도 초록이다)", () => {
+  expect(fbRs).toContain('Outcome::Retry { error, id } => json!({ "state": "queued", "error": error, "id": id })');
+});
+
 /** 주석을 걷어낸 코드 본문(wswiring 과 같은 규칙) — 설명문이 핀을 속이지 못하게. */
 const stripComments = (s: string): string =>
   s

@@ -16,7 +16,7 @@
 //     닫힌 탭은 거둔다 · **× 로 닫은 안내만** 주기 갱신으로 되살리지 않는다(수명 만료는 닫음이 아니다 — S4 m3) · 새 팀 표지(createdAt)는 이 호출이 데몬을 띄웠을 때만(S4 m4) · 표시 전용(어떤 명령도 보내지 않는다).
 //   · Tauri 계약: invoke 인자 progressId ↔ allocate_dept_daemon 의 progress_id · 이벤트 'dept-create-progress' `{id, stage}`.
 //   · ★성찰 2회차 R2F-UI(A2 B-1 · A3 M1 · n1 · n13): 팀원 안내의 문구·자리 수는 **설치 여부에 기대지 않는다**(붙은 의무 역할 수 · 「15분 경과」 는 일반 알림) · 그 팀 좌석 목록을 연속으로 60초 넘게 못 받으면 갱신을 멈추고
-//     15분 상한에서 「팀 데몬이 응답하지 않습니다」 를 한 번 알린다 · 삭제 중·종료 실패 탭은 점검하지 않는다 · '새로 만든 팀' 판정은 **응답의 spawned**(백엔드가 표지를 읽는 자리에서 기억)가 1순위다.
+//     15분 상한에서 「팀 엔진이 응답하지 않습니다」 를 한 번 알린다 · 삭제 중·종료 실패 탭은 점검하지 않는다 · '새로 만든 팀' 판정은 **응답의 spawned**(백엔드가 표지를 읽는 자리에서 기억)가 1순위다.
 //     종전 검체 가운데 옛 문구·옛 자리 수(탭의 칸 수)·옛 상한 동작(목록이 없으면 침묵)을 박은 것은 새 문안·새 동작으로 고쳤다 — 고친 검체의 이름과 사유는 각 검체 위의 주석과 WORKLOG 에 있다.
 //   · ★후속(정체 판정): 부서장 자리가 붙어 있고(붙은 의무 역할 M ≥ 1) M < 5 인데 붙은 수가 3분(DEPT_FORMATION_STALL_SECS) 넘게 늘지 않으면 — 목록을 받은 틱에 한 번 「자리가 더 붙지 않습니다」(일반 알림 · × 로 닫았어도) 를 알리고
 //     「켜는 중」 갱신을 접는다. 셋이 모두 붙으면 「모두 붙었습니다」 한 번으로 끝 · 15분 상한에는 추가 알림 없이 끝 · 기준 시각은 처음 목록을 받은 틱과 늘어난 틱에서만 선다 · 새 타이머·새 RPC 0.
@@ -310,9 +310,9 @@ describe("main.ts 소스 핀 — 이벤트·점검 배선(새 setInterval 0 · �
     expect(CODE.split("setInterval(refreshPaneTitles, 3000);").length - 1).toBe(1); // 기존 3초 틱은 그대로 하나
     // ★총수 핀: v0.14.42 기준 main.ts 의 `setInterval(` 은 9곳이었고, 이 티켓이 더한 것은 renderDeptPending 의 엘리먼트 수명 타이머 1곳(= 10)뿐이다.
     //   다른 티켓이 합법적으로 타이머를 더하면 이 수를 올리면서 사유를 남긴다 — 팀원 부팅 안내용 새 타이머가 슬쩍 들어오는 길을 막는 핀이다.
-    // (1.1.8 병합) 우리 판 main.ts 는 피드백 2단계 보관함 재시도 타이머(setInterval(() => void invoke("feedback_flush")…) 1곳이 더 있다(우리 cys-feedback-menu) — 10 → 11.
+    // (1.1.8 병합) 우리 판 main.ts 는 피드백 2단계 보관함 재시도 타이머(1.1.33 부터 버린 첨부를 알리는 flushFeedback 을 부른다) 1곳이 더 있다(우리 cys-feedback-menu) — 10 → 11.
     //   팀원 부팅 안내용 타이머가 아니다(아래 정규식 핀이 그것을 따로 막는다).
-    expect(CODE.includes('setInterval(() => void invoke("feedback_flush").catch(() => {}), FEEDBACK_FLUSH_MS);')).toBe(true);
+    expect(CODE.includes("setInterval(() => void flushFeedback(), FEEDBACK_FLUSH_MS);")).toBe(true);
     // (1.1.8 U4 · 설계 §5-2) 앱 업데이트 6시간 확인 타이머(setInterval(() => updateCheckIfStale(…))를 경로와 함께 지웠다 — 11 → 10.
     // (1.1.8 U4 2판 · codex 1R ②) 📌18 고정 안내 저율 폴링 setInterval(() => void refreshSeatsBlockedNote(), SEATS_NOTE_POLL_MS) 1곳 — 10 → 11.
     expect(CODE.includes("setInterval(() => void refreshSeatsBlockedNote(), SEATS_NOTE_POLL_MS);")).toBe(true);
@@ -1025,10 +1025,10 @@ describe("renderDeptPending — 실제 본문 실행(문구·타이머 수명·�
     expect(after.stage === before.stage).toBe(true);
     expect(after.spin === before.spin).toBe(true);
     expect(doc.created).toBe(created); // 새 DOM 노드 0
-    expect(after.stage.textContent).toBe("지금: 데몬이 팩을 설치하는 중(파일 수백 개)");
+    expect(after.stage.textContent).toBe("지금: 엔진이 팩을 설치하는 중(파일 수백 개)");
     ws.pendingStage = "up";
     (paint as () => void)();
-    expect(after.stage.textContent).toBe("지금: 데몬이 켜졌습니다 — 설정을 심는 중");
+    expect(after.stage.textContent).toBe("지금: 엔진이 켜졌습니다 — 설정을 심는 중");
   });
   it("모르는 단계 키·HTML 모양 값은 단계 줄을 비운다(라벨 표에 없는 값은 그리지 않는다)", () => {
     const ws: Record<string, unknown> = { id: 7, name: "…", tree: null, pending: true, pendingSince: 1_000_000 };
@@ -1448,8 +1448,8 @@ describe("팀원 부팅 안내 — 실제 본문 실행(showDeptFormation · che
       expect(calls[calls.length - 1].name).toBe("팀 자리가 모두 붙었습니다");
     });
     // ★R2F-UI(A3 M1 (b)): 이름·상한 구간을 고쳤다 — 종전은 「상한을 넘겨도 목록이 없으면 말하지 않는다 · 접지도 않는다」 였다. 목록을 못 받는 채 15분 상한에 닿은 팀(팀 데몬이 죽었거나 멈춤)에는 가장
-    //   '확인 필요' 가 필요한데 알림이 없었다 — 이제 최근 60초 안에 받은 목록이 없으면 「팀 데몬이 응답하지 않습니다」 를 **한 번** 알린다(접지는 않는다: 목록이 다시 오면 그때 판정한다). 상한 전(60초 공백 이후)에는 갱신만 멈추고 말하지 않는다.
-    it("★목록을 못 받은 틱(그 소켓의 항목이 없음 · 응답이 배열이 아님 · 인자 없음)은 판정을 건너뛴다 — 셋이 모두 붙어 있어도 완료로 치지 않는다 · 상한 전에는 말하지 않고 · 상한에서는 「팀 데몬이 응답하지 않습니다」 한 번 · 다음에 받은 틱에 판정한다", () => {
+    //   '확인 필요' 가 필요한데 알림이 없었다 — 이제 최근 60초 안에 받은 목록이 없으면 「팀 엔진이 응답하지 않습니다」 를 **한 번** 알린다(접지는 않는다: 목록이 다시 오면 그때 판정한다). 상한 전(60초 공백 이후)에는 갱신만 멈추고 말하지 않는다.
+    it("★목록을 못 받은 틱(그 소켓의 항목이 없음 · 응답이 배열이 아님 · 인자 없음)은 판정을 건너뛴다 — 셋이 모두 붙어 있어도 완료로 치지 않는다 · 상한 전에는 말하지 않고 · 상한에서는 「팀 엔진이 응답하지 않습니다」 한 번 · 다음에 받은 틱에 판정한다", () => {
       const { fns, calls, clock, newTeam } = setup();
       const ws = newTeam(1, SOCK);
       fns.showDeptFormation(ws, "booting");
@@ -1459,13 +1459,13 @@ describe("팀원 부팅 안내 — 실제 본문 실행(showDeptFormation · che
         expect(ws.formationDone).toBeUndefined();
         expect(calls.every((c) => c.name === "팀원을 켜는 중")).toBe(true);
       }
-      // 상한(15분)을 넘겼고 목록을 최근 60초 안에 받은 적이 없다 — 「팀 데몬이 응답하지 않습니다」 를 한 번(접지는 않는다: 다음 틱에 다시 판정한다)
+      // 상한(15분)을 넘겼고 목록을 최근 60초 안에 받은 적이 없다 — 「팀 엔진이 응답하지 않습니다」 를 한 번(접지는 않는다: 다음 틱에 다시 판정한다)
       clock.now = T0 + 1_000_000;
       const n = calls.length;
       fns.checkDeptFormationNotices(new Map());
       fns.checkDeptFormationNotices(undefined);
       expect(calls.length).toBe(n + 1); // 한 번뿐 — 두 번째 점검은 말이 없다
-      expect(calls[calls.length - 1].name).toBe("팀 데몬이 응답하지 않습니다 — 확인 필요");
+      expect(calls[calls.length - 1].name).toBe("팀 엔진이 응답하지 않습니다 — 확인 필요");
       expect(ws.formationDone).toBeUndefined();
       // 목록을 받은 틱 — 그제서야 판정한다(여기서는 셋 모두 → 완료)
       fns.checkDeptFormationNotices(tickOf([[SOCK, seatsOf(3)]]));
@@ -1594,7 +1594,7 @@ describe("팀원 부팅 안내 — 실제 본문 실행(showDeptFormation · che
       expect(calls.length).toBe(n + 1);
     });
 
-    it("★15분 상한인데 최근 60초 안에 받은 목록이 없으면 「팀 데몬이 응답하지 않습니다 — 확인 필요」(경고 등급)를 **한 번** — 본문 「좌석 목록을 받지 못했습니다 — Control Center 에서 팀 상태를 확인하세요 · 경과 T」 · 접지 않는다 · 목록이 다시 오면 그때 판정한다", () => {
+    it("★15분 상한인데 최근 60초 안에 받은 목록이 없으면 「팀 엔진이 응답하지 않습니다 — 확인 필요」(경고 등급)를 **한 번** — 본문 「좌석 목록을 받지 못했습니다 — Control Center 에서 팀 상태를 확인하세요 · 경과 T」 · 접지 않는다 · 목록이 다시 오면 그때 판정한다", () => {
       const { fns, calls, clock, newTeam } = setup();
       const ws = newTeam(1, SOCK);
       fns.showDeptFormation(ws, "booting");
@@ -1607,7 +1607,7 @@ describe("팀원 부팅 안내 — 실제 본문 실행(showDeptFormation · che
       expect(calls[1]).toEqual({
         id: "dept-formation:/s/1.sock",
         category: "watchdog",
-        name: "팀 데몬이 응답하지 않습니다 — 확인 필요",
+        name: "팀 엔진이 응답하지 않습니다 — 확인 필요",
         detail: "좌석 목록을 받지 못했습니다 — Control Center 에서 팀 상태를 확인하세요 · 경과 15분",
         at: T0 + 900_000,
       });
@@ -1644,7 +1644,7 @@ describe("팀원 부팅 안내 — 실제 본문 실행(showDeptFormation · che
       fns.checkDeptFormationNotices(tickOf([[SOCK, seatsOf(2)]]));
       expect(calls[calls.length - 1].name).toBe("팀원 켜기 — 15분이 지났어요");
       expect(calls[calls.length - 1].detail).toBe(CHECK(2));
-      expect(calls.some((c) => c.name.startsWith("팀 데몬이 응답하지 않습니다"))).toBe(false);
+      expect(calls.some((c) => c.name.startsWith("팀 엔진이 응답하지 않습니다"))).toBe(false);
     });
 
     it("★삭제 중(deleting)·종료 실패(stopFailed) 탭은 점검하지 않는다 — 셋이 모두 붙어 있어도·15분 상한에도·목록이 없어도 아무것도 하지 않는다(종료 실패로 남은 탭에 '켜는 중' 이 계속 뜨던 것)", () => {
@@ -1658,7 +1658,7 @@ describe("팀원 부팅 안내 — 실제 본문 실행(showDeptFormation · che
           [10, tickOf([[SOCK, seatsOf(3)]])], // 셋이 모두 붙었다 — 완료 안내를 내지 않는다
           [120, undefined], // 목록 없음(60초 공백) — 아무 말도 없다
           [900, tickOf([[SOCK, seatsOf(2)]])], // 15분 상한 — 「15분 경과」 도 없다
-          [1500, new Map<string, string[] | null>()], // 상한 + 목록 없음 — 「팀 데몬이 응답하지 않습니다」 도 없다
+          [1500, new Map<string, string[] | null>()], // 상한 + 목록 없음 — 「팀 엔진이 응답하지 않습니다」 도 없다
         ] as [number, Map<string, string[] | null> | undefined][]) {
           clock.now = T0 + t * 1000;
           fns.checkDeptFormationNotices(tick);
@@ -1928,7 +1928,7 @@ describe("팀원 부팅 안내 — 실제 본문 실행(showDeptFormation · che
       expect(stickyToasts.has(idOf(SOCK))).toBe(true);
     });
 
-    it("정체 알림 뒤 목록이 끊겨 15분에 닿으면 「팀 데몬이 응답하지 않습니다」 는 종전대로 난다(정체와 독립) · 그 뒤 목록이 돌아와도 「15분 경과」 는 없다", () => {
+    it("정체 알림 뒤 목록이 끊겨 15분에 닿으면 「팀 엔진이 응답하지 않습니다」 는 종전대로 난다(정체와 독립) · 그 뒤 목록이 돌아와도 「15분 경과」 는 없다", () => {
       const { fns, calls, clock, ws } = stuckAt();
       clock.now = T0 + 280_000;
       fns.checkDeptFormationNotices(tickOf([[SOCK, seatsOf(2)]]));
@@ -1936,7 +1936,7 @@ describe("팀원 부팅 안내 — 실제 본문 실행(showDeptFormation · che
       // 데몬이 멈췄다 — 이후 목록 없음. 상한(900초)에서 마지막 목록(280초)이 60초보다 오래됐다 → 무응답 알림(경고) 한 번
       clock.now = T0 + 900_000;
       fns.checkDeptFormationNotices(new Map());
-      expect(calls[calls.length - 1].name).toBe("팀 데몬이 응답하지 않습니다 — 확인 필요");
+      expect(calls[calls.length - 1].name).toBe("팀 엔진이 응답하지 않습니다 — 확인 필요");
       expect(calls[calls.length - 1].category).toBe("watchdog");
       const n = calls.length;
       fns.checkDeptFormationNotices(new Map());
@@ -2222,16 +2222,16 @@ describe("★S4 B1 — 실제 3초 틱(refreshPaneTitles 실제 본문)으로: �
     expect(names(toasts).every((x) => x === "팀원을 켜는 중")).toBe(true);
   });
   // ★R2F-UI(A3 M1 (b)): 이름·기대를 고쳤다 — 종전은 「상한을 한참 넘겨도 '확인 필요' 로 치지 않고 첫 안내뿐」 이었다(목록이 없는 팀은 상한에서 말이 없었다). 이제 목록을 못 받는 채 15분 상한에 닿으면
-  //   「팀 데몬이 응답하지 않습니다 — 확인 필요」(경고)를 한 번 알린다. 그 판정을 '완료로도 15분 경과로도 치지 않는' 것(목록이 없는 틱의 판정 건너뜀)은 그대로이고, 다음에 받은 틱의 판정도 그대로다(두 자리 → 15분 경과).
-  it("★그 소켓의 좌석 목록을 못 받은 틱(응답 없음)은 판정을 건너뛴다 — 완료로도 15분 경과로도 치지 않고, 상한에서는 「팀 데몬이 응답하지 않습니다」 한 번 · 다음에 받은 틱에 판정한다 · 다른 소켓(본부)의 목록은 정상으로 처리된다", async () => {
+  //   「팀 엔진이 응답하지 않습니다 — 확인 필요」(경고)를 한 번 알린다. 그 판정을 '완료로도 15분 경과로도 치지 않는' 것(목록이 없는 틱의 판정 건너뜀)은 그대로이고, 다음에 받은 틱의 판정도 그대로다(두 자리 → 15분 경과).
+  it("★그 소켓의 좌석 목록을 못 받은 틱(응답 없음)은 판정을 건너뛴다 — 완료로도 15분 경과로도 치지 않고, 상한에서는 「팀 엔진이 응답하지 않습니다」 한 번 · 다음에 받은 틱에 판정한다 · 다른 소켓(본부)의 목록은 정상으로 처리된다", async () => {
     const { clock, toasts, lists, wsDept, fns } = setup();
     lists[SOCK] = "reject";
     lists.undefined = seatsOf(3);
     clock.now = T0 + 1_000_000; // 15분 상한을 한참 넘었다
     await fns.refreshPaneTitles();
     expect(wsDept.formationDone).toBeUndefined();
-    expect(names(toasts)).toEqual(["팀원을 켜는 중", "팀 데몬이 응답하지 않습니다 — 확인 필요"]); // 첫 안내 + 상한의 무응답 알림 한 번 — 완료도 15분 경과도 아니다
-    expect(toasts[1]).toEqual({ id: ID, category: "watchdog", name: "팀 데몬이 응답하지 않습니다 — 확인 필요", detail: "좌석 목록을 받지 못했습니다 — Control Center 에서 팀 상태를 확인하세요 · 경과 16분" });
+    expect(names(toasts)).toEqual(["팀원을 켜는 중", "팀 엔진이 응답하지 않습니다 — 확인 필요"]); // 첫 안내 + 상한의 무응답 알림 한 번 — 완료도 15분 경과도 아니다
+    expect(toasts[1]).toEqual({ id: ID, category: "watchdog", name: "팀 엔진이 응답하지 않습니다 — 확인 필요", detail: "좌석 목록을 받지 못했습니다 — Control Center 에서 팀 상태를 확인하세요 · 경과 16분" });
     await fns.refreshPaneTitles(); // 그 뒤 틱에서도 무응답이면 같은 알림을 되풀이하지 않는다
     expect(toasts.length).toBe(2);
     lists[SOCK] = seatsOf(2); // 목록을 받았다 — 이제 판정한다(상한을 넘었고 두 자리뿐)

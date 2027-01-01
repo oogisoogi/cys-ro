@@ -216,7 +216,7 @@ describe("loginItemsGuide — 로그인 항목 목록에 실제로 보이는 두
   });
   it("Rust 데몬 실패 문구도 같은 두 이름을 쓴다(교차 파리티 · 측정 불능은 실패)", () => {
     const rs = readFileSync(new URL("../../src-tauri/src/main.rs", import.meta.url), "utf-8");
-    const i = rs.indexOf("데몬을 시작하지 못했습니다");
+    const i = rs.indexOf("엔진을 시작하지 못했습니다");
     expect(i).toBeGreaterThan(0);
     const line = rs.slice(i, rs.indexOf("\n", i));
     expect(line).toContain(`「${PRIVACY_APP_NAME}」`);

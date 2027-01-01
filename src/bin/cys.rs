@@ -15892,9 +15892,15 @@ fn install_hint_for(agent: &str, os: &str) -> &'static str {
                 "`curl -fsSL https://claude.ai/install.sh | bash` 후 자비스 재시작"
             }
         }
-        "codex" => concat!(
+        "codex" if os == "windows" => concat!(
             "`npm i -g @openai/codex` (선택 리뷰어) — 사용자 공간(npm_config_prefix 기본값)에 ",
             "설치됩니다. ", bundle_npm_recovery!()
+        ),
+        // 1.1.33 N29: nvm 을 쓰는 집에는 npm_config_prefix 를 얹지 않는다(lib.rs `npm_prefix_yields_to_nvm`) → 자리는 그때 잡히는 npm 이 정한다.
+        "codex" => concat!(
+            "`npm i -g @openai/codex` (선택 리뷰어) — 사용자 공간(npm_config_prefix 기본값)에 설치됩니다. ",
+            "nvm 을 쓰면 터미널의 npm 과 같은 자리에 설치되고, 권한 오류(EACCES)가 나면 `nvm use <버전>` 으로 판을 켠 뒤 다시 하십시오. ",
+            bundle_npm_recovery!()
         ),
         "gemini" => "Antigravity CLI `agy` 설치 후 agents.json 의 cmd 경로 확인 (선택 리뷰어)",
         "grok" => "grok CLI 설치 (선택 리뷰어 — 미설치면 건너뜀이 정상)",
@@ -41149,6 +41155,10 @@ mod tests {
         // ⓐ 설치 위치를 명시한다 — "어디에 깔리는가"를 말하지 않는 안내가 사고의 원인이었다.
         assert!(codex.contains("사용자 공간"), "codex 힌트가 설치 위치를 말하지 않는다: {codex}");
         assert!(codex.contains("npm_config_prefix"), "prefix 기준을 명시해야 한다: {codex}");
+        // ⓐ′ 1.1.33 K3-2: nvm 을 쓰는 집의 자리도 사실대로 말한다 · 윈도우(nvm 판정이 없음)는 종전 글 그대로.
+        assert!(codex.contains("nvm 을 쓰면 터미널의 npm 과 같은 자리"), "nvm 집에서 틀린 말: {codex}");
+        let win = install_hint_for("codex", "windows");
+        assert!(win.contains("npm_config_prefix") && win.contains(bundle_npm_recovery!()) && !win.contains("nvm"), "{win}");
         // ⓑ 이미 당한 사용자의 복구 경로가 있다.
         assert!(codex.contains(bundle_npm_recovery!()), "codex 힌트에 복구 문장이 없다: {codex}");
         // ⓒ 두 안내가 **같은 문장**을 쓴다(복사본 드리프트 차단).

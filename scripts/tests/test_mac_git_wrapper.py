@@ -172,8 +172,9 @@ class ShimInstallTest(unittest.TestCase):
             fh.write("{}")
         for _ in range(2):   # 멱등
             self.assertEqual(run(), 0)
-            with open(os.path.join(npm, "npmrc")) as fh:
-                self.assertEqual(fh.read(), "prefix=${HOME}/.local\n")
+            for rc in (os.path.join(npm, "npmrc"), os.path.join(t, "node", "etc", "npmrc")):   # 앱의 npm · 앱의 node 로 도는 다른 npm
+                with open(rc) as fh:
+                    self.assertEqual(fh.read(), "prefix=${HOME}/.local\n")
 
 
 if __name__ == "__main__":

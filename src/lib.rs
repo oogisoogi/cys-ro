@@ -1997,14 +1997,16 @@ fn nvm_in_use(dirs: &[PathBuf]) -> bool {
     dirs.iter().any(|d| d.join("nvm.sh").is_file() || d.join("versions").join("node").is_dir())
 }
 
-/// 동봉 npm 이 env 없이도 전역 설치를 설치본 밖에 두는가 — 동봉 npm 이 없으면 참 · 있으면 그 내장 `npmrc` 에 prefix 가 적혔을 때만 참
-/// (적는 쪽 = scripts/install-mac-runtime-shims.sh). 옛 런타임이면 거짓 = 종전처럼 env 를 얹어 코드서명을 지킨다.
+/// 동봉 node 로 도는 npm 이 env 없이도 전역 설치를 설치본 밖에 두는가 — 동봉 node 가 없으면 참 · 있으면 두 설정에 prefix 가 다 적혔을 때만 참
+/// (적는 쪽 = scripts/install-mac-runtime-shims.sh). 내장 `npmrc` = 동봉 npm 만 · `etc/npmrc` = 동봉 node 로 도는 **다른 npm**(사용자가 갱신한
+/// `~/.local/bin/npm` — 기본 자리가 node 위치에서 나온다). 옛 런타임이면 거짓 = 종전처럼 env 를 얹어 코드서명을 지킨다.
 fn bundled_npm_is_self_contained(exe_dir: &Path) -> bool {
     let Some(rt) = macos_devtools::mac_runtime_root(exe_dir) else { return true };
-    let npm = rt.join("node").join("lib").join("node_modules").join("npm");
-    !npm.is_dir()
-        || std::fs::read_to_string(npm.join("npmrc"))
-            .is_ok_and(|s| s.lines().any(|l| l.trim_start().starts_with("prefix=")))
+    let node = rt.join("node");
+    !node.is_dir()
+        || [node.join("lib/node_modules/npm/npmrc"), node.join("etc/npmrc")].iter().all(|rc| {
+            std::fs::read_to_string(rc).is_ok_and(|s| s.lines().any(|l| l.trim_start().starts_with("prefix=")))
+        })
 }
 
 /// ★1.1.33 N29: nvm 은 env 에 `npm_config_prefix` 가 있으면(값이 nvm 나무 밖) 오류 두 줄을 내고 **스스로 꺼진다**(nvm.sh `nvm_die_on_prefix`)
@@ -6399,12 +6401,19 @@ mod tests {
         std::fs::write(npm.join("npmrc"), "# prefix=x\n").unwrap();
         assert!(!yields("macos"), "주석을 설정으로 읽었다");
         std::fs::write(npm.join("npmrc"), "prefix=${HOME}/.local\n").unwrap();
+        // 708 의 K3-1: 내장 npmrc 만으로는 동봉 node 로 도는 다른 npm 을 못 막는다 → etc/npmrc 까지 있어야 비킨다.
+        assert!(!yields("macos"), "동봉 node 로 도는 다른 npm 을 맨몸으로 두었다");
+        let etc = td.join("X.app/Contents/Resources/runtime/node/etc");
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::write(etc.join("npmrc"), "prefix=${HOME}/.local\n").unwrap();
         assert!(yields("macos"));
+        std::fs::remove_file(npm.join("npmrc")).unwrap();
+        assert!(!yields("macos"), "내장 npmrc 가 없는데 비켰다");
         // 비킴 판정은 쌍을 만들지 않는다 · 짓는 스크립트가 실제로 그 줄을 적는다.
         let mut env = Vec::new();
         inject_npm_config_prefix_for(&mut env, &NpmPrefixVerdict::YieldNvm, false);
         assert!(env.is_empty());
-        assert!(include_str!("../scripts/install-mac-runtime-shims.sh").contains("printf 'prefix=${HOME}/.local\\n' > \"$NPM/npmrc\""));
+        assert!(include_str!("../scripts/install-mac-runtime-shims.sh").contains("for f in \"$NPM/npmrc\" \"$RT/node/etc/npmrc\"; do\n  printf 'prefix=${HOME}/.local\\n' > \"$f\"\n"));
         let _ = std::fs::remove_dir_all(&td);
     }
 

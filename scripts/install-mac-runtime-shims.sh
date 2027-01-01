@@ -7,7 +7,9 @@
 #   PATH 에는 runtime_bin_dirs(src/lib.rs)가 git/cysbin 을 git/bin 앞에 더한다.
 #   runtime/node/lib/node_modules/npm/npmrc = 동봉 npm **만** 읽는 내장 설정(1.1.33 N29 · 노드 공식 윈도우판이 쓰는 그 자리): 전역 설치를
 #   앱 안이 아니라 ~/.local 에 둔다(앱 안에 쓰면 코드서명이 깨짐 = 862c71f64). nvm 을 쓰는 맥에는 같은 값을 환경값으로 못 얹기 때문이다
-#   (nvm 이 스스로 꺼짐) — src/lib.rs `npm_prefix_yields_to_nvm` 이 이 파일을 확인한 뒤에만 환경값을 뺀다.
+#   (nvm 이 스스로 꺼짐) — src/lib.rs `npm_prefix_yields_to_nvm` 이 이 파일들을 확인한 뒤에만 환경값을 뺀다.
+#   runtime/node/etc/npmrc = 같은 줄. 앱에 든 node 로 도는 **다른 npm**(옛 판 창에서 `npm i -g npm` 을 한 집의 ~/.local/bin/npm)은 위의
+#   내장 설정이 없고 기본 자리를 node 위치(= 앱 안)에서 얻는다 → 그 자리의 전역 설정(<node 자리>/etc/npmrc)이 막는다(708 의 K3-1).
 # 부르는 곳: prep-mac-runtime.sh 끝(CI·로컬 첫 준비) + mac-bundle-common.sh mac_prep_runtime(준비를 건너뛰는
 #   로컬 재빌드에도 실리게 — 건너뛰기 조건 밖에서 매번).
 # 사용: scripts/install-mac-runtime-shims.sh <runtime-dir(기본 src-tauri/runtime)>
@@ -23,5 +25,8 @@ echo "✓ 동봉 git 감싸개 → $RT/git/cysbin/git"
 
 NPM="$RT/node/lib/node_modules/npm"
 [ -f "$NPM/package.json" ] || { echo "✗ 동봉 npm 없음: $NPM" >&2; exit 2; }
-printf 'prefix=${HOME}/.local\n' > "$NPM/npmrc"
-echo "✓ 동봉 npm 전역 설치 자리 → $NPM/npmrc"
+mkdir -p "$RT/node/etc"
+for f in "$NPM/npmrc" "$RT/node/etc/npmrc"; do
+  printf 'prefix=${HOME}/.local\n' > "$f"
+  echo "✓ 동봉 npm · node 의 전역 설치 자리 → $f"
+done

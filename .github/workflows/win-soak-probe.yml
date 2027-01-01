@@ -1,0 +1,55 @@
+name: win-soak-probe
+
+# A ten-minute side check for the long-run comparison: two PowerShell commands timed with the way out open and closed.
+# Installs no product, builds nothing, publishes nothing. Lives only on the branch soak/probe-0101.
+on:
+  push:
+    branches: ['soak/probe-0101']
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: probe ${{ matrix.order }}
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [block-first, open-first]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: '3.12'
+      - name: Sampler dependency
+        shell: bash
+        run: |
+          python -m pip install --only-binary=:all: --no-deps psutil==7.0.0
+      - name: Fetch the released scripts that hold the counting line
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          P=cysjavis-pack/bin/javis_cycle_autopilot.py
+          gh api -H 'Accept: application/vnd.github.raw' "repos/$GITHUB_REPOSITORY/contents/$P?ref=v1.1.23" > old.py
+          gh api -H 'Accept: application/vnd.github.raw' "repos/$GITHUB_REPOSITORY/contents/$P?ref=1986cedb599f" > new.py
+          wc -c old.py new.py
+      - name: Time the two commands
+        shell: bash
+        env:
+          PYTHONUTF8: '1'
+        run: |
+          python soak/ps_probe.py --order '${{ matrix.order }}' --src old.py new.py --out out
+      - name: Keep the numbers
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: probe-${{ matrix.order }}
+          path: out
+          if-no-files-found: warn
+          retention-days: 30

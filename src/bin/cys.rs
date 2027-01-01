@@ -9279,6 +9279,23 @@ impl Drop for ScheduleLock {
     }
 }
 
+fn schedule_dept_pack_ready(pack: &std::path::Path) -> Result<bool, String> {
+    match pack.symlink_metadata() {
+        Ok(m) if m.is_dir() => return Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err(schedule_lane_refused()),
+    }
+    let hold = cys::pack::pack_swap_hold_dir(pack);
+    if hold.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Ok(false);
+    }
+    // 두 폴더를 보는 사이 교체가 끝났을 수 있다. 부서 팩은 새로 만들지 않는다.
+    if pack.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Ok(true);
+    }
+    Err(schedule_lane_refused())
+}
+
 /// `schedule.json` 의 writer 직렬화 — `mkdir` 원자성 기반 잠금(유계 대기 · 잔존 회수).
 ///
 /// ★왜 flock 이 아닌가: Windows 에 flock 이 없고(정본 §7 Windows 안전), 데몬(A11)이 같은 기구를
@@ -9293,9 +9310,18 @@ fn acquire_schedule_lock(
 ) -> Result<ScheduleLock, String> {
     let dir = path.with_file_name(SCHEDULE_LOCK_DIRNAME);
     let deadline = std::time::Instant::now() + wait;
+    let dept = path
+        .parent()
+        .filter(|p| cys::pack::dept_scope_of(p).is_some());
     loop {
         // ★1.1.28(예약 14번) 설치가 팩을 바꾸는 사이에는 폴더를 새로 만들지 않고 기다린다(`schedule_dir_ready`). 본 뒤 만들기 앞에 폴더가 떠난 때(NotFound)도 같다.
-        let ready = path.parent().map_or(Ok(true), cys::pack::schedule_dir_ready).map_err(|e| e.to_string())?;
+        let ready = if let Some(pack) = dept {
+            schedule_dept_pack_ready(pack)?
+        } else {
+            path.parent()
+                .map_or(Ok(true), cys::pack::schedule_dir_ready)
+                .map_err(|e| e.to_string())?
+        };
         match if ready { std::fs::create_dir(&dir) } else { Err(std::io::ErrorKind::NotFound.into()) } {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if std::time::Instant::now() >= deadline {
@@ -9366,6 +9392,15 @@ fn schedule_file_transaction(
     //   쥔다(_settings_guard = 끝까지 보유 · 언제나 디렉터리 잠금 **뒤**). 원작자 디렉터리 잠금(성찰 C10·A11)과 우리
     //   flock(4fca9226)은 설계가 둘이다 — 데몬이 어느 쪽을 쥐든 이 트랜잭션은 배제된다. 하나로 줄이는 것은 결정대기 항목.
     let _settings_guard = cys::pack::acquire_settings_lock(path);
+    // 잠금을 기다리는 동안 완전 삭제되거나 링크로 바뀐 부서 팩에는 적지 않는다.
+    if let Some(pack) = path
+        .parent()
+        .filter(|p| cys::pack::dept_scope_of(p).is_some())
+    {
+        if !pack.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(schedule_lane_refused());
+        }
+    }
     // 판독 실패 = 쓰기 금지(파일 무접촉) — 부재만 빈 스케줄(⑰ⓐ `read_schedule_for_update` · 원작자 실패 방향과 같다).
     let mut root: Value = read_schedule_for_update(path)?;
     let folded = {
@@ -9405,25 +9440,40 @@ fn read_schedule_for_update(path: &std::path::Path) -> Result<Value, String> {
     }
 }
 
+fn schedule_lane_refused() -> String {
+    format!(
+        "레인↔팩 불일치: socket={} — 기존 일정을 지키려고 아무것도 쓰지 않았습니다",
+        socket_path().display()
+    )
+}
+
 /// --socket은 호출한 창의 팩을 바꾸지 않는다. 조회하는 데몬과 같은 부서에만 적는다.
 fn schedule_write_path() -> Result<std::path::PathBuf, String> {
     let socket = socket_path();
-    let refused = || {
-        format!(
-            "레인↔팩 불일치: socket={} — 기존 일정을 지키려고 아무것도 쓰지 않았습니다",
-            socket.display()
-        )
+    let parent;
+    let pipe = socket
+        .to_str()
+        .is_some_and(|s| s.starts_with(r"\\.\pipe\") && !s.contains('/'));
+    let lane = if cfg!(windows) || pipe {
+        socket.as_path()
+    } else {
+        // 소켓 파일은 아직 없어도 된다. ..과 링크를 푼 직접 부모 이름만 부서 판정에 쓴다.
+        parent = socket.parent().and_then(|p| p.canonicalize().ok());
+        match &parent {
+            Some(p) => std::path::Path::new(p.file_name().and_then(|n| n.to_str()).filter(|n| !n.contains('\\')).ok_or_else(schedule_lane_refused)?),
+            // 폴더가 아직 없으면 부서라고 적힌 길만 거절한다 — 데몬을 켠 적 없는 본부의 예약은 종전처럼 적힌다.
+            None if cys::is_dept_socket(&socket) => return Err(schedule_lane_refused()),
+            None => std::path::Path::new(""),
+        }
     };
-    let pack = if cys::is_dept_socket(&socket) {
-        // 잠금을 잡을 때 빈 팩을 만들거나 다른 팩으로 가는 링크를 따라가지 않는다.
-        lane_pack_for_socket(&socket)
-            .filter(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
-            .ok_or_else(refused)?
+    let pack = if cys::is_dept_socket(lane) {
+        // 교체 중일 수 있으므로 팩 실재 여부는 잠금 재시도마다 확인한다.
+        lane_pack_for_socket(lane).ok_or_else(schedule_lane_refused)?
     } else {
         let pack = cys::pack::pack_dir();
         // 부서 창에서 --socket으로 본부를 지정해도 부서 팩이 환경에 남는다.
         if HOME_SOCKET.get().is_some() && cys::pack::dept_scope_of(&pack).is_some() {
-            return Err(refused());
+            return Err(schedule_lane_refused());
         }
         pack
     };
@@ -37143,6 +37193,7 @@ mod tests {
     fn cysr_1131_69_schedule_socket() {
         use std::fs;
         const SOCK: &str = "cys-dept-a/cys.sock";
+        const VIA_HQ: &str = "cys-dept-a/../cys/cys.sock";
         // 시험 바이너리의 자식만 임시 집에서 main을 지난다. 조회 상대도 그 안의 가짜 소켓이다.
         if std::env::var_os("CYS_TEST_ARGV").is_some() {
             let home = dirs::home_dir().unwrap();
@@ -37152,15 +37203,33 @@ mod tests {
             );
             let name = home.file_name().unwrap().to_string_lossy();
             assert!(name.starts_with("cys-b2-schedule-socket-"));
-            if process_args().last().unwrap() == "list" {
-                let listener = std::os::unix::net::UnixListener::bind(SOCK).unwrap();
+            // 교체 중에는 경로 선택부터 실패했다. 대기 한도를 0으로 두고 복귀를 직접 진행한다.
+            let pack = home.join(".cys/pack-dept-a");
+            let hold = cys::pack::pack_swap_hold_dir(&pack);
+            if hold.is_dir() {
+                use std::time::Duration;
+                let path = schedule_write_path().unwrap();
+                assert_eq!(path, pack.join("schedule.json"));
+                let err = acquire_schedule_lock(&path, Duration::ZERO, Duration::from_secs(60))
+                    .unwrap_err();
+                assert!(err.contains("cys init-pack") && !pack.exists());
+                fs::rename(hold, pack).unwrap();
+            }
+            let argv = process_args();
+            if argv.last().unwrap() == "list" {
+                let (addr, file) = if argv[2] == VIA_HQ {
+                    ("cys/cys.sock", ".cys/pack/schedule.json")
+                } else {
+                    (SOCK, ".cys/pack-dept-a/schedule.json")
+                };
+                let listener = std::os::unix::net::UnixListener::bind(addr).unwrap();
                 std::thread::spawn(move || {
                     let (mut client, _) = listener.accept().unwrap();
                     let mut line = String::new();
                     BufReader::new(&client).read_line(&mut line).unwrap();
                     let req: Value = serde_json::from_str(&line).unwrap();
                     assert_eq!(req["method"], "schedule.status");
-                    let path = home.join(".cys/pack-dept-a/schedule.json");
+                    let path = home.join(file);
                     let jobs = read_schedule_for_update(&path).unwrap();
                     writeln!(client, "{}", cys::ok_response(&req["id"], jobs)).unwrap();
                 });
@@ -37173,10 +37242,18 @@ mod tests {
         let dept = dir.join(".cys/pack-dept-a");
         fs::create_dir_all(&base).unwrap();
         fs::create_dir_all(&dept).unwrap();
-        fs::create_dir(dir.join("cys-dept-a")).unwrap();
+        for name in [
+            "cys",
+            "cys-dept-a",
+            "cys-dept-b",
+            "cys-dept-",
+            "cys-dept-link",
+        ] {
+            fs::create_dir(dir.join(name)).unwrap();
+        }
         let hq = base.join("schedule.json");
         let path = dept.join("schedule.json");
-        let original = r#"{"jobs":[{"id":"wake","action":"push","to":"master","text":"본부"}]}"#;
+        let original = r#"{"jobs":[{"id":"wake","at":4102444800,"once":true,"action":"push","to":"master","text":"본부"}]}"#;
         fs::write(&hq, original).unwrap();
         let cli = |pack: &std::path::Path, socket: &str, args: &[&str], code: i32| {
             let argv = [&["cys", "--socket", socket, "schedule"][..], args].concat();
@@ -37199,7 +37276,11 @@ mod tests {
                 .output()
                 .unwrap();
             assert_eq!(out.status.code(), Some(code), "{out:?}");
-            assert_eq!(fs::read_to_string(&hq).unwrap(), original);
+            if socket == VIA_HQ && args[0] == "remove" {
+                assert_eq!(read_schedule_for_update(&hq).unwrap()["jobs"], json!([]));
+            } else {
+                assert_eq!(fs::read_to_string(&hq).unwrap(), original);
+            }
             String::from_utf8(out.stdout).unwrap()
         };
         let text = "부서 검토 자료 정리";
@@ -37214,8 +37295,21 @@ mod tests {
         assert!(cli(&base, SOCK, &["list"], 0).contains(text));
         cli(&dept, "cys/cys.sock", &remove, 1);
         assert_eq!(read_schedule_for_update(&path).unwrap(), jobs);
+        // 첫 부서명을 믿으면 본부를 조회하고도 a가 지워지고, 없는 부모를 거쳐도 쓰게 된다.
+        cli(&base, "cys-dept-a/missing/cys.sock", &remove, 1);
+        cli(&base, r"\\.\pipe\cys-dept-a/missing/cys.sock", &remove, 1);
+        assert!(cli(&base, VIA_HQ, &["list"], 0).contains("본부"));
+        cli(&base, VIA_HQ, &remove, 0);
+        assert_eq!(read_schedule_for_update(&path).unwrap(), jobs);
+        fs::write(&hq, original).unwrap();
         cli(&base, SOCK, &remove, 0);
         assert_eq!(read_schedule_for_update(&path).unwrap()["jobs"], json!([]));
+        fs::write(&path, original.replace("wake", "before")).unwrap();
+        fs::rename(&dept, cys::pack::pack_swap_hold_dir(&dept)).unwrap();
+        cli(&dept, SOCK, &add, 0);
+        let restored = read_schedule_for_update(&path).unwrap();
+        assert_eq!(restored["jobs"][0]["id"], "before");
+        assert_eq!(restored["jobs"][1]["id"], "wake");
         fs::write(&path, b"{").unwrap();
         cli(&base, SOCK, &add, 1);
         assert_eq!(fs::read_to_string(&path).unwrap(), "{");
@@ -37235,9 +37329,64 @@ mod tests {
         cli(&base, "cys-dept-b/cys.sock", &add, 0);
         let saved = read_schedule_for_update(&other.join("schedule.json")).unwrap();
         assert_eq!(saved["jobs"][0]["id"], "wake");
+        fs::write(&path, original).unwrap();
+        cli(&base, "cys-dept-a/../cys-dept-b/cys.sock", &remove, 0);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        std::os::unix::fs::symlink("cys-dept-b", dir.join("alias")).unwrap();
+        cli(&base, "alias/cys.sock", &add, 0);
         cli(&base, r"\\.\pipe\cys-dept-b", &remove, 0);
         let saved = read_schedule_for_update(&other.join("schedule.json")).unwrap();
         assert_eq!(saved["jobs"], json!([]));
+        // 데몬을 켠 적 없어 소켓 폴더가 아직 없는 본부도 종전처럼 적힌다.
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::cysr_1131_69_schedule_socket", "--nocapture"])
+            .current_dir(&dir)
+            .env_clear()
+            .env("HOME", &dir)
+            .env("RUST_MIN_STACK", "8388608")
+            .env("CYS_NO_AUTOSTART", "1")
+            .env(cys::ENV_SOCKET, dir.join("never/cys.sock"))
+            .env(cys::pack::ENV_PACK_DIR, &base)
+            .env("CYS_TEST_ARGV", serde_json::to_string(&["cys", "schedule", "add", "--id", "fresh", "--in", "20m", "--to", "master", "--text", "첫 예약"]).unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(fs::read_to_string(&hq).unwrap().contains("첫 예약"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 경로를 고른 뒤 팩을 치우면 잠금이 부서 폴더를 다시 만들어 저장에 성공했다.
+    #[test]
+    fn cysr_1131_69_schedule_removed_pack() {
+        use std::fs;
+        let dir = b2_tmp("schedule-removed");
+        let pack = dir.join("pack-dept-a");
+        let path = pack.join("schedule.json");
+        let trash = dir.join("trash");
+        fs::create_dir(&pack).unwrap();
+        let original = r#"{"jobs":[{"id":"before","every_minutes":5,"action":"push","to":"master","text":"a"}]}"#;
+        fs::write(&path, original).unwrap();
+        fs::rename(&pack, &trash).unwrap();
+        let save = || {
+            schedule_file_transaction(&path, |jobs| {
+                jobs.push(
+                    json!({"id":"new","every_minutes":5,"action":"push","to":"master","text":"b"}),
+                );
+                Ok(())
+            })
+        };
+        assert!(save().is_err());
+        assert!(!pack.exists());
+        assert_eq!(
+            fs::read_to_string(trash.join("schedule.json")).unwrap(),
+            original
+        );
+        fs::rename(&trash, &pack).unwrap();
+        save().unwrap();
+        assert_eq!(
+            read_schedule_for_update(&path).unwrap()["jobs"][1]["id"],
+            "new"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

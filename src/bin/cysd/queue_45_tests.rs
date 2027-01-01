@@ -37,7 +37,8 @@ pub(crate) fn fixture(run: impl FnOnce(&Arc<Daemon>, &crate::delivery::tests::St
     let shell = {
         use std::os::unix::fs::PermissionsExt;
         let path = root.path().join("fixture-shell");
-        std::fs::write(&path, "#!/bin/sh\nread -r line\n").unwrap();
+        // 이 셸은 프로세스 환경에 놓이므로 나란히 도는 다른 시험의 좌석도 집는다 — 받은 명령은 그대로 돌린다(버리면 그 좌석이 곧 죽는다).
+        std::fs::write(&path, "#!/bin/sh\n[ \"${1:-}\" = -lc ] && exec /bin/sh -c \"$2\"\nread -r line\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         path
     };

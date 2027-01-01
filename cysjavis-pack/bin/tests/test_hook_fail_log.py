@@ -1063,6 +1063,44 @@ class T(unittest.TestCase):
         self.assertEqual(len(self.lines()), 1)
         self.assertFalse(os.path.exists(sig), "끈 상태에서 신호를 썼다")
 
+    def test_surface_role_timeout_names_the_first_question(self):
+        """둘째 질문(surface-role)의 시간 초과 줄에 첫 질문(cys hook)의 끝 코드가 적힌다 — 둘 다 멈춤과 둘째만 늦음을 가른다.
+        첫 질문이 답하면 둘째는 묻지 않으니 줄도 없다. 그 칸은 기기 안 기록에만 있고 내보내는 신호에는 실리지 않는다."""
+        tmp = tempfile.mkdtemp(prefix="hf-rb-")
+        try:
+            pack, stub = os.path.join(tmp, "pack"), os.path.join(tmp, "stubbin")
+            os.makedirs(os.path.join(pack, "bin"))
+            os.makedirs(stub)
+            sent = os.path.join(tmp, "sent")
+            with open(os.path.join(pack, "bin", "javis_counsel.py"), "w", encoding="utf-8") as f:
+                f.write("import sys\nopen(%r, 'a', encoding='utf-8').write(' '.join(sys.argv[1:]) + '\\n')\n" % sent)
+            for first, says, want in ((124, "", "first-124"), (1, "method_not_found", "first-1"),
+                                      (0, "[cys-hook] hook-decide: proceed", None)):
+                with open(os.path.join(stub, "cys"), "w", encoding="utf-8") as f:
+                    f.write("#!/bin/sh\ncase \"$1\" in\nhook) echo '%s' >&2; exit %d ;;\nsurface-role) exit 124 ;;\nesac\nexit 0\n" % (says, first))
+                os.chmod(os.path.join(stub, "cys"), 0o755)
+                for p in (self.log, sent):
+                    if os.path.exists(p):
+                        os.remove(p)
+                env = dict(self.env, HOME=tmp, CYS_PACK_DIR=pack, PATH=stub + os.pathsep + self.env.get("PATH", ""))
+                r = subprocess.run([SH, os.path.join(HOOKS, "role-bootstrap-legacy.sh")], capture_output=True, text=True,
+                                   encoding="utf-8", env=env, timeout=60, input=json.dumps({"prompt": "안녕하세요"}) + "\n")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                got = [x for x in self.lines() if " why=surface-role" in x]
+                if want is None:
+                    self.assertEqual(got, [], "첫 질문이 답했는데 둘째를 물었다")
+                    continue
+                self.assertEqual(len(got), 1, self.lines())
+                self.assertIn(" role-bootstrap ", got[0])
+                self.assertIn(" rc=124 ", got[0])
+                self.assertIn(" why=surface-role:%s py=" % want, got[0])
+                _wait_sig(sent, 1)
+                out = open(sent, encoding="utf-8").read()
+                self.assertIn("hook.rc124", out, "신호가 안 나갔다 — 아래 단언이 비게 된다")
+                self.assertNotIn("first-", out, "기기 안의 까닭 칸이 바깥 신호에 실렸다")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_sibling_hooks_call_recorder(self):
         want = {
             "session-start.sh": 'cys_hook_fail session-start "$CI_RC"',

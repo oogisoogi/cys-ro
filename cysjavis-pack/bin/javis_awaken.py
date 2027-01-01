@@ -285,7 +285,8 @@ def send_return(runner, surface):
 
 def report_line(role, surface, dialog=False):
     if dialog:
-        return ("[awaken] %s 자리(%s) 각성 미확인 — 승인·질문 창이 떠 있다. `cys read-screen --surface %s` 으로 읽고 "
+        return ("[awaken] %s 자리(%s) 각성 미확인 — 승인·질문 창이 떠 있다. `cys read-screen --surface %s` 으로 읽어라. "
+                "뒤의 동작까지 허락하는 창이거나 내용을 읽을 수 없으면 누르지 말고 사용자에게 직접 답해 달라고 하라. 그 외에는 "
                 "`cys send-key --operator --surface %s Return` 으로 답하라(맨 Return 은 거절된다)" % (role, surface, surface, surface))
     return ("[awaken] %s 자리(%s) 각성 미확인 — 수동 Enter 필요 · 확인·재시도: "
             "python3 \"${CYS_PACK_DIR:-$HOME/.cys/pack}/bin/javis_awaken.py\" nudge --role %s"

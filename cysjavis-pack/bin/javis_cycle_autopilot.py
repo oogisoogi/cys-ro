@@ -666,8 +666,16 @@ def held_notify_due(streak):
     return streak == 1 or (streak > 0 and streak % HELD_NOTIFY_EVERY == 0)
 
 
-def held_classify(rc, tail):
+def held_classify(rc, tail, lines=None):
     """held 종료의 구조적 원인·생존 근거·키 송신을 분리한다(순수)."""
+    if rc == 84:
+        # cycle_jobs.rs summarize_stderr 처럼 마지막 오류를 본다. 긴 저장 경로가 표지를 밀어내기 전이다.
+        if lines is None:
+            lines = (tail or "").splitlines()
+        lines = [line.strip() for line in lines[-40:] if line.strip()]
+        reason = next((line for line in reversed(lines) if line.startswith("error:")), lines[-1] if lines else "")
+        if "save-shrank" in reason.removeprefix("error:").strip()[:300]:
+            return {"structural": False, "alive_evidence": "rc84: 저장 글이 줄어 멈춤", "keys_sent": "0건"}
     structural = rc == 84 and "[diag=%s]" % QUIET_UNREPORTED_DIAG in (tail or "")
     alive_evidence = None
     keys_sent = "0건"
@@ -710,7 +718,7 @@ def ctx_threshold(role, packdir=None):
         base = "reviewer"
     p = os.path.join(packdir or pack_dir(), "overrides", "%s.json" % base)
     try:
-        with open(p, "r", encoding="utf-8") as f:
+        with open(p, "r", encoding="utf-8-sig") as f:
             v = json.load(f).get("params", {}).get("context_clear_pct")
         if isinstance(v, int) and 40 <= v <= 80:
             return v
@@ -1992,7 +2000,7 @@ def cmd_execute(args):
     detail = {"child_rc": rc, "tail": tail[-800:], "started_at": start_ts,
               "residual_window_secs": sink["residual"]}
     if rc in HELD_RCS:
-        detail["classification"] = held_classify(rc, tail)
+        detail["classification"] = held_classify(rc, tail, sink["buf"])
     _set_phase(cid, role, surface, "executor_exited", detail)
     if rc in NO_CLEAR_RCS:
         return _finish_held(cid, role, surface, lease, detail)

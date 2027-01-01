@@ -6413,7 +6413,7 @@ pub(crate) const SESSION_START_HOOK_SCRIPT: &str = "session-start.sh";
 pub(crate) fn hook_origin_in_chain(cmds: &[Option<String>], agent_bin: &str) -> Option<bool> {
     for c in cmds {
         let c = c.as_deref()?;
-        if cmdline_matches_agent_exec(c, agent_bin) {
+        if chain_cmd_is_agent(c, agent_bin) {
             return Some(false);
         }
         if c.split_whitespace()
@@ -6421,7 +6421,7 @@ pub(crate) fn hook_origin_in_chain(cmds: &[Option<String>], agent_bin: &str) -> 
         {
             // 훅 뒤(루트 쪽)에 에이전트가 정확히 있는지는 agent_depth_in_chain 이 따로 센다.
             return Some(cmds.iter().any(|x| {
-                x.as_deref().is_some_and(|x| cmdline_matches_agent_exec(x, agent_bin))
+                x.as_deref().is_some_and(|x| chain_cmd_is_agent(x, agent_bin))
             }));
         }
     }
@@ -6454,12 +6454,26 @@ pub(crate) fn ancestor_chain_to_root(
     None
 }
 
-/// 순수: 사슬 argv 중 에이전트 실행(`cmdline_matches_agent_exec` — 등록 전용 엄격 매처) 개수. argv 가 하나라도
+/// 순수: 사슬의 한 명령이 에이전트 실행인가 — 등록 전용 엄격 매처에, 설치된 **버전 파일을 곧바로 띄운 꼴**
+/// (`…/claude/versions/2.1.282 …` · basename 이 번호라 이름으로는 안 맞음)을 더한다(1.1.33 · rv-c1133a 막음 2). 첫 낱말(실행한 것)만 본다 —
+/// 그 길을 인자로 받은 명령은 에이전트가 아니다. 한계: 길에 빈칸이 있으면(`/Users/claude kim/…`) 첫 낱말로 못 가른다 = 종전과 같음.
+/// 등록·사망감지의 매처는 바꾸지 않는다(이 사슬 판정에만 쓴다).
+fn chain_cmd_is_agent(cmdline: &str, agent_bin: &str) -> bool {
+    cmdline_matches_agent_exec(cmdline, agent_bin)
+        || cmdline.split_whitespace().next().is_some_and(|exe| {
+            let mut segs = exe.rsplit(['/', '\\']);
+            segs.next().is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+                && segs.next() == Some("versions")
+                && segs.next().is_some_and(|b| !b.is_empty() && b == agent_bin)
+        })
+}
+
+/// 순수: 사슬 argv 중 에이전트 실행(`chain_cmd_is_agent`) 개수. argv 가 하나라도
 /// 없으면 None. 훅 셸(`sh …/hooks/session-start.sh`)·데이터 경로 인자(`…/claude/projects/x.jsonl`)는 세지 않는다.
 pub(crate) fn agent_depth_in_chain(cmds: &[Option<String>], agent_bin: &str) -> Option<usize> {
     let mut n = 0usize;
     for c in cmds {
-        if cmdline_matches_agent_exec(c.as_deref()?, agent_bin) {
+        if chain_cmd_is_agent(c.as_deref()?, agent_bin) {
             n += 1;
         }
     }
@@ -42333,9 +42347,39 @@ mod r3_1_lineage_tests {
         assert_eq!(agent_depth_in_chain(&[hook.clone(), None, top.clone(), root.clone()], "claude"), None);
         // 에이전트 없음 = 0(= 거부)
         assert_eq!(agent_depth_in_chain(&[hook.clone(), root.clone()], "claude"), Some(0));
-        // ★한계(연속성 ⓐ 가 맡는다): 버전 파일 경로로 직접 띄운 중첩(basename 2.1.282)은 세지 못한다
-        let versioned = s("/Users/x/.local/share/claude/versions/2.1.282 -p /clear");
-        assert_eq!(agent_depth_in_chain(&[hook, versioned, top, root], "claude"), Some(1));
+    }
+
+    /// 1.1.33 · codex-burn53-0101(rv-c1133a 막음 2): 설치된 버전 파일을 곧바로 띄운 보조(basename 이 번호)도 에이전트다 — 못 세면 좌석과 같은
+    /// 깊이로 보여 보조의 대화가 좌석의 복원 번호를 덮는다. 그 길을 **인자로** 받은 명령은 아니다.
+    #[test]
+    fn cysr_1133_versioned_binary_counts_as_an_agent() {
+        let s = |v: &str| Some(v.to_string());
+        let hook = s("sh /Users/x/.cys/pack/hooks/session-start.sh");
+        let top = s("claude --dangerously-skip-permissions --resume 298c0478-c5f4-4867-989d-a7cac849ae39");
+        let root = s("/bin/zsh -l");
+        let depth = |c: &str, bin: &str| agent_depth_in_chain(&[hook.clone(), s(c), top.clone(), root.clone()], bin);
+        for c in [
+            "/Users/x/.local/share/claude/versions/2.1.282 -p /clear",
+            r"C:\Users\x\.local\share\claude\versions\2.1.282.exe -p /clear",
+            "C:/Users/x/.local/share/claude/versions/2.1.282",
+        ] {
+            assert_eq!(depth(c, "claude"), Some(2), "{c}");
+            // 훅이 그 보조의 것이면 기원도 보조에서 끊긴다(바로 위의 도구 셸이 부른 것은 훅이 아니다)
+            assert_eq!(hook_origin_in_chain(&[s(c), hook.clone(), top.clone()], "claude"), Some(false), "{c}");
+        }
+        for c in [
+            "ls /Users/x/.local/share/claude/versions/2.1.282",
+            "/bin/rm -f /Users/x/.local/share/claude/versions/2.1.282",
+            "/Users/x/.local/share/claude/versions/latest.txt",
+            "/Users/x/.local/share/claude/versions",
+            "/Users/x/.local/share/codex/versions/2.1.282 -p",
+            "/Users/x/claude/versions/2.1.282/run.sh",
+        ] {
+            assert_eq!(depth(c, "claude"), Some(1), "{c}");
+        }
+        // 좌석의 본 claude 를 버전 파일로 띄운 자리도 0 이 아니라 1 이다
+        let seat = s("/Users/x/.local/share/claude/versions/2.1.282 --resume 298c0478");
+        assert_eq!(agent_depth_in_chain(&[hook.clone(), seat, root.clone()], "claude"), Some(1));
     }
 
     /// ★리뷰 F2/F3: 훅 기원 — 첫 에이전트 **아래**(발신 쪽)에 `session-start.sh` 실행이 있어야 참.

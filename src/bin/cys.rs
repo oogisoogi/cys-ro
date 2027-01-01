@@ -6034,6 +6034,11 @@ fn connect() -> Result<ConnStream, String> {
             {
                 return Err(first);
             }
+            // 검토자 좌석은 샌드박스가 접속을 막는 일이 많다(데몬은 살아 있다) — 띄우면 소켓을 못 여는 데몬이 남는다. 검토의 정본은 verdict 파일이라 회신이 안 닿아도 된다.
+            if cys::env_compat(cys::ENV_ROLE).is_some_and(|r| r.trim().to_ascii_lowercase().starts_with("reviewer")) {
+                eprintln!("[cys] 검토자 좌석에서는 데몬을 띄우지 않습니다 — 회신이 닿지 않았어도 다시 시도하지 말고 끝내세요(verdict 파일이 정본입니다).");
+                return Err(first);
+            }
             // ★A3(성찰 확정): 다른 프로세스가 완전 초기화를 **진행 중**이면 데몬을 되살리지
             // 않는다 — 되살아난 cysd 가 격리와 경합하고(살아있는 DB 이동) phoenix 로 조직까지
             // 복원해 "설치 초기 상태" 계약을 깬다. 판정은 fail-open(TTL·pid 생존)이라 리셋이
@@ -66950,7 +66955,7 @@ mod b360_tests {
         std::fs::write(&fake, format!("#!/bin/sh\n: > '{}'\n", marker.display())).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let sock = format!("/tmp/p1as-{}.s", std::process::id());
-        let run = |argv: Value| {
+        let run_as = |role: &str, argv: Value| {
             let _guard = super::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let out = std::process::Command::new(&exe)
                 .args(["b360_tests::b360_r2c_child", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
@@ -66960,15 +66965,23 @@ mod b360_tests {
                 .env_remove("JAVIS_NO_AUTOSTART")
                 .env_remove("AITERM_NO_AUTOSTART")
                 .envs(w.pack.envs())
+                .env(cys::ENV_ROLE, role)
                 .env("CYS_B360_CLI_ARGS", argv.to_string())
                 .stdin(std::process::Stdio::null())
                 .output()
                 .expect("spawn");
             (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
         };
+        let run = |argv: Value| run_as("worker", argv);
         let (rc, text) = run(json!(["cys", "daemon", "resume-check", "--role", "worker"]));
         assert_eq!(rc, 93, "{text}");
         assert!(!text.contains("autostarting") && !marker.exists(), "읽기 전용 동사가 데몬을 띄웠다:\n{text}");
+        // ★1.1.33(TICKET=cysr1133-c-0101 P12): 검토자 좌석의 일반 명령도 — 샌드박스가 접속을 막을 뿐 데몬은 살아 있다. 띄우면 소켓을 못 여는 데몬이 남는다.
+        for role in ["reviewer", "reviewer-codex"] {
+            let (rc, text) = run_as(role, json!(["cys", "list"]));
+            assert!(rc != 0 && !text.contains("autostarting") && !marker.exists(), "{role} 좌석이 데몬을 띄웠다:\n{text}");
+            assert!(text.contains("검토자 좌석에서는"), "까닭을 말하지 않는다:\n{text}");
+        }
         // 대조군: 일반 명령은 같은 조건에서 자동 기동을 시도한다.
         let (_, text) = run(json!(["cys", "list"]));
         assert!(text.contains("autostarting") || marker.exists(), "감지기가 자동 기동을 못 본다:\n{text}");

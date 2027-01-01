@@ -5946,7 +5946,10 @@ class Preflight:
                              "hooks": [{"type": "command", "command": cmd}]})
             arr[:] = kept
 
-        return _settings_rmw(settings_path, _mutate)   # G16: 락+mkstemp 단일 소유자
+        # 잠금을 못 잡으면 안 쓴다(쥔 쪽의 변경분을 덮지 않게 · 이 줄은 다음 좌석이나 다음 점검이 채운다). 좌석 앞에서는 짧게만 기다린다 —
+        #   10초를 다 쓰면 데몬이 배선을 끊어 뒤의 검사(C29 · C84 · C32)까지 못 돈다.
+        return _settings_rmw(settings_path, _mutate, require_lock=True,
+                             lock_timeout=WIRE_LOCK_TIMEOUT_S if self.wire_only else 10.0)
 
     # ── C28 자기교정·영속성 hook 등록 헬퍼 (event 일반화) ──
     @staticmethod

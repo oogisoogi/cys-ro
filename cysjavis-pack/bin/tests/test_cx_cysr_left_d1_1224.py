@@ -143,6 +143,28 @@ class Owner(Scratch):
 
 
 class Preflight(Scratch):
+    def test_appbuild_hook_waits_for_the_lock(self):
+        """TICKET=cysr1133-c-0101 P12 · 다른 쪽이 잠금을 쥔 동안 C27 이 설정을 덮으면 그쪽의 변경분이 사라진다."""
+        path = self.root / "settings.json"
+        path.write_bytes(b'{"mine":1}')
+        before = path.read_bytes()
+        for wire, limit in ((True, pf.WIRE_LOCK_TIMEOUT_S), (False, 10.0)):
+            check = pf.Preflight(fix=True, skips=[], wire_only=wire)
+            real, waits = pf._settings_lock, []
+
+            def quick(p, timeout):
+                waits.append(timeout)
+                return real(p, 0.2)
+            with real(str(path), 1.0) as held, patch.object(pf, "_settings_lock", quick):
+                self.assertEqual(held.status, pf._lock.ACQUIRED)
+                self.assertIn("건너뜀", check._register_appbuild_hook(str(path)) or "")
+            self.assertEqual((path.read_bytes(), waits), (before, [limit]))
+            self.assertFalse(Path(str(path) + ".bak-preflight").exists())
+        # 풀리면 그 줄만 더하고 남의 것은 그대로.
+        self.assertIsNone(check._register_appbuild_hook(str(path)))
+        after = json.loads(path.read_bytes())
+        self.assertEqual((after["mine"], len(after["hooks"]["PreToolUse"])), (1, 1))
+
     def test_settings_false_negative(self):
         path = self.root / "settings.json"
         path.write_bytes(b'{"old":true}')

@@ -229,14 +229,21 @@ def place_problem(path, write=False):
     except OSError as e:
         why = _place_errno(e) or (None if ok else "folder_no_write")
     finally:
-        for undo, x in mine:
-            try:
-                undo(x)
-            except FileNotFoundError:
-                pass
-            except OSError:
-                left.append(x)
-    return "folder_no_write:" + " · ".join(left) if left else why
+        for wait in (0, 0.1, 0.2, 0.4):                # 백신 · 동기화가 방금 만든 것을 잠깐 쥘 수 있다(윈도우) — 합쳐 1초 안
+            if wait:
+                time.sleep(wait)
+            left = []
+            for undo, x in mine:
+                try:
+                    undo(x)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    left.append((undo, x))
+            mine = left
+            if not left:
+                break
+    return "folder_no_write:" + " · ".join(x for _, x in left) if left else why
 
 
 def _probe_left(left):

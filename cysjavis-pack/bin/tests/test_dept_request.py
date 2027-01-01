@@ -873,6 +873,40 @@ class TestNoHardlinkDisk(Base):
         for n in os.listdir(d):
             self.assertIn(n, o["say"], "남은 시험 파일의 이름을 말해야 한다")
 
+    def test_briefly_held_probe_is_not_refused(self):
+        """윈도우의 백신 · 동기화가 방금 만든 시험 파일을 잠깐 쥐는 꼴 — 지우기가 한 번씩만 실패하면 쓸 수 있는 자리다."""
+        from unittest import mock
+        d = os.path.join(self.home, "잠깐")
+        os.makedirs(d)
+        held = set()
+
+        def once(real):
+            def f(p, *a, **k):
+                if ".cys-disk-check-" in str(p) and p not in held:
+                    held.add(p)
+                    raise PermissionError(errno.EACCES, "in use", p)
+                return real(p, *a, **k)
+            return f
+        with mock.patch.object(self.m.os, "remove", once(os.remove)), mock.patch.object(self.m.os, "rmdir", once(os.rmdir)), \
+                mock.patch.object(self.m, "_same_disk_as_home", return_value=False):
+            self.assertIsNone(self.m.place_problem(os.path.join(d, "부서")))
+        self.assertEqual(len(held), 3)
+        self.assertEqual(os.listdir(d), [])
+
+    def test_always_held_probe_still_closes_within_a_second(self):
+        from unittest import mock
+        d = os.path.join(self.home, "늘")
+        os.makedirs(d)
+        busy, waits = PermissionError(errno.EACCES, "in use"), []
+        with mock.patch.object(self.m.os, "remove", side_effect=busy), mock.patch.object(self.m.os, "rmdir", side_effect=busy), \
+                mock.patch.object(self.m.time, "sleep", waits.append), \
+                mock.patch.object(self.m, "_same_disk_as_home", return_value=False):
+            got = self.m.place_problem(os.path.join(d, "부서"))
+        self.assertTrue(got.startswith("folder_no_write:"), got)
+        for n in os.listdir(d):
+            self.assertIn(n, got)
+        self.assertLess(sum(waits), 1)
+
     def test_undeletable_probe_after_confirm_is_named_as_leftover(self):
         rid = self.proposed_confirmed()
         cwd = self.req(rid)["cwd"]

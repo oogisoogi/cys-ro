@@ -318,6 +318,15 @@ for (const i of [0, 1]) test(`cysr_1131_48_shared_delete_${i}`, async () => {
   expectRetained(h, other, 2, rt);
 });
 
+// 겹친 두 탭을 잇달아 지우면 서로 「저쪽에 있다」 며 2 를 안 닫아 화면 밖에 남았다.
+test("cysr_1131_48_shared_delete_while_other_deleting", async () => {
+  const h = await restoreScene([ws(1, undefined, [1, 2]), ws(2, undefined, [2]), ws(3, SOURCE, [1])],
+    { "": [1, 2], [SOURCE]: [1] });
+  h.tabs[1].deleting = true;
+  await h.workspace(h.tabs[0]).click();
+  expect(h.closeCalls().map(c => c.args.surfaceId)).toEqual([1, 2]);
+});
+
 // 그룹 삭제도 각 탭의 목록만 보고 그룹 밖 탭과 겹친 2를 닫았다.
 test("cysr_1131_48_group_keeps_other_tab", async () => {
   const outside = ws(3, undefined, [2]);

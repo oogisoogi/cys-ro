@@ -2049,8 +2049,9 @@ function collectSids(node: Node | null, out: number[] = []): number[] {
 }
 
 // 본부는 한 소켓에 여러 탭이 있다. 옛 배치에 겹쳐 저장된 좌석은 마지막 탭을 지울 때만 닫는다.
+// 지울 때(except)는 지우는 중인 탭을 세지 않는다 — 두 탭을 잇달아 지우면 서로 미루다 셸이 화면 밖에 남는다.
 function workspaceHasSeat(sid: number, socket?: string, except?: Workspace): boolean {
-  return workspaces.some((w) => w !== except && (w.socket ?? undefined) === (socket ?? undefined) && collectSids(w.tree).includes(sid));
+  return workspaces.some((w) => w !== except && !(except && w.deleting) && (w.socket ?? undefined) === (socket ?? undefined) && collectSids(w.tree).includes(sid));
 }
 
 function replaceNode(node: Node, target: number, make: (old: Node) => Node | null): Node | null {

@@ -155,5 +155,27 @@ class WrapperTest(unittest.TestCase):
             subprocess.run([a], capture_output=True, timeout=10)
 
 
+@unittest.skipUnless(os.path.exists("/bin/bash"), "bash 없음")
+class ShimInstallTest(unittest.TestCase):
+    """1.1.33 N29 — install-mac-runtime-shims.sh 가 동봉 npm 의 내장 npmrc 에 전역 설치 자리를 적는다(없으면 멈춤)."""
+
+    def test_bundled_npm_gets_its_own_prefix(self):
+        t = tempfile.mkdtemp(prefix="cys-shim-")
+        self.addCleanup(shutil.rmtree, t, True)
+        os.makedirs(os.path.join(t, "git", "libexec", "git-core"))
+        npm = os.path.join(t, "node", "lib", "node_modules", "npm")
+        run = lambda: subprocess.run(["/bin/bash", os.path.join(REPO, "scripts", "install-mac-runtime-shims.sh"), t],
+                                     capture_output=True, text=True, timeout=10).returncode
+        self.assertEqual(run(), 2, "동봉 npm 이 없는데 지나갔다")
+        os.makedirs(npm)
+        with open(os.path.join(npm, "package.json"), "w") as fh:
+            fh.write("{}")
+        for _ in range(2):   # 멱등
+            self.assertEqual(run(), 0)
+            for rc in (os.path.join(npm, "npmrc"), os.path.join(t, "node", "etc", "npmrc")):   # 앱의 npm · 앱의 node 로 도는 다른 npm
+                with open(rc) as fh:
+                    self.assertEqual(fh.read(), "prefix=${HOME}/.local\n")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

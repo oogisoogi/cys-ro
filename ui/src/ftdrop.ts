@@ -50,7 +50,7 @@ export function relativize(abs: string, cwd: string | null): string {
 // 그 외=셸 인용. 끝에 공백 1개(연속 삽입 구분), 개행 없음.
 export function insertionText(
   paths: string[],
-  opts: { agent: boolean; isWin: boolean; cwd: string | null },
+  opts: { agent: boolean; isWin: boolean; cwd: string | null; shell?: string | null },
 ): string {
   if (opts.agent) {
     return (
@@ -62,7 +62,7 @@ export function insertionText(
         .join(" ") + " "
     );
   }
-  return shellQuoteJoin(paths, opts.isWin) + " ";
+  return shellQuoteJoin(paths, opts.isWin, opts.shell) + " ";
 }
 
 // 스트리밍 판정 — 마지막 PTY 출력이 threshold 안이면 에이전트 응답 중으로 본다(주입 확인 게이트).

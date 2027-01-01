@@ -5,6 +5,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { eventSock } from "./evsock";
 import { sameSocket } from "./wsreconcile";
+import { cdLine } from "./shellquote";
 import { emptyFeedText } from "./feedemergency";
 import { strayCloseKey } from "./viewkeys";
 import { mdKeeper } from "./views/chat/md";
@@ -175,18 +176,18 @@ describe("F6 — 대화 화면에서 연 컨트롤 센터의 「이동」 은 �
 });
 
 describe("1.1.30 G4 — 대화 화면의 파일 목록 메뉴가 안 보이는 좌석 입력줄에 글을 넣지 않는다(TICKET=cysr1130-join2-1231)", () => {
-  const world = (view: string, peek = false) => {
+  const world = (view: string, peek = false, win?: Map<string, Map<number, Any>>) => {
     const sent: string[] = [], said: string[] = [], items: Any[] = [];
     const rt: Any = { sid: 3, socket: "/t/base", peek, el: { classList: { add: () => {}, remove: () => {} } }, titleEl: { textContent: "마스터" } };
     const cw = { id: 1, socket: "/t/base", tree: { type: "pane", sid: 3 } };
     const f = load(["ftContextMenu", "injectRawToPane", "paneShownNow", "visibleSids"], {
       viewsBoot: { registry: { current: view } }, current: () => cw, panes: new Map([[paneKey(3, "/t/base"), rt]]), paneKey, seatModels: new Map(), collectSids: sids, focusedSid: 3,
-      seatVisible: () => true, shellQuote: (p: string) => `'${p}'`, navigator: { userAgent: "Mac" }, setTimeout: () => 0, invoke: async (c: string, a: Any) => void (c === "send_input" && sent.push(a.data)),
+      seatVisible: () => true, cdLine, seatListBySock: win ?? new Map(), navigator: { userAgent: win ? "Windows NT 10.0" : "Mac" }, setTimeout: () => 0, invoke: async (c: string, a: Any) => void (c === "send_input" && sent.push(a.data)),
       injectPathsToPane: (r: Any, p: string[]) => f.injectRawToPane(r, p.join(" ")), showCtxMenu: (_x: number, _y: number, m: Any[]) => void items.push(...m), toast: (_k: string, name: string, detail: string) => void said.push(`${name}: ${detail}`),
     });
     f.ftContextMenu({ clientX: 0, clientY: 0 }, "/w/폴더", true);
     const pick = async (s: string) => { items.find((i) => i.label.includes(s)).action(); await flush(); };
-    return { sent, said, pick, f, cw };
+    return { sent, said, pick, f, cw, items };
   };
   test("대화 화면 = 경로 · cd 어느 쪽도 넣지 않고 까닭을 말한다 · 작업 화면 = 종전대로 넣는다", async () => {
     const c = world("chat");
@@ -200,6 +201,21 @@ describe("1.1.30 G4 — 대화 화면의 파일 목록 메뉴가 안 보이는 �
     await w.pick("cd 텍스트 삽입");
     expect(w.sent).toEqual(["/w/폴더", "cd '/w/폴더'"]);
     expect(w.said.every((s) => s.startsWith("경로 삽입됨"))).toBe(true);
+  });
+  test("1.1.33 K4-2 — 윈도우 cd 는 그 좌석 · 그 소켓의 목록 줄에 적힌 셸로 고른다(키 없음 = 옛 데몬 = 종전 꼴 · null = PowerShell 꼴)", async () => {
+    const cd = async (rows: [string, Any][]) => {
+      const w = world("work", false, new Map(rows.map(([sock, row]) => [sock, new Map([[3, row]])])));
+      w.f.ftContextMenu({ clientX: 0, clientY: 0 }, "C:\\[a] $b", true);
+      w.items[w.items.length - 1].action();
+      await flush();
+      return w.sent[0];
+    };
+    const old = 'cd "C:\\[a] $b"', ps = "cd -LiteralPath 'C:\\[a] $b'";
+    expect(await cd([["/t/base", { shell: null }]])).toBe(ps);
+    expect(await cd([["/t/base", {}]])).toBe(old);
+    expect(await cd([])).toBe(old);
+    expect(await cd([["/t/base", { shell: "cmd.exe" }]])).toBe(old);
+    expect(await cd([["/t/base", {}], ["/t/dept", { shell: null }]])).toBe(old); // 다른 데몬의 값을 빌리지 않는다
   });
   test("보기 칸의 까닭은 그대로 먼저 말하고 · 닫기와 나누기가 쓰는 보이는 좌석 셈은 대화 화면에서도 안 바뀐다", async () => {
     const p = world("chat", true);

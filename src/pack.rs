@@ -4732,6 +4732,9 @@ fn write_atomic_flush(path: &Path, bytes: &[u8], mode: Option<u32>, how: Flush) 
     #[cfg(unix)]
     let mode = if fname == "schedule.json" && mode.is_none() {
         Some(existing_file_mode(path).unwrap_or(0o600) & 0o777)
+    } else if fname == "settings.json" && mode.is_none() {
+        // ★1.1.33(N30 곁): 훅 병합이 개인 `settings.json` 의 0600 을 0644 로 넓혔다 — 있던 파일은 그 권한으로 · 없던 파일은 종전(None) 그대로.
+        existing_file_mode(path).map(|m| m & 0o777)
     } else { mode };
     // ★H-CONC-3(2026-09-05): tmp 이름은 **호출마다 유일**해야 한다.
     //   종전 이름은 `.{fname}.tmp.{pid}` 로 **pid 당 하나로 고정**이었다. 프로세스가 다르면
@@ -14668,6 +14671,26 @@ if not P._event_hook_registered(settings, "UserPromptSubmit", "role-bootstrap.sh
         let src = include_str!("pack.rs");
         let at = src.find("pub fn write_atomic_mode(").unwrap();
         assert!(src[at..at + 6000].contains("file_replace_with_retry(&tmp, path, cfg!(windows)"));
+    }
+
+    /// ★1.1.33(N30 곁): 훅 병합이 개인 settings.json 의 권한을 넓히지도 좁히지도 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1133_n30_hook_merge_keeps_settings_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("cys-n30-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("settings.json");
+        let mode = || std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        for m in [0o600, 0o640, 0o644] {
+            std::fs::write(&p, "{\"model\":\"x\"}").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(m)).unwrap();
+            let added = merge_desired_hooks(&p, &d.join("pack"), &AWAKENING_HOOKS).unwrap();
+            assert!(!added.is_empty(), "시험이 파일을 안 썼다");
+            assert_eq!(mode(), m, "권한이 바뀌었다({m:o})");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// 시험용: `f` 동안 부탁한 내려쓰기 기록(놓일 이름 · 폴더인가 · 갈래).

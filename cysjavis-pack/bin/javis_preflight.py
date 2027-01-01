@@ -2577,14 +2577,16 @@ def _settings_rmw(settings_path, mutate, indent=2, require_lock=False, lock_time
         data = {}
         raw = b""
         existed = False   # r5(codex r4): 기존 파일을 실제로 읽었나 — 정리 길의 늦은 백업이 이것으로 정해진다
+        mode = 0o644      # 새 파일 = 종전 그대로 · 있던 파일 = 그 권한(1.1.33: 본인만 읽게 0600 해 둔 설정이 0644 로 넓어지던 것)
         # isfile 은 일시 거부도 False 로 접는다. 실제로 없을 때만 빈 설정에서 시작한다.
         try:
-            fd, _st = _open_unblocking_ro(settings_path, nofollow=True)
+            fd, st = _open_unblocking_ro(settings_path, nofollow=True)
         except FileNotFoundError:
             pass
         except (OSError, ValueError) as e:
             return "기존 settings.json 열기 실패 — 덮어쓰기 거부: %s (%s)" % (settings_path, e)
         else:
+            mode = stat.S_IMODE(st.st_mode) & 0o777
             try:
                 with os.fdopen(fd, "rb") as f:
                     raw = f.read()
@@ -2620,11 +2622,14 @@ def _settings_rmw(settings_path, mutate, indent=2, require_lock=False, lock_time
                 return "읽은 뒤 원본이 사라짐 — 쓰지 않음(이번 런 건너뜀): %s" % settings_path
         body = _settings_text(data, raw, indent=indent)
         if _lock is not None:
-            _lock.atomic_write_text(settings_path, body)
+            _lock.atomic_write_text(settings_path, body, mode=mode)
         else:                       # 팩 스큐(javis_lock 부재) — mkstemp 인라인 폴백
             fd, tmp = tempfile.mkstemp(dir=d or ".", prefix=".tmp-settings-")
             with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
                 f.write(body)
+            if existed:             # 새 파일은 종전(mkstemp 의 0600) 그대로
+                with contextlib.suppress(OSError):
+                    os.chmod(tmp, mode)
             os.replace(tmp, settings_path)
         return None
     finally:

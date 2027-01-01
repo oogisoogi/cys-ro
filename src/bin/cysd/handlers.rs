@@ -127,6 +127,22 @@ fn param_f64(params: &Value, key: &str) -> Option<f64> {
     })
 }
 
+/// ★1.1.33 좌석마다 본 대화의 계통 깊이(열쇠 = 좌석 pid · 만든 때). 계통은 `powershell -Command "claude …"` · `cmd /c claude.cmd` 같은
+/// 껍데기도 세므로 본 대화가 늘 2 인 좌석이 있다 — 「2 이상 = 보조」 로 못 가르고, 좌석이 받아들인 깊이와 견준다.
+fn seat_depths() -> &'static std::sync::Mutex<std::collections::HashMap<(u32, u64), usize>> {
+    static DEPTHS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(u32, u64), usize>>> = std::sync::OnceLock::new();
+    DEPTHS.get_or_init(Default::default)
+}
+
+fn seat_depth_key(s: &crate::state::Surface) -> (u32, u64) {
+    (s.pid, s.created_at.to_bits())
+}
+
+/// 좌석의 대화보다 깊은 발신 = 좌석 안에서 띄운 보조 claude. 기준을 아직 모르면 1. 못 읽음 · 0(좌석의 claude 도 못 봄)은 보조가 아니다(앞과 같음).
+fn is_seat_helper(s: &crate::state::Surface, lineage: Option<(usize, bool)>) -> bool {
+    lineage.is_some_and(|(d, _)| d > seat_depths().lock().unwrap().get(&seat_depth_key(s)).copied().unwrap_or(1))
+}
+
 /// statusline 보고(usage.report)의 rate 배열 파싱 — `[{label, used_pct, resets_at?}]`.
 /// 부재·비배열·필드 누락 항목은 안전하게 건너뛴다(빈 벡터 = rate 배지 없음).
 fn parse_report_rate(params: &Value) -> Vec<crate::usage::RateWindow> {
@@ -13322,14 +13338,35 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     }
                 }
             };
-            hand_over(false);
-            // ★R3-1: 덮어쓰기는 종전과 같다 — 직전 값을 함께 꺼내 clear 연속성 판정(ⓐ)에 쓴다.
-            let prev_registered = std::mem::replace(
-                &mut *surface.registered_transcript.lock().unwrap(),
-                Some(path.clone()),
-            );
+            let repin_on = crate::usage::clear_repin_enabled();
+            let meta = surface.agent_meta.lock().unwrap().clone();
+            let agent = meta.as_ref().map(|(a, _)| a.clone());
+            let agent_bin = meta
+                .as_ref()
+                .map(|(_, b)| b.rsplit(['/', '\\']).next().unwrap_or(b).to_string())
+                .unwrap_or_default();
+            // 계통 판독은 락 밖 · 등록 1회당 최대 1번(판정·기준 갱신이 같은 값을 나눠 쓴다).
+            let root_pid = surface.pid;
+            let lineage_memo: std::cell::OnceCell<Option<(usize, bool)>> = std::cell::OnceCell::new();
+            let lineage = || {
+                *lineage_memo.get_or_init(|| {
+                    caller_pid.and_then(|cp| crate::usage::clear_lineage(root_pid, cp, &agent_bin))
+                })
+            };
+            // ★1.1.33 좌석 안의 보조 claude(`claude -p` 등)가 낸 등록은 좌석의 대화를 바꾸지 않는다. 앞에는 수집기가 이 값을 따라가
+            //   수치와 복원 번호까지 보조의 것으로 저장해, 다시 켜면 엉뚱한 대화가 이어졌다. 지킬 등록이 없으면 받아들인다.
+            let prev_registered = surface.registered_transcript.lock().unwrap().clone();
+            let seen = (repin_on && caller_sid == Some(sid) && agent.as_deref().is_some_and(cys::is_claude_agent)).then(&lineage).flatten();
+            let helper = prev_registered.is_some() && is_seat_helper(&surface, seen);
+            if !helper {
+                if let Some((d, _)) = seen.filter(|(d, _)| *d > 0) {
+                    seat_depths().lock().unwrap().insert(seat_depth_key(&surface), d);
+                }
+                hand_over(false);
+                *surface.registered_transcript.lock().unwrap() = Some(path.clone());
+            }
             daemon.bus.publish(
-                "usage.session_registered",
+                if helper { "usage.session_register_skipped" } else { "usage.session_registered" },
                 "usage",
                 Some(sid),
                 json!({"transcript": path, "surface_ref": cys::surface_ref(sid)}),
@@ -13342,24 +13379,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   claude 좌석 · 킬스위치 켜짐일 때만) — 실측(2026-09-26 · 샌드박스 · 좌석 안 발신 20회) 등록 왕복 p50
             //   release 약 20ms(판독 없는 debug 종전 6.2ms). SessionStart 1회당 1번이고 블로킹 풀에서 락 없이 돈다.
             let source = param_str(&params, "source");
-            let repin_on = crate::usage::clear_repin_enabled();
-            let meta = surface.agent_meta.lock().unwrap().clone();
-            let agent = meta.as_ref().map(|(a, _)| a.clone());
-            let agent_bin = meta
-                .as_ref()
-                .map(|(_, b)| b.rsplit(['/', '\\']).next().unwrap_or(b).to_string())
-                .unwrap_or_default();
             // ★리뷰 F3: 연속성 기준(ⓐ) = 직전 등록 — 단 좌석 최상위 훅이 아니라고 **증명된** 등록(좌석 안 `claude -p`
             //   헬퍼의 startup · 도구 셸의 직접 호출)은 건너뛴 값(`repin_anchor`). 기준이 아직 없으면 직전 등록(종전 의미).
             let prev_anchor = surface.repin_anchor.lock().unwrap().clone().or_else(|| prev_registered.clone());
-            // 계통 판독은 락 밖 · 등록 1회당 최대 1번(판정·기준 갱신이 같은 값을 나눠 쓴다).
-            let root_pid = surface.pid;
-            let lineage_memo: std::cell::OnceCell<Option<(usize, bool)>> = std::cell::OnceCell::new();
-            let lineage = || {
-                *lineage_memo.get_or_init(|| {
-                    caller_pid.and_then(|cp| crate::usage::clear_lineage(root_pid, cp, &agent_bin))
-                })
-            };
             if source.as_deref() == Some("clear") && repin_on {
                 let current = surface.agent_session_id.lock().unwrap().clone();
                 let prev_stem = prev_anchor
@@ -13443,14 +13465,14 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             }
             // ★리뷰 F3: 연속성 기준 갱신 — 좌석 최상위 훅이 아니라고 증명된 등록(이 좌석 자손 발신 · claude 좌석 ·
             //   킬스위치 켜짐일 때만 판독)은 기준을 옮기지 않는다. 그 밖(판독 불가·익명·비 claude·꺼짐)은 종전처럼 옮긴다.
-            //   사용량 귀속(`registered_transcript`)은 위에서 종전대로 이미 덮었다 — 이 줄은 재핀 판정 기준만 다룬다.
+            //   사용량 귀속(`registered_transcript`)은 위에서 이미 정했다 — 이 줄은 재핀 판정 기준만 다룬다.
             let not_top = repin_on
                 && agent.as_deref() == Some("claude")
                 && caller_sid == Some(sid)
                 && crate::usage::lineage_proves_not_top_hook(lineage());
             *surface.repin_anchor.lock().unwrap() = if not_top { prev_anchor } else { Some(path.clone()) };
             // 같은 대화를 다른 계정에서 다시 열었으면 그 계정을 지금 읽어 적는다(감시 틱 앞에 꺼지면 앞 계정으로 되살아났다).
-            if !not_top {
+            if !helper && !not_top {
                 crate::usage::observe_reopened_account(daemon, &surface, prev_registered.as_deref(), &path);
             }
             Reply::Single(ok_response(&id, json!({"surface_id": sid})))
@@ -13567,6 +13589,23 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         None
                     }
                 };
+            }
+            // ★1.1.33 보조 claude 의 상태줄은 계정 한도(위)까지만 쓰고 좌석의 수치 · 제목 · 60% 임계는 안 바꾼다. 계통 판독은 비싸서
+            //   등록된 대화와 다른 보고에만 한다. 같은 보고인데 기준을 모르면(데몬만 다시 뜬 좌석 등) 한 번 읽어 배운다.
+            if caller_sid == Some(sid) && cys::is_claude_agent(&agent) && crate::usage::clear_repin_enabled() {
+                let registered = surface.registered_transcript.lock().unwrap().clone();
+                let own = registered.as_deref() == param_str(&params, "session_file").as_deref();
+                let key = seat_depth_key(&surface);
+                if registered.is_some() && (!own || !seat_depths().lock().unwrap().contains_key(&key)) {
+                    let bin = surface.agent_meta.lock().unwrap().as_ref().map(|(_, b)| b.rsplit(['/', '\\']).next().unwrap_or(b).to_string());
+                    let seen = caller_pid.zip(bin).and_then(|(cp, bin)| crate::usage::clear_lineage(surface.pid, cp, &bin));
+                    if own {
+                        // 못 읽는 곳(윈도우의 끊긴 사슬 등)은 보고마다 다시 읽지 않게 「견주지 않음」 으로 적는다.
+                        seat_depths().lock().unwrap().insert(key, seen.map_or(usize::MAX, |(d, _)| d.max(1)));
+                    } else if is_seat_helper(&surface, seen) {
+                        return Reply::Single(ok_response(&id, json!({"surface_id": sid, "skipped": "helper"})));
+                    }
+                }
             }
             *surface.observed_usage.lock().unwrap() = Some(crate::usage::ObservedUsage {
                 agent: agent.clone(),
@@ -29586,7 +29625,7 @@ mod tests {
         );
     }
 
-    /// ★리뷰 F3: 좌석 안 `claude -p` 헬퍼(계통 2)의 **startup** 등록은 사용량 귀속은 종전대로 덮지만 연속성 기준은
+    /// ★리뷰 F3: 좌석 안 `claude -p` 헬퍼(계통 2)의 **startup** 등록은 사용량 귀속(1.1.33)도 연속성 기준도
     /// 옮기지 않는다 — 수정 전: 헬퍼 1회 뒤 좌석 자신의 /clear 가 discontinuous 로 거부돼 재기동 때까지 재핀이 꺼졌다.
     #[test]
     fn r3_1_nested_helper_startup_does_not_disable_seat_clear() {
@@ -29597,8 +29636,8 @@ mod tests {
         let _ = usage_register_src(&daemon, own, &r3_1_path(R3_N), Some("startup"), Some(994_341));
         assert_eq!(
             daemon.surfaces.lock().unwrap()[&own].registered_transcript.lock().unwrap().as_deref(),
-            Some(r3_1_path(R3_N).as_str()),
-            "사용량 귀속(registered_transcript)은 종전대로 매 등록 덮어야 한다(이 수정의 범위 밖)"
+            Some(r3_1_path(R3_A).as_str()),
+            "보조의 등록이 좌석의 대화를 덮었다 — 수집기가 따라가 복원 번호까지 보조의 것이 된다"
         );
         crate::usage::clear_lineage_seam::set(Some(Some(1)));
         let _ = usage_register_src(&daemon, own, &r3_1_path(R3_B), Some("clear"), Some(994_341));
@@ -29611,6 +29650,104 @@ mod tests {
         crate::usage::clear_lineage_seam::set(Some(Some(1)));
         let _ = usage_register_src(&daemon, own, &r3_1_path(R3_C), Some("clear"), Some(994_341));
         assert_eq!(r3_1_pin(&daemon, own).as_deref(), Some(R3_B), "판독 불가 등록 뒤에는 종전 동작(핀 유지)이어야 한다");
+    }
+
+    /// 수집기를 진짜로 한 번 돌린다(등록 경로를 따라가 핀을 옮기고 저장하는 자리).
+    fn cysr_1133_collect_once(daemon: &Arc<Daemon>) {
+        let _poll = cys::pack::EnvGuard::set("CYS_USAGE_POLL_SECS", "1");
+        let _outside = cys::pack::EnvGuard::set("CYS_USAGE_EXTERNAL_SECS", "0"); // 이 맥의 진짜 대화 폴더를 훑지 않는다
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            crate::usage::spawn_usage_collector(daemon.clone());
+            tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+        });
+    }
+
+    /// 앞 판은 좌석에서 `claude -p` 를 한 번 부르면 수치 · 60% 통보 · 복원 번호가 모두 보조의 것이 됐다.
+    #[test]
+    fn cysr_1133_helper_keeps_seat_usage_and_resume() {
+        let daemon = isolated_daemon();
+        let sid = r3_1_seat(&daemon, "worker-1", R3_A, 994_361);
+        let s = daemon.get_surface(sid).unwrap();
+        let pid = Some(994_361);
+        let home = crate::state::state_dir(&daemon.socket_path);
+        let file = seat_profile(&home, ".claude-3", "u-1133", "seat@example.test", false);
+        set_config_dir(&daemon, sid, &home.join(".claude-3"));
+        let b = std::path::Path::new(&file).with_file_name(format!("{R3_B}.jsonl")).to_string_lossy().into_owned();
+        *s.title.lock().unwrap() = "372 · scripts".into();
+        crate::governance::persist_topology(&daemon);
+        let a = r3_1_path(R3_A);
+        usage_report(&daemon, sid, json!({"session_file": a, "ctx_pct": 40, "model": "Opus 4.1"}), pid);
+
+        crate::usage::clear_lineage_seam::set(Some(Some(2)));
+        assert_eq!(usage_register_src(&daemon, sid, &b, Some("startup"), pid)["ok"], json!(true));
+        let report = json!({"session_file": b, "ctx_pct": 75, "model": "Claude Sonnet 5", "rate": [{"label": "5h", "used_pct": 97.0}]});
+        assert_eq!(usage_report(&daemon, sid, report, pid)["ok"], json!(true));
+        cysr_1133_collect_once(&daemon);
+        assert_eq!(r3_1_pin(&daemon, sid).as_deref(), Some(R3_A), "복원 번호가 보조의 대화가 됐다");
+        assert_eq!(r3_1_topology_pin(&daemon, "worker-1").as_deref(), Some(R3_A));
+        assert_eq!(s.registered_transcript.lock().unwrap().as_deref(), Some(a.as_str()));
+        let u = s.observed_usage.lock().unwrap().clone().unwrap();
+        assert_eq!((u.session_file, u.ctx_pct), (a, Some(40)));
+        assert_eq!(*s.title.lock().unwrap(), "372 · Opus · scripts");
+        assert!(threshold_events(&daemon, sid).is_empty());
+        assert_eq!(usage_updated_count(&daemon, sid), 1);
+        assert_eq!(named_events(&daemon, sid, "usage.session_register_skipped").len(), 1);
+        // 계정의 한도는 보조도 함께 쓴다 — 그 값은 버리지 않는다.
+        assert_eq!(crate::accounts::alert_rates(&daemon), vec![("seat@example.test".to_string(), "5h".to_string(), 97.0)]);
+
+        // 보조가 다녀간 뒤 본 대화의 /clear 와 보고.
+        crate::usage::clear_lineage_seam::set(Some(Some(1)));
+        let c = r3_1_path(R3_C);
+        usage_register_src(&daemon, sid, &c, Some("clear"), pid);
+        assert_eq!(r3_1_topology_pin(&daemon, "worker-1").as_deref(), Some(R3_C));
+        usage_report(&daemon, sid, json!({"session_file": c, "ctx_pct": 75}), pid);
+        assert_eq!(s.observed_usage.lock().unwrap().as_ref().unwrap().session_file, c);
+        assert_eq!(threshold_events(&daemon, sid).len(), 1, "본 대화의 60% 통보가 사라졌다");
+    }
+
+    /// 껍데기를 거쳐 뜬 좌석(윈도우 `powershell -Command "claude …"` · `claude.cmd`)은 본 대화가 늘 2 다 — 본 대화를 보조로 몰지 않는다.
+    #[test]
+    fn cysr_1133_wrapped_seat_is_not_its_own_helper() {
+        let daemon = isolated_daemon();
+        for (n, first_unread) in [(994_362, false), (994_363, true)] {
+            let sid = r3_1_seat(&daemon, &format!("worker-{n}"), R3_A, n);
+            let s = daemon.get_surface(sid).unwrap();
+            *s.registered_transcript.lock().unwrap() = None;
+            let report = |stem: &str| {
+                usage_report(&daemon, sid, json!({"session_file": r3_1_path(stem), "ctx_pct": 35}), Some(n));
+                s.observed_usage.lock().unwrap().as_ref().unwrap().session_file == r3_1_path(stem)
+            };
+            let register = |stem: &str| {
+                usage_register(&daemon, sid, &r3_1_path(stem), Some(n));
+                *s.registered_transcript.lock().unwrap() == Some(r3_1_path(stem))
+            };
+            // 첫 등록 때만 사슬을 못 읽은 좌석도 제 보고에서 기준을 배운다.
+            crate::usage::clear_lineage_seam::set(Some((!first_unread).then_some(2)));
+            assert!(register(R3_A));
+            crate::usage::clear_lineage_seam::set(Some(Some(2)));
+            assert!(report(R3_A) && register(R3_B) && report(R3_B) && report(R3_C), "{first_unread}");
+            crate::usage::clear_lineage_seam::set(Some(Some(4)));
+            assert!(!register(R3_N) && !report(R3_N), "{first_unread}: 더 깊은 보조를 못 갈랐다");
+        }
+    }
+
+    /// 사슬을 못 읽는 곳 · 끔(`CYS_CLEAR_REPIN=0`)은 앞과 같다.
+    #[test]
+    fn cysr_1133_unknown_or_off_is_as_before() {
+        let daemon = isolated_daemon();
+        for (n, depth, env) in [(994_364, None, None), (994_365, Some(2), Some("0".to_string()))] {
+            let sid = r3_1_seat(&daemon, &format!("worker-{n}"), R3_A, n);
+            let s = daemon.get_surface(sid).unwrap();
+            crate::usage::clear_lineage_seam::set(Some(depth));
+            crate::usage::clear_repin_env_seam::set(Some(env));
+            for stem in [R3_A, R3_B] {
+                usage_report(&daemon, sid, json!({"session_file": r3_1_path(stem), "ctx_pct": 35}), Some(n));
+                assert_eq!(s.observed_usage.lock().unwrap().as_ref().unwrap().session_file, r3_1_path(stem));
+            }
+            usage_register(&daemon, sid, &r3_1_path(R3_B), Some(n));
+            assert_eq!(*s.registered_transcript.lock().unwrap(), Some(r3_1_path(R3_B)));
+        }
     }
 
     /// ★리뷰 F3: 끝난(exited) 좌석이 쥔 세션도 가져오지 않는다 — /clear 의 새 세션 id 는 어느 좌석과도 같을 수 없다.

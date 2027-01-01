@@ -482,12 +482,7 @@ pub fn surface_exited_payload(sid: u64, role: Option<String>, agent: Option<Stri
 /// ★유계(무한 적체 금지 — 4군 ①): TTL + 항목 수 + 바이트 상한을 동시에 둔다. 초과·만기분은
 /// **조용히 사라지지 않고** `queue.dropped` 로 사유를 달고 발행된다(`parked_overflow`·
 /// `parked_expired`). 죽은 역할이 영원히 메모리를 물고 있지 못한다.
-/// ★r2 개정(2026-09-23) — 기준점이 **배치 주차 시각**에서 **항목의 `enqueued_at`**(= 그 지시가
-/// 미배달로 지낸 시간)으로 바뀌었다. 왜: 같은 자리가 두 라운드 연속 뚫렸다(r1 ⑵ 무한 연장 ·
-/// r2 #2 즉시 만기 · r2 #3 상한↔만기 충돌 = BLOCK). 세 지적 전부 **배치 단위 시각 장부**(`base_at`)를
-/// 유지하려다 생긴 것이다 — 술어를 정교하게 만드는 대신 **재는 계열을 바꿔** 그 장부를 없앤다.
-/// 부수 이득: 발신자에게 의미 있는 값은 애초에 「내 지시가 얼마나 오래 미배달인가」다.
-/// `enqueued_at` 은 이미 있고 WAL 로 영속되며 레거시 항목도 복원 시각으로 합성된다(0.0 금지 규약).
+/// ★1.1.31(w20-cysr-46) 10분은 글마다 맡긴 때부터 센다. 발송 시각과 원래 수명은 승계 뒤에도 그대로 쓴다.
 pub const PARKED_QUEUE_TTL_SECS: f64 = 600.0;
 /// 역할당 주차 항목 수 상한(초과 시 **오래된 것부터** 버린다 — 최신 지시가 살아남는 쪽이 안전).
 pub const PARKED_QUEUE_MAX_ENTRIES: usize = 32;
@@ -498,12 +493,102 @@ pub const PARKED_QUEUE_MAX_BYTES: usize = 256 * 1024;
 #[derive(Debug, Clone)]
 pub struct ParkedQueue {
     pub entries: Vec<QueueEntry>,
-    /// **처음** 주차된 시각(epoch) — ★관측 전용이다(`waited_secs` 표기). **만기 판정에 쓰지 마라** —
-    /// 판정은 항목별 `enqueued_at` 이다(r2 개정 사유는 `PARKED_QUEUE_TTL_SECS` doc 참조).
+    /// 처음 주차한 시각은 waited_secs 표기용이다. 만기는 글마다 따로 잰다.
     pub parked_at: f64,
     /// **처음** 주차한 좌석(감사·이벤트 표기용). 병합돼도 덮어쓰지 않는다 — 덮어쓰면 옛 항목이 새
     /// 좌석에서 온 것처럼 보고된다(r2 #5 정보 왜곡).
     pub from_surface: u64,
+}
+
+/// 같은 잠금 안에서 역할별 글과 글별 시각을 함께 옮긴다. 병합해도 먼저 온 글의 시계는 그대로다.
+#[derive(Default)]
+pub struct ParkedQueues {
+    by_role: HashMap<String, ParkedQueue>,
+    since: HashMap<String, f64>,
+}
+
+impl std::ops::Deref for ParkedQueues {
+    type Target = HashMap<String, ParkedQueue>;
+    fn deref(&self) -> &Self::Target {
+        &self.by_role
+    }
+}
+
+impl std::ops::DerefMut for ParkedQueues {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.by_role
+    }
+}
+
+impl ParkedQueue {
+    /// 주차 시각이 없는 항목만 발송 시각 기준으로 센다. 팀 정지분은 종전 계산에 한 번만 맡긴다.
+    fn partition_parked(
+        &mut self,
+        since: &mut HashMap<String, f64>,
+        now: f64,
+        teams: &crate::team::TeamBook,
+    ) -> Vec<QueueEntry> {
+        let (alive, gone): (Vec<_>, Vec<_>) = self.entries.drain(..).partition(|e| {
+            let start = since.get(&e.id).copied().unwrap_or(e.enqueued_at);
+            // parked_alive는 발송부터 재므로 맡기기 전 시간을 뺀다.
+            crate::team::parked_alive(teams, e, now - (start - e.enqueued_at))
+        });
+        for e in &gone {
+            since.remove(&e.id);
+        }
+        self.entries = alive;
+        gone
+    }
+}
+
+impl ParkedQueues {
+    pub(crate) fn take_and_partition_parked(
+        &mut self,
+        role: &str,
+        now: f64,
+        teams: &crate::team::TeamBook,
+    ) -> Option<(ParkedQueue, Vec<QueueEntry>)> {
+        let mut pq = self.by_role.remove(role)?;
+        let gone = pq.partition_parked(&mut self.since, now, teams);
+        for e in &pq.entries {
+            self.since.remove(&e.id);
+        }
+        Some((pq, gone))
+    }
+}
+
+/// 두 파일의 중복과 다음 번호를 먼저 정한 뒤, 표지가 있는 활성 행만 역할별로 돌려놓는다.
+/// 이미 10분이 지난 글도 여기서 버리지 않는다. 걷이나 승계가 사본과 묘비를 남긴다.
+fn restore_parked(rows: &mut Vec<Value>) -> ParkedQueues {
+    let mut parked = ParkedQueues::default();
+    rows.retain(|row| {
+        if row["parked"] != true || !row["expired_at"].is_null() {
+            return true;
+        }
+        let (Some(role), Some(from_surface)) = (
+            row["role"].as_str().filter(|r| !r.is_empty()),
+            row["surface_id"].as_u64(),
+        ) else {
+            return true;
+        };
+        let mut entry = queue_entry_from_row(row);
+        // 시각이 깨졌다고 재시작 때부터 10분을 새로 주지 않는다.
+        let at = row["parked_at"].as_f64().filter(|t| *t > 0.0).unwrap_or(entry.enqueued_at);
+        entry.ttl_secs = match row.get("original_ttl_secs") {
+            Some(Value::Null) => None,
+            Some(v) if v.is_u64() => v.as_u64(),
+            _ => entry.ttl_secs, // 손상된 원래 수명은 구판용 수명으로
+        };
+        parked.since.insert(entry.id.clone(), at);
+        let pq = parked.by_role.entry(role.to_string()).or_insert_with(|| ParkedQueue {
+            entries: Vec::new(),
+            parked_at: at,
+            from_surface,
+        });
+        pq.entries.push(entry);
+        false
+    });
+    parked
 }
 
 /// 주차 상한 적용(순수) — 반환 `(보존, 버림)`. 버림은 **오래된 것부터**다.
@@ -789,9 +874,7 @@ pub fn queue_role_parked_payload(role: &str, from_surface: u64, parked: &[QueueE
 ///   ⑵**TTL 무한 연장**: 병합 때 `parked_at` 을 `now` 로 덮어써, 같은 역할에 주차가 반복되면 오래된
 ///     항목의 만기가 계속 뒤로 밀렸다(유계 주장이 거짓이 된다). ⇒ **살아있는 배치의 시각을 보존**하고,
 ///     이미 만기인 배치는 병합하지 않고 만기로 내보낸다.
-///   ⇒ TTL 은 이제 「그 역할에 **처음 주차된 시각**」부터 잰다. 부수 효과를 정직하게 적는다: 늙어가는
-///     배치에 새로 병합된 항목은 TTL 을 온전히 못 받는다(무한 연장보다 이 편이 안전하다 — 유계가
-///     거짓이 되는 것보다 낫고, 사라질 때는 사유가 붙는다).
+///   ★1.1.31 병합할 때에도 각 글이 맡겨진 시각을 지킨다.
 pub fn park_queue_for_role(
     daemon: &Arc<Daemon>,
     role: &str,
@@ -802,12 +885,13 @@ pub fn park_queue_for_role(
     let mut map = daemon.parked_queues.lock().unwrap();
     // ⑴ 게으른 만기 회수 — **지우지 말고 꺼낸다**(호출부가 사유를 달아 발행한다).
     //    걷이 규칙은 워치독 스윕(`governance::sweep_parked_queues`)과 **같은 함수**를 지난다(사본 0).
-    let mut expired = drain_expired_parked_locked(&mut map, now, &daemon.teams);
+    let expired = drain_expired_parked_locked(&mut map, now, &daemon.teams);
     // ⑵ 이 역할의 기존 배치에 **뒤에 붙인다**(시간 순서 보존). 위 걷이가 만기 항목을 이미 빼 갔으므로
     //    남은 것은 전부 살아 있다 — 만기 분기가 여기 없는 것이 정상이다(r2 #5 죽은 코드 제거).
-    //    ★시각 장부(base_at)가 사라졌다: 만기는 항목별 `enqueued_at` 으로 재므로 배치에 시각을 부여할
-    //    이유가 없다. `parked_at`·`from_surface` 는 **처음** 값을 보존한다(관측·감사 전용 · r2 #5 왜곡 차단).
-    let prev = map.remove(role);
+    for e in &entries {
+        map.since.insert(e.id.clone(), now);
+    }
+    let prev = map.by_role.remove(role);
     let first_at = prev.as_ref().map(|pq| pq.parked_at).unwrap_or(now);
     let first_from = prev.as_ref().map(|pq| pq.from_surface).unwrap_or(from_surface);
     let mut merged = prev.map(|pq| pq.entries).unwrap_or_default();
@@ -818,12 +902,15 @@ pub fn park_queue_for_role(
     merged.extend(entries);
     let (keep, dropped) =
         parked_cap_split(merged, PARKED_QUEUE_MAX_ENTRIES, PARKED_QUEUE_MAX_BYTES);
+    for e in &dropped {
+        map.since.remove(&e.id);
+    }
     let (old, new): (Vec<QueueEntry>, Vec<QueueEntry>) =
         dropped.into_iter().partition(|e| prev_ids.contains(&e.id));
     let evicted: Vec<(u64, Vec<QueueEntry>)> =
         [(first_from, old), (from_surface, new)].into_iter().filter(|(_, v)| !v.is_empty()).collect();
     if !keep.is_empty() {
-        map.insert(
+        map.by_role.insert(
             role.to_string(),
             ParkedQueue { entries: keep.clone(), parked_at: first_at, from_surface: first_from },
         );
@@ -886,31 +973,19 @@ pub(crate) fn park_and_publish(
 /// 않는다** — 발신자 입장에서는 배달도 유실 통지도 없는 무한 침묵이다(적체 자체는 상한이 막지만,
 /// 「무음 유실 0」 주장은 그 침묵으로 다시 거짓이 된다).
 pub fn drain_expired_parked_locked(
-    map: &mut HashMap<String, ParkedQueue>,
+    map: &mut ParkedQueues,
     now: f64,
     teams: &crate::team::TeamBook,
 ) -> Vec<(String, u64, Vec<QueueEntry>)> {
     let mut out: Vec<(String, u64, Vec<QueueEntry>)> = Vec::new();
-    let mut emptied: Vec<String> = Vec::new();
-    for (role, pq) in map.iter_mut() {
-        // ★항목별 판정 — 배치가 함께 늙지 않는다. 그래서 「새 지시가 옛 배치 시각을 물려받아 억울하게
-        //   즉시 폐기」(r2 #2·#3)가 **성립할 수 없다**: 각 지시는 자기 미배달 시간만큼만 산다.
-        let (alive, gone): (Vec<QueueEntry>, Vec<QueueEntry>) = pq
-            .entries
-            .drain(..)
-            // (조각 6b · codex 1R M5) 주차 중 팀 정지 크레딧을 뺀다(없으면 0 = 종전 식 그대로).
-            .partition(|e| crate::team::parked_alive(teams, e, now));
-        pq.entries = alive;
+    let since = &mut map.since;
+    map.by_role.retain(|role, pq| {
+        let gone = pq.partition_parked(since, now, teams);
         if !gone.is_empty() {
             out.push((role.clone(), pq.from_surface, gone));
         }
-        if pq.entries.is_empty() {
-            emptied.push(role.clone());
-        }
-    }
-    for k in emptied {
-        map.remove(&k);
-    }
+        !pq.entries.is_empty()
+    });
     out
 }
 
@@ -4992,14 +5067,8 @@ pub struct Daemon {
     /// 죽으면 그 큐를 폐기하지 않고 여기 둔다. 같은 역할을 받는 다음 좌석이 상속한다
     /// (`handlers::inherit_parked_queue`). 유계 = TTL·항목수·바이트 상한(`PARKED_QUEUE_*`).
     ///
-    /// ★1.1.30(TICKET=cysr1130-vendcore-1230 N4 ㉯) 이제 `persist_queue_state` 가 주차분도 역할 행으로 싣는다 — 데몬이 다시 뜨면 보존소
-    /// (`restored_queue`)로 돌아와 같은 역할의 좌석으로 간다. 아래 문단은 그 앞 판의 기록이다.
-    /// ⚠**보장 범위(정직) — 이 원장은 WAL 영속이 아니다.** 데몬이 재기동하면 주차분은 사라진다
-    /// (`persist_queue_state` 는 좌석의 `pending_queue` 만 싣는다). **회귀는 아니다**: 종전에는
-    /// 같은 항목이 좌석 종료 시점에 이미 폐기됐으므로 재기동 생존이 애초에 0 이었다. 이 수리가
-    /// 넓힌 것은 「같은 데몬 안에서 좌석이 교체되는 창」이고, 그 창이 09-22 VM 사고의 창이다
-    /// (357.7초 · 데몬 재기동 0회). 재기동을 넘겨야 한다면 별 과제다 — 여기서 그렇다고 말하지 않는다.
-    pub parked_queues: Mutex<HashMap<String, ParkedQueue>>,
+    /// 1.1.31부터 표지가 있는 행은 다시 이곳으로, 구판의 표지 없는 행은 종전대로 restored_queue로 간다.
+    pub parked_queues: Mutex<ParkedQueues>,
     /// ★T-0147-4: 생성자 원장 — 새 surface_id → (생성을 요청한 발신 surface_id, epoch초).
     /// `surface.create`가 pane 안에서 호출됐을 때(발신이 surface로 해석될 때)만 기록한다.
     ///
@@ -7450,6 +7519,7 @@ impl Daemon {
             .max()
             .map(|m| m.saturating_add(1))
             .unwrap_or(1);
+        let parked_queues = restore_parked(&mut restored_qentries);
         // T7 E1-3: 영속 분석 DB는 socket_path가 struct로 move되기 전에 연다.
         let analytics_conn = crate::analytics::open(&socket_path);
         // C0: 채널 계층 DB(channels.db)도 move 전에 연다. 무결 필수 — open 실패 시 None(모듈 비활성).
@@ -7495,7 +7565,7 @@ impl Daemon {
             inject_locks: Mutex::new(HashMap::new()),
             create_idem: Mutex::new(HashMap::new()),
             permission_modes: Mutex::new(HashMap::new()),
-            parked_queues: Mutex::new(HashMap::new()),
+            parked_queues: Mutex::new(parked_queues),
             create_owner: Mutex::new(HashMap::new()),
             created_by: Mutex::new(HashMap::new()),
             reclaim_cancelled: Mutex::new(HashMap::new()),
@@ -8093,15 +8163,24 @@ impl Daemon {
             }
             drop(surfaces);
             // ★1.1.30(N4 ㉯) 역할 주차분도 싣는다(락 순서 끝 = 말단) — 안 실으면 좌석이 꺼진 뒤 10분 안에 데몬이 다시 뜰 때 말없이 사라진다.
-            for (role, pq) in self.parked_queues.lock().unwrap().iter() {
+            let parked = self.parked_queues.lock().unwrap();
+            for (role, pq) in parked.iter() {
                 for e in &pq.entries {
                     if seen.insert(e.id.clone()) {
-                        // 수명 = 주차와 같은 10분 — 다시 뜬 뒤에도 늦은 지시가 새 좌석에 들어가지 않고, 지나면 보낸 쪽에 만료를 알린다.
-                        let e = QueueEntry { ttl_secs: Some(PARKED_QUEUE_TTL_SECS as u64), ..e.clone() };
-                        entries.push(queue_entry_row(pq.from_surface, &Some(role.clone()), &e));
+                        let mut row = queue_entry_row(pq.from_surface, &Some(role.clone()), e);
+                        // 구판은 600만 읽는다. 팀 정지분은 저장본의 두 시계에서만 한 번씩 빼 둔다.
+                        let credit = self.teams.parked_credit(&e.id);
+                        let start = parked.since.get(&e.id).copied().unwrap_or(e.enqueued_at);
+                        row["parked"] = json!(true);
+                        row["parked_at"] = json!(start + credit);
+                        row["paused_total_secs"] = json!(e.paused_total_secs + credit);
+                        row["original_ttl_secs"] = json!(e.ttl_secs);
+                        row["ttl_secs"] = json!(PARKED_QUEUE_TTL_SECS as u64);
+                        entries.push(row);
                     }
                 }
             }
+            drop(parked);
             Self::snapshot_restored(&restored, &restored_expired, &mut entries, &mut expired_entries, &mut seen);
         }
         // (아래 주석은 위 `snapshot_restored` 호출의 근거다 — 함수 정의는 이 파일 하단.)

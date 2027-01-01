@@ -1280,23 +1280,14 @@ fn inherit_parked_queue(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>,
     let disk = daemon.hold_queue_disk();
     let now = crate::state::now_epoch();
     let Some((surfaces, mut nq)) = governance::lock_live_queue(daemon, next) else { return };
-    let taken = daemon.parked_queues.lock().unwrap().remove(role);
-    let Some(mut pq) = taken else {
-        return;
-    };
+    let taken = daemon.parked_queues.lock().unwrap()
+        .take_and_partition_parked(role, now, &daemon.teams);
+    let Some((mut pq, gone)) = taken else { return };
     let waited = now - pq.parked_at;
-    // ★r2 개정: 만기는 **항목별**(`enqueued_at`)로 가른다 — 배치 전체를 한 시각으로 재던 종전 판본은
-    //   「새 지시가 옛 배치 시각을 물려받아 즉시 폐기」(r2 #2·#3)를 만들었다. 이제 늙은 것만 나간다.
-    let (alive, gone): (Vec<crate::state::QueueEntry>, Vec<crate::state::QueueEntry>) = pq
-        .entries
-        .drain(..)
-        // (조각 6b · codex 1R M5) 주차 중 팀 정지 크레딧을 뺀다(없으면 0 = 종전 식 그대로 · 스윕과 같은 함수).
-        .partition(|e| crate::team::parked_alive(&daemon.teams, e, now));
     // ★(TICKET=cysr-1122-slowhooks F2) 만기 알림 1줄 — 상속 호출 1회당 **최대 1건**(만기 항목마다가 아니다).
     //   알림 항목끼리는 다시 알림을 낳지 않는다(목록에서 빠지고, 전부 알림이면 `None`) — 묘비·이벤트는 위에서 종전 그대로.
     let digest = parked_expired_digest_text(pq.from_surface, &gone);
     let gone = [(role.to_string(), pq.from_surface, gone)];
-    pq.entries = alive;
     // ★1.1.30(N4 ㉯) 글 남기기 · 묘비 · `queue.dropped` · 보낸 좌석에 한 줄 — 치우기 틱과 같은 함수. 안에서 큐를 디스크에 적으므로 **살아 있는 글을 새 좌석에 옮긴 뒤**에
     //   부른다(앞에서 부르면 그 글이 어느 큐에도 없는 채로 적혀, 바로 뒤에 데몬이 꺼질 때 기록 없이 사라진다 · codex 1R).
     // (조각 6b · codex 2R M5) 주차 중 받은 팀 정지 크레딧을 항목 `paused_total_secs` 로 옮긴다 — 활성 큐 TTL 은 그 값만 보므로,
@@ -1318,6 +1309,7 @@ fn inherit_parked_queue(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>,
         daemon.persist_queue_state(); // 알림을 WAL 에 확정(재기동 생존 — 상속분과 같은 규약) · 1.1.30: 만기분을 디스크의 주차분에서도 뺀다
         return;
     }
+    governance::drop_parked_expired(daemon, Some(next.id), &gone, disk);
     daemon.bus.publish(
         "queue.inherited",
         "queue",
@@ -1328,7 +1320,6 @@ fn inherit_parked_queue(daemon: &Arc<Daemon>, next: &Arc<crate::state::Surface>,
     //   이고(위 루프), 알림은 이 호출에서 가장 늦게 생긴 항목이라 seq·enqueued_at 순서와도 맞는다. 앞에 끼우면
     //   상속분의 상대 순서는 그대로여도 신 좌석에 이미 있던 항목·상속분의 배달 순서가 밀린다(재정렬 0 원칙 위반).
     //   `queue.inherited` 페이로드는 상속분만 싣는다(알림 미포함 = 종전 바이트 그대로).
-    governance::drop_parked_expired(daemon, Some(next.id), &gone, disk);
     if let Some(text) = digest {
         push_parked_expired_digest(daemon, next, text);
     }
@@ -15052,6 +15043,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   surfaces 가드를 **쥔 채** 아래에서 restored_queue 를 잡아 rehome 과 정면 역전(AB-BA)
             //   이었다. 스냅샷을 뜨고 가드를 즉시 떨어뜨려 두 락의 동시 보유 자체를 없앤다
             //   (surfaces 는 Arc 맵이라 clone 이 값 복제가 아니다 · 목록 조회는 원자 스냅샷 불요).
+            // 승계가 두 조회 사이에 글을 옮기면 양쪽 모두 비어 보인다. 종료·승계와 같은 잠금으로 읽는다.
+            let disk = daemon.hold_queue_disk();
             let snapshot: Vec<std::sync::Arc<crate::state::Surface>> =
                 daemon.surfaces.lock().unwrap().values().cloned().collect();
             let mut out: Vec<Value> = Vec::new();
@@ -15147,6 +15140,33 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     }
                 }
             }
+            // 옛 좌석 번호로도 찾을 수 있어야 팩이 같은 지시를 다시 보내지 않는다.
+            let now = crate::state::now_epoch();
+            for (role, pq) in daemon.parked_queues.lock().unwrap().iter() {
+                if filter_sid.is_some_and(|sid| sid != pq.from_surface) {
+                    continue;
+                }
+                for (i, e) in pq.entries.iter().enumerate() {
+                    let mut row = json!({
+                        "surface_id": pq.from_surface, "surface_ref": surface_ref(pq.from_surface),
+                        "parked": true, "role": role, "index": i, "bytes": e.text.len(),
+                        "blocked_by": Value::Null, "blocked_since": Value::Null,
+                        "remedy_code": Value::Null, "remedy": Value::Null,
+                        "draft_visible": Value::Null, "ghost_after_cursor": Value::Null,
+                        "preview": e.text.chars().take(80).collect::<String>(),
+                        "id": e.id, "seq": e.seq, "enqueued_at": e.enqueued_at,
+                        "age_secs": (now - e.enqueued_at).max(0.0) as u64,
+                        "from": e.from, "origin": e.origin,
+                        "pending_input_bytes": Value::Null, "pending_input_human_bytes": Value::Null,
+                        "input_paste_open": Value::Null,
+                    });
+                    if full {
+                        row["text"] = json!(e.text);
+                    }
+                    out.push(row);
+                }
+            }
+            drop(disk);
             // P7 큐 WAL: 재기동을 넘어 생존한 미배달 큐도 함께 노출(restored=true).
             // ★G1(W2-C) 비타입 감사 지점 ④(§state::restored_queue): 라이브 행과 동일한 신규 열
             // (id/seq/enqueued_at/age_secs/from/origin)을 restored 행에도 노출한다 — 여기가
@@ -15224,6 +15244,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     out.push(row);
                 }
             }
+            // 저장과 같은 순서로 첫 행을 남긴다. 번호가 없는 행끼리는 합치지 않는다.
+            let mut seen = std::collections::HashSet::new();
+            out.retain(|row| row["id"].as_str().map_or(true, |id| seen.insert(id.to_owned())));
             Reply::Single(ok_response(&id, json!({"entries": out})))
         }
 
@@ -42377,6 +42400,176 @@ mod persistence_reply_tests {
             assert_eq!(item.decision.as_deref(), Some("allow"));
             assert_eq!(item.resolver_pid, Some(900_050));
             assert!(item.resolved_at.is_some());
+        });
+    }
+}
+
+#[cfg(test)]
+mod queue_46_tests {
+    use super::*;
+    use crate::governance::queue_45_tests::{fixture, seat};
+    use crate::state::{now_epoch, park_and_publish, queue_entry_expired, queue_entry_row};
+
+    fn rpc(d: &Arc<Daemon>, method: &str, params: Value) -> Value {
+        let req = Request { id: json!(1), method: method.into(), params };
+        let Reply::Single(r) = dispatch(d, req, None) else { panic!("단일 응답") };
+        r
+    }
+
+    /// 앞 판은 종료와 승계 사이에 같은 글의 목록 건수가 1 → 0 → 1이 된다.
+    #[test]
+    fn cysr_1131_46_parked_list_and_inherit() {
+        fixture(|d, _| {
+            let role = "worker-4";
+            let old = seat(d, role);
+            let sid = old.0.id;
+            let e = d.next_queue_entry("가".repeat(81), None, "send");
+            old.0.pending_queue.lock().unwrap().push_back(e.clone());
+            let list = |params| rpc(d, "queue.list", params)["result"]["entries"].clone();
+            assert_eq!(list(json!({}))[0]["id"], e.id);
+            #[cfg(unix)]
+            {
+                drop(old);
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !d.bus.tail(100).iter().any(|ev| ev["name"] == "surface.exited" && ev["surface_id"] == sid) {
+                    assert!(std::time::Instant::now() < until, "종료 처리 미완료");
+                    std::thread::yield_now();
+                }
+            }
+            // ConPTY는 자식 종료만으로 EOF가 오지 않는다. 같은 종료 처리를 직접 밟는다.
+            #[cfg(windows)]
+            {
+                old.0.exited.store(true, Ordering::Relaxed);
+                let disk = d.hold_queue_disk();
+                let entries = governance::drain_active_except_inflight(&old.0);
+                park_and_publish(d, role, sid, entries, disk);
+            }
+            let rows = list(json!({"full": true, "include_expired": true}));
+            assert_eq!(rows.as_array().unwrap().len(), 1);
+            let r = &rows[0];
+            assert_eq!(r["id"], e.id);
+            assert_eq!(r["role"], role);
+            assert_eq!(r["parked"], true);
+            assert_eq!(r["text"], e.text);
+            assert_eq!(r["bytes"], e.text.len());
+            let brief = list(json!({"surface_id": sid}));
+            d.restored_queue.lock().unwrap().push(queue_entry_row(sid, &Some(role.into()), &e));
+            let duplicate = list(json!({}));
+            assert_eq!(duplicate.as_array().unwrap().len(), 1);
+            assert_eq!(duplicate[0]["parked"], true);
+            d.restored_queue.lock().unwrap().clear();
+            assert_eq!(brief[0]["preview"], "가".repeat(80));
+            assert!(brief[0].get("text").is_none());
+            assert_eq!(list(json!({"surface_id": sid + 1})), json!([]));
+            assert_eq!(rpc(d, "queue.drop", json!({"entry_id": e.id}))["error"]["code"], "not_found");
+            assert_eq!(rpc(d, "queue.clear", json!({"surface_id": sid}))["result"]["cleared"], 0);
+            let next = seat(d, role);
+            inherit_parked_queue(d, &next.0, role);
+            let rows = list(json!({}));
+            assert_eq!(rows.as_array().unwrap().len(), 1);
+            assert_eq!(rows[0]["surface_id"], next.0.id);
+            assert_eq!(rows[0]["id"], e.id);
+            assert!(rows[0].get("parked").is_none());
+        });
+    }
+
+    /// 앞 판은 15분 기다리다 방금 맡긴 글을 첫 걷이에서 바로 버린다.
+    #[test]
+    fn cysr_1131_46_parked_clock() {
+        fixture(|d, _| {
+            let role = "worker-4";
+            let mut e = d.next_queue_entry("늦게 맡긴 글".into(), None, "send");
+            e.enqueued_at -= 900.0;
+            let id = e.id.clone();
+            let _disk = d.hold_queue_disk();
+            crate::state::park_queue_for_role(d, role, 7, vec![e]);
+            let mut map = d.parked_queues.lock().unwrap();
+            let at = map[role].parked_at;
+            let mut sweep = |secs| crate::state::drain_expired_parked_locked(&mut map, at + secs, &d.teams);
+            assert!(sweep(599.0).is_empty());
+            assert_eq!(sweep(600.0)[0].2[0].id, id);
+        });
+    }
+
+    /// 앞 판은 맡긴 글의 수명을 600으로 덮어쓰고 재시작 때 일반 복원분으로 보낸다.
+    #[test]
+    fn cysr_1131_46_parked_restart_ttl() {
+        fixture(|d, root| {
+            let role = "worker-4";
+            let wal = root.path().join("queue-state.json");
+            let read = || serde_json::from_slice::<Vec<Value>>(&std::fs::read(&wal).unwrap()).unwrap();
+            let mut batch = Vec::new();
+            for ttl in [None, Some(21600), Some(0), Some(600)] {
+                let mut e = d.next_queue_entry("아직 받을 글".into(), None, "send");
+                e.enqueued_at -= 900.0;
+                e.ttl_secs = ttl;
+                batch.push(e);
+            }
+            park_and_publish(d, role, 77, batch.clone(), d.hold_queue_disk());
+            let rows = read();
+            assert_eq!(rows.len(), batch.len());
+            for (row, e) in rows.iter().zip(&batch) {
+                assert_eq!(row["parked"], true);
+                assert_eq!(row["ttl_secs"], 600);
+                assert_eq!(row.get("original_ttl_secs"), Some(&json!(e.ttl_secs)));
+                assert!(row["parked_at"].as_f64().unwrap() > e.enqueued_at + 600.0);
+            }
+            let boot = Daemon::new(d.socket_path.clone());
+            assert!(boot.restored_queue.lock().unwrap().is_empty());
+            assert!(boot.queue_seq.load(Ordering::SeqCst) > batch.last().unwrap().seq);
+            governance::sweep_parked_queues(&boot);
+            boot.persist_queue_state();
+            let again = Daemon::new(d.socket_path.clone());
+            let next = seat(&again, role);
+            inherit_parked_queue(&again, &next.0, role);
+            let q = next.0.pending_queue.lock().unwrap();
+            assert_eq!(q.len(), batch.len());
+            for (got, e) in q.iter().zip(&batch) {
+                assert_eq!(got.id, e.id);
+                assert_eq!(got.ttl_secs, e.ttl_secs);
+                assert!((got.enqueued_at - e.enqueued_at).abs() < 0.001);
+                assert_eq!(queue_entry_expired(got, now_epoch(), 21600), e.ttl_secs == Some(600));
+            }
+            drop(q);
+            let active = read();
+            assert_eq!(active.len(), batch.len());
+            assert!(active.iter().all(|r| r.get("parked").is_none() && r.get("original_ttl_secs").is_none()));
+        });
+    }
+
+    /// 앞 판은 재시작 뒤 지난 주차분도 일반 복원분에 남기고 10분 걷이에서 놓친다.
+    #[test]
+    fn cysr_1131_46_parked_mixed_wal() {
+        fixture(|d, root| {
+            let role = "worker-4";
+            let mut e = d.next_queue_entry("먼저 맡긴 글".into(), None, "send");
+            e.enqueued_at -= 1800.0;
+            let mut old = queue_entry_row(77, &Some(role.into()), &e);
+            old["ttl_secs"] = json!(600);
+            old["parked"] = json!(true);
+            old["parked_at"] = json!(now_epoch() - 700.0);
+            old["original_ttl_secs"] = Value::Null;
+            let mut legacy = queue_entry_row(77, &Some(role.into()), &e);
+            legacy["id"] = json!("plain");
+            legacy["ttl_secs"] = json!(600);
+            let mut fresh = old.clone();
+            fresh["id"] = json!("fresh");
+            fresh["parked_at"] = json!(now_epoch());
+            let wal = root.path().join("queue-state.json");
+            std::fs::write(&wal, json!([old, fresh, legacy]).to_string()).unwrap();
+            let boot = Daemon::new(d.socket_path.clone());
+            let rows = boot.restored_queue.lock().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["id"], "plain");
+            assert_eq!(rows[0]["ttl_secs"], 600);
+            drop(rows);
+            governance::sweep_parked_queues(&boot);
+            assert!(crate::delivery::tombstone_ids_for_test(&boot, "parked_expired").contains(&e.id));
+            let next = seat(&boot, role);
+            inherit_parked_queue(&boot, &next.0, role);
+            let q = next.0.pending_queue.lock().unwrap();
+            assert_eq!(q.len(), 1);
+            assert_eq!(q[0].id, "fresh");
         });
     }
 }

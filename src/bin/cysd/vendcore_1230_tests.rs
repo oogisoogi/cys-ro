@@ -245,21 +245,23 @@ fn vc1230_n4_the_sender_is_told_when_a_message_expires() {
     }
 }
 
-/// N4 적색→녹색: 주차 첫 10분 안에 데몬이 다시 떠도 글이 남는다(종전 = 메모리에만 있어 흔적 없이 사라짐). 수명은 그대로 10분이다.
+/// N4 첫 10분 안에 재시작해도 같은 역할이 받는다. 구판용 600은 파일에만 남고 승계 뒤에는 원래 수명이다.
 #[test]
 fn vc1230_n4_a_parked_message_survives_a_restart() {
-    let (d, dir) = daemon("n4boot");
-    let e = d.next_queue_entry("방금 온 글".into(), None, "send");
-    crate::state::park_queue_for_role(&d, "worker-4", 9, vec![e]);
-    d.persist_queue_state();
-    let sock = d.socket_path.clone();
-    drop(d);
-    let d = Daemon::new(sock);
-    let s = seat(&d, "worker-4", true);
-    d.rehome_restored_queue();
-    assert_eq!(waiting(&s), ["방금 온 글"]);
-    assert_eq!(s.pending_queue.lock().unwrap()[0].ttl_secs, Some(600), "다시 뜨면 늦은 지시가 새 좌석에서 실행될 수 있다");
-    let _ = std::fs::remove_dir_all(&dir);
+    use crate::governance::queue_45_tests::{fixture, Seat};
+    fixture(|d, root| {
+        let e = d.next_queue_entry("방금 온 글".into(), None, "send");
+        crate::state::park_and_publish(d, "worker-4", 9, vec![e], d.hold_queue_disk());
+        let wal: Value = serde_json::from_slice(&std::fs::read(root.path().join("queue-state.json")).unwrap()).unwrap();
+        assert_eq!(wal[0]["ttl_secs"], 600);
+        let boot = Daemon::new(d.socket_path.clone());
+        assert!(boot.parked_queues.lock().unwrap().contains_key("worker-4"));
+        let r = call(&boot, "surface.create", json!({"role": "worker-4", "cwd": root.path()}));
+        let s = Seat(boot.get_surface(r["result"]["surface_id"].as_u64().unwrap_or_else(|| panic!("{r}"))).unwrap());
+        boot.rehome_restored_queue();
+        assert_eq!(waiting(&s.0), ["방금 온 글"]);
+        assert_eq!(s.0.pending_queue.lock().unwrap()[0].ttl_secs, None);
+    });
 }
 
 /// N4 적색→녹색: 알릴 좌석이 하나도 없어도 만기로 지운 글은 디스크의 주차분에서도 빠진다(안 빠지면 다시 뜬 데몬이 되살려 같은 만기를 또 겪는다).

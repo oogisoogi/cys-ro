@@ -2689,6 +2689,15 @@ fn queue_list_row(e: &Value) -> String {
         .as_u64()
         .map(|a| if expired { format!("exp:{a}s") } else { format!("{a}s") })
         .unwrap_or_else(|| if expired { "exp:-".to_string() } else { "-".to_string() });
+    // 기존 여섯 열을 그대로 두고, 역할 대기분만 나이 뒤에 상태를 붙인다.
+    let age = if e["parked"] == true {
+        let role: String = e["role"].as_str().unwrap_or("-").chars()
+            .filter(|c| !c.is_control() && !matches!(*c, '\u{2028}' | '\u{2029}'))
+            .collect();
+        format!("{age} ({role} · 자리가 비어 기다리는 중)")
+    } else {
+        age
+    };
     format!(
         "{}\t[{}]\t{}B\t{}\t{}\t{}",
         e["surface_ref"].as_str().unwrap_or("?"),
@@ -2775,6 +2784,19 @@ fn queue_blocked_notice_lines(entries: &[Value], now: f64) -> Vec<String> {
 #[cfg(test)]
 mod queue_list_row_tests {
     use super::*;
+
+    /// 앞 판은 맡긴 글을 보통 글과 구별할 수 없다. 표지가 없는 옛 응답은 그대로다.
+    #[test]
+    fn cysr_1131_46_parked_six_columns() {
+        let mut e = serde_json::json!({
+            "surface_ref": "surface:7", "index": 0, "bytes": 3, "preview": "abc",
+            "id": "q1", "age_secs": 9, "role": "worker-\t4\n",
+        });
+        let old = "surface:7\t[0]\t3B\tabc\tq1\t9s";
+        assert_eq!(queue_list_row(&e), old);
+        e["parked"] = Value::Bool(true);
+        assert_eq!(queue_list_row(&e), format!("{old} (worker-4 · 자리가 비어 기다리는 중)"));
+    }
 
     /// ★(0.14.43 · C5) 막힘 안내(stderr) — 막힌 좌석당 1줄 `# surface:N blocked_by=… (이 사유로 Ns) → <remedy>`. 막히지 않은 좌석·만료·복원 행은 건너뛰고,
     /// 같은 좌석의 여러 행은 한 줄이며, **stdout 의 6열 행 계약은 가산 키(remedy_code·remedy·draft_visible·ghost_after_cursor)에 영향받지 않는다.**

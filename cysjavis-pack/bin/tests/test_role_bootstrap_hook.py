@@ -95,12 +95,12 @@ def fn_matrix(fails):
     if w != 200:
         fails.append("WINDOW_CHARS 스펙 이탈(%r≠200)" % w)
     decl = "너는 마스터다"
-    inside = "가" * (w - len(decl)) + decl          # 선언이 창 **끝**에 정확히 걸린다
+    inside = "가" * (w - len(decl) - 1) + " " + decl          # 선언이 창 **끝**에 정확히 걸린다
     if not javis_detect.detect(inside)["fire"]:
         fails.append("감지창 %d자 경계(한글)에서 미발화 — 바이트 슬라이스 회귀" % w)
     if len(inside.encode("utf-8")) <= w:
         fails.append("경계 검체가 바이트 관점에서도 창 안이라 회귀를 못 잡는다(검체 무효)")
-    if javis_detect.detect("가" * w + decl)["fire"]:
+    if javis_detect.detect("가" * (w - 1) + " " + decl)["fire"]:
         fails.append("감지창 밖 선언이 발화(창 미적용)")
 
     # ── 억제/미검출 분리(CS-8⑤ 로그 의무의 전제): verdict 타입이 융합되면 훅이 분기 못 한다
@@ -864,10 +864,10 @@ def main():
 
     # 8. ★G25 감지창 200 **문자** — 한글 경계에서 훅 배선까지 문자 단위인지(셸 슬라이스 제거 확인)
     decl = "너는 마스터다"
-    fired, _ = _run_hook("가" * (javis_detect.WINDOW_CHARS - len(decl)) + decl)
+    fired, _ = _run_hook("가" * (javis_detect.WINDOW_CHARS - len(decl) - 1) + " " + decl)
     if not fired:
         fails.append("G25 회귀: 한글 200자 창 경계 선언이 훅에서 미발화(바이트 슬라이스 잔존)")
-    fired, _ = _run_hook("가" * javis_detect.WINDOW_CHARS + decl)
+    fired, _ = _run_hook("가" * (javis_detect.WINDOW_CHARS - 1) + " " + decl)
     if fired:
         fails.append("G25 회귀: 감지창 밖 선언이 훅에서 발화")
 

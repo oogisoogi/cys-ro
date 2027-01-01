@@ -169,6 +169,87 @@ def folder_problem(raw):
     return p, None
 
 
+# 하드링크를 못 하는 디스크가 내는 오류 번호 — 맥의 exFAT · FAT = ENOTSUP(1.1.33 실측) · 리눅스 vfat = EPERM · 윈도우 exFAT = EINVAL(WinError 1).
+NO_LINK_ERRNO = tuple(getattr(errno, n) for n in ("ENOTSUP", "EOPNOTSUPP", "EPERM", "ENOSYS", "EINVAL") if hasattr(errno, n))
+NO_LINK_DISK = "부서 폴더를 둘 수 없는 형식(USB·외장 디스크에 흔한 exFAT·FAT 등)"
+NO_LINK_TODO = "이 컴퓨터 안의 위치를 말씀해 주세요(예: 집 폴더 아래 %s)." % DEPT_PARENT_NAME
+
+NO_WRITE_TODO = "쓸 수 있는 다른 위치를 말씀해 주세요(예: 집 폴더 아래 %s)." % DEPT_PARENT_NAME
+# 맥의 개인정보 보호(문서 · 바탕화면 · 내려받기 · 이동식 디스크)나 잠근 폴더가 막으면 EPERM 이다 — 권한 비트가 막으면 EACCES.
+NOT_ALLOWED = "맥이 그 위치에 쓰는 것을 막았습니다(cysr 이 아직 허락받지 못했거나 잠긴 폴더)."
+NOT_ALLOWED_TODO = ("「시스템 설정 → 개인정보 보호 및 보안 → 파일 및 폴더」에서 cysr 을 허락하시거나 폴더 잠금을 푸시거나 한 뒤 다시 말씀해 주세요. "
+                    "다른 위치를 말씀해 주셔도 됩니다(예: 집 폴더 아래 %s)." % DEPT_PARENT_NAME)
+
+
+def _same_disk_as_home(d):
+    try:
+        return os.stat(d).st_dev == os.stat(home()).st_dev
+    except OSError:
+        return True                                   # 모르면 시험하지 않는다 — 마지막 쓰기가 같은 까닭을 말한다
+
+
+def _place_errno(e):
+    """그 자리에 놓기가 실패한 오류 → 닫는 까닭(FAIL_SAY 의 열쇠) · 모르는 오류면 None(종전 길)."""
+    if e.errno in (errno.EACCES, errno.EROFS):
+        return "folder_no_write"
+    if e.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)):
+        return "disk_full"
+    if e.errno == errno.EPERM and sys.platform == "darwin":
+        return "folder_not_allowed"
+    return None
+
+
+def place_problem(path, write=False):
+    """★N27 · K2-2(1.1.33) 그 폴더에 부서 안내 파일을 놓을 수 있는가 — 못 놓으면 까닭(FAIL_SAY 의 열쇠), 괜찮거나 모르면 None.
+    등록까지 해 놓고 까닭 없는 「내부 오류」 로 끝나던 것을 미리 알아본다. 안내 파일(CLAUDE.md)은 「없을 때만 놓기」 를 하드링크로 하므로
+    하드링크도 본다. 가장 가까운 있는 폴더에서 재고, 집과 같은 디스크에서 권한이 된다고 하면 아무것도 쓰지 않는다. 다른 디스크이거나
+    권한이 안 된다고 하거나 write 면 빈 시험 파일(아직 없는 폴더면 빈 폴더도)을 만들어 보고 바로 지운다 — 권한 물음의 「안 됨」 만으로
+    닫지 않는다(맥의 폴더 허락 창은 실제로 써 볼 때 뜰 수 있다). 지우지 못하면 「folder_no_write:<남은 것>」."""
+    p = d = os.path.abspath(path)
+    while not os.path.isdir(d):
+        up = os.path.dirname(d)
+        if up == d:
+            return None
+        d = up
+    ok = os.access(d, os.W_OK | os.X_OK)
+    if ok and not write and _same_disk_as_home(d):
+        return None
+    mine, left, why = [], [], None                    # 우리가 만든 것만 지운다(둘째 이름이 이미 있던 파일일 수 있다)
+    try:
+        if d != p:
+            mine.append((os.rmdir, tempfile.mkdtemp(dir=d, prefix=".cys-disk-check-")))
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".cys-disk-check-")
+        os.close(fd)
+        mine.append((os.remove, tmp))
+        try:
+            os.link(tmp, tmp + "-2")
+            mine.append((os.remove, tmp + "-2"))
+        except OSError as e:
+            why = "disk_no_link" if e.errno in NO_LINK_ERRNO else None
+    except OSError as e:
+        why = _place_errno(e) or (None if ok else "folder_no_write")
+    finally:
+        for wait in (0, 0.1, 0.2, 0.4):                # 백신 · 동기화가 방금 만든 것을 잠깐 쥘 수 있다(윈도우) — 합쳐 1초 안
+            if wait:
+                time.sleep(wait)
+            left = []
+            for undo, x in mine:
+                try:
+                    undo(x)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    left.append((undo, x))
+            mine = left
+            if not left:
+                break
+    return "folder_no_write:" + " · ".join(x for _, x in left) if left else why
+
+
+def _probe_left(left):
+    return "지우지 못한 빈 시험 파일(%s)" % left if left else ""
+
+
 def resolve_folder(raw, display):
     """--folder → (부모 위치, 문제|None). 사용자가 후보 목록의 **부서 폴더**(`<위치>/<이름>`)를 그대로 말해도
     `<위치>/<이름>/<이름>` 으로 겹치지 않게 부모로 접는다(적대 검증 R1 Fable)."""
@@ -182,6 +263,14 @@ def resolve_folder(raw, display):
     target = workdir_for(display, parent)
     if os.path.exists(target) and not os.path.isdir(target):     # 적대 검증 R2 Fable — 틱의 makedirs 가 늦게 실패하기 전에
         return None, "그 위치에 「%s」라는 **파일**이 이미 있어 부서 폴더를 만들 수 없습니다. 다른 위치나 이름을 말씀해 주세요." % display
+    bad = place_problem(target)
+    if bad:
+        bad, _, left = bad.partition(":")
+        return None, {"disk_no_link": "그 위치(%s)의 디스크는 %s입니다. %s" % (parent, NO_LINK_DISK, NO_LINK_TODO),
+                      "folder_no_write": "그 위치(%s)에는 쓸 수 없습니다(읽기 전용이거나 권한이 없음). %s" % (parent, NO_WRITE_TODO),
+                      "folder_not_allowed": "%s 위치 = %s. %s" % (NOT_ALLOWED, parent, NOT_ALLOWED_TODO),
+                      "disk_full": "그 위치(%s)의 디스크가 꽉 차 있습니다. 공간을 비우시거나 다른 위치를 말씀해 주세요." % parent}[bad] + (
+                          " 남은 것: %s" % _probe_left(left) if left else "")
     return parent, None
 
 
@@ -1059,6 +1148,10 @@ def axes_for(r, reg, ts, name=None, probe=True):
 FAIL_SAY = {
     "claude_md_conflict": "그 이름의 폴더에 이미 다른 안내 파일(CLAUDE.md)이 있어서 만들지 않았습니다. "
                           "다른 저장 위치나 다른 이름을 말씀해 주시거나 그 파일을 옮겨 주세요.",
+    "disk_no_link": "그 위치의 디스크가 %s이라서 만들지 않았습니다. %s" % (NO_LINK_DISK, NO_LINK_TODO),
+    "folder_no_write": "그 위치에는 쓸 수 없어서(읽기 전용이거나 권한이 없음) 만들지 않았습니다. %s" % NO_WRITE_TODO,
+    "folder_not_allowed": "%s 그래서 만들지 않았습니다. %s" % (NOT_ALLOWED, NOT_ALLOWED_TODO),
+    "disk_full": "그 위치의 디스크가 꽉 차서 만들지 못했습니다. 공간을 비우신 뒤 다시 말씀해 주시거나 다른 위치를 말씀해 주세요.",
     "claude_md_changed": "부서에 적어 둘 안내가 확인 뒤에 바뀌어서 만들지 않았습니다. 다시 말씀해 주세요.",
     "catalog_unreadable": "부서 목록 파일(dept-catalog.json)을 읽지 못해서 만들지 않았습니다. 파일은 그대로 두었습니다. "
                           "파일이 깨졌거나 다른 프로그램이 열고 있을 수 있습니다.",
@@ -1746,9 +1839,19 @@ def _write_claude_md(r, check_only=False):
         except (OSError, UnicodeDecodeError):
             same = False
         return None if same else "claude_md_conflict"      # 사용자 파일 보존이 우선
-    if check_only:                                       # 등록하기 앞의 미리보기(sweep-pack C4) — 아무것도 쓰지 않는다
-        return None
+    if check_only:                                       # 등록하기 앞의 미리보기(sweep-pack C4) — 안내 파일은 쓰지 않는다
+        return place_problem(os.path.dirname(dest))       # 확인 뒤 디스크가 바뀌었을 수 있다(N27 · 시험 파일은 바로 지움)
     # 새로 놓기 = no-clobber: 임시 파일을 link 로 붙인다(그 사이 사람이 만든 파일이 있으면 실패 → 충돌).
+    try:
+        return _place_claude_md(dest, text)
+    except OSError as e:
+        why = _place_errno(e)
+        if why:
+            return why
+        raise
+
+
+def _place_claude_md(dest, text):
     d = os.path.dirname(dest)
     os.makedirs(d, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
@@ -1761,6 +1864,10 @@ def _write_claude_md(r, check_only=False):
             os.link(tmp, dest)
         except FileExistsError:
             return "claude_md_conflict"
+        except OSError as e:
+            if e.errno in NO_LINK_ERRNO:
+                return "disk_no_link"
+            raise
     finally:
         try:
             os.remove(tmp)
@@ -1816,6 +1923,39 @@ def _fail(r, reason, leftover=None):
     if leftover:
         r["leftover"] = leftover
     _event(r, "failed %s" % reason)
+
+
+def _fail_place(r, err):
+    why, _, left = err.partition(":")
+    _fail(r, why, leftover=_probe_left(left) or None)
+
+
+def _make_workdir(r):
+    """★굵음 1(1.1.33 독립 검토) 등록 앞에서 부서 폴더를 만들고 그 안에 실제로 써 본다 → (까닭|None, 만든 폴더들).
+    맥이 권한 물음에는 「됨」 이라 하고 쓰기만 막으면, 등록한 뒤에야 내부 오류로 끝나 목록과 맡은 일 파일이 남았다."""
+    made, p = [], os.path.abspath(r["cwd"])
+    while not os.path.lexists(p) and os.path.dirname(p) != p:      # 윈도우의 없는 드라이브 = 맨 위도 없음
+        made.append(p)
+        p = os.path.dirname(p)
+    try:
+        os.makedirs(r["cwd"], exist_ok=True)
+        err = place_problem(r["cwd"], write=True)
+    except OSError as e:
+        err = _place_errno(e)
+        if not err:
+            _remove_empty(made)
+            raise
+    if err:
+        _remove_empty(made)
+    return err, made
+
+
+def _remove_empty(made):
+    for p in made:                                       # 깊은 것부터 · 비어 있을 때만 지워진다
+        try:
+            os.rmdir(p)
+        except OSError:
+            pass
 
 
 def _retry_tombstone_remove(name):
@@ -1891,14 +2031,18 @@ def _create_step(r, st, reqs):
         _fail(r, "duplicate")                            # Fable 1.1.3 [B]: 확인 뒤 같은 이름이 먼저 섰다
         return
     if not reentry:
-        # 효과 함수 순서: catalog_upsert → write_mission → ensure_dirs → CLAUDE.md → create → backfill
+        # 효과 함수 순서: 폴더 만들고 써 보기 → catalog_upsert → write_mission → ensure_dirs → CLAUDE.md → create → backfill
         err = _write_claude_md(r, check_only=True)       # 안내 파일 충돌이면 등록·맡은 일 파일을 남기지 않고 멈춘다
+        made = []
+        if not err:
+            err, made = _make_workdir(r)
         if err:
-            _fail(r, err)
+            _fail_place(r, err)
             return
         try:
             seeded = _seed_account(catalog_json(), r["account"])
         except CatalogUnreadable:
+            _remove_empty(made)
             _fail(r, "catalog_unreadable")
             return
         if seeded:

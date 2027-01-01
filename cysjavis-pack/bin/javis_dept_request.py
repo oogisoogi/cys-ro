@@ -169,6 +169,49 @@ def folder_problem(raw):
     return p, None
 
 
+# 하드링크를 못 하는 디스크가 내는 오류 번호 — 맥의 exFAT · FAT = ENOTSUP(1.1.33 실측) · 리눅스 vfat = EPERM · 윈도우 exFAT = EINVAL(WinError 1).
+NO_LINK_ERRNO = tuple(getattr(errno, n) for n in ("ENOTSUP", "EOPNOTSUPP", "EPERM", "ENOSYS", "EINVAL") if hasattr(errno, n))
+NO_LINK_DISK = "부서 폴더를 둘 수 없는 형식(USB·외장 디스크에 흔한 exFAT·FAT)"
+NO_LINK_TODO = "이 컴퓨터 안의 위치를 말씀해 주세요(예: 집 폴더 아래 %s)." % DEPT_PARENT_NAME
+
+
+def _same_disk_as_home(d):
+    try:
+        return os.stat(d).st_dev == os.stat(home()).st_dev
+    except OSError:
+        return True                                   # 모르면 시험하지 않는다 — 마지막 쓰기가 같은 까닭을 말한다
+
+
+def link_unsupported(path):
+    """★N27(1.1.33) 그 자리의 디스크가 하드링크를 못 하는가. 안내 파일(CLAUDE.md)은 「없을 때만 놓기」 를 하드링크로 하므로, 못 하는 디스크면
+    등록까지 해 놓고 까닭 없는 「내부 오류」 로 끝났다. 가장 가까운 있는 폴더에 빈 시험 파일을 만들어 걸어 보고 바로 지운다 —
+    집과 같은 디스크면 시험하지 않는다(보통 자리에는 아무것도 쓰지 않는다). 시험할 수 없으면(권한 등) 거짓."""
+    d = os.path.abspath(path)
+    while not os.path.isdir(d):
+        up = os.path.dirname(d)
+        if up == d:
+            return False
+        d = up
+    if _same_disk_as_home(d):
+        return False
+    try:
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".cys-disk-check-")
+    except OSError:
+        return False
+    os.close(fd)
+    try:
+        os.link(tmp, tmp + "-2")
+        return False
+    except OSError as e:
+        return e.errno in NO_LINK_ERRNO
+    finally:
+        for p in (tmp, tmp + "-2"):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
 def resolve_folder(raw, display):
     """--folder → (부모 위치, 문제|None). 사용자가 후보 목록의 **부서 폴더**(`<위치>/<이름>`)를 그대로 말해도
     `<위치>/<이름>/<이름>` 으로 겹치지 않게 부모로 접는다(적대 검증 R1 Fable)."""
@@ -182,6 +225,8 @@ def resolve_folder(raw, display):
     target = workdir_for(display, parent)
     if os.path.exists(target) and not os.path.isdir(target):     # 적대 검증 R2 Fable — 틱의 makedirs 가 늦게 실패하기 전에
         return None, "그 위치에 「%s」라는 **파일**이 이미 있어 부서 폴더를 만들 수 없습니다. 다른 위치나 이름을 말씀해 주세요." % display
+    if link_unsupported(target):
+        return None, "그 위치(%s)의 디스크는 %s입니다. %s" % (parent, NO_LINK_DISK, NO_LINK_TODO)
     return parent, None
 
 
@@ -1059,6 +1104,7 @@ def axes_for(r, reg, ts, name=None, probe=True):
 FAIL_SAY = {
     "claude_md_conflict": "그 이름의 폴더에 이미 다른 안내 파일(CLAUDE.md)이 있어서 만들지 않았습니다. "
                           "다른 저장 위치나 다른 이름을 말씀해 주시거나 그 파일을 옮겨 주세요.",
+    "disk_no_link": "그 위치의 디스크가 %s이라서 만들지 않았습니다. %s" % (NO_LINK_DISK, NO_LINK_TODO),
     "claude_md_changed": "부서에 적어 둘 안내가 확인 뒤에 바뀌어서 만들지 않았습니다. 다시 말씀해 주세요.",
     "catalog_unreadable": "부서 목록 파일(dept-catalog.json)을 읽지 못해서 만들지 않았습니다. 파일은 그대로 두었습니다. "
                           "파일이 깨졌거나 다른 프로그램이 열고 있을 수 있습니다.",
@@ -1746,8 +1792,8 @@ def _write_claude_md(r, check_only=False):
         except (OSError, UnicodeDecodeError):
             same = False
         return None if same else "claude_md_conflict"      # 사용자 파일 보존이 우선
-    if check_only:                                       # 등록하기 앞의 미리보기(sweep-pack C4) — 아무것도 쓰지 않는다
-        return None
+    if check_only:                                       # 등록하기 앞의 미리보기(sweep-pack C4) — 안내 파일은 쓰지 않는다
+        return "disk_no_link" if link_unsupported(dest) else None   # 확인 뒤 디스크가 바뀌었을 수 있다(N27 · 시험 파일은 바로 지움)
     # 새로 놓기 = no-clobber: 임시 파일을 link 로 붙인다(그 사이 사람이 만든 파일이 있으면 실패 → 충돌).
     d = os.path.dirname(dest)
     os.makedirs(d, exist_ok=True)
@@ -1761,6 +1807,10 @@ def _write_claude_md(r, check_only=False):
             os.link(tmp, dest)
         except FileExistsError:
             return "claude_md_conflict"
+        except OSError as e:
+            if e.errno in NO_LINK_ERRNO:
+                return "disk_no_link"
+            raise
     finally:
         try:
             os.remove(tmp)

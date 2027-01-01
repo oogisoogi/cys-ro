@@ -6,6 +6,7 @@
 DEPT_REQUEST_MODULE 로 변이 사본을 가리키고 이 파일을 그대로 돌린다.
 """
 import importlib.util
+import errno
 import io
 import json
 import os
@@ -670,6 +671,71 @@ class TestCreateTimeout(Base):
         r = self.req(rid)
         self.assertEqual(r["state"], "created", r.get("events"))
         self.assertEqual(r.get("create_calls"), 1, "첫 자식이 등재했으면 재호출 없이 판정")
+
+
+class TestNoHardlinkDisk(Base):
+    """N27(1.1.33): exFAT · FAT 디스크(USB · 외장)는 하드링크를 못 한다 — 「내부 오류」 가 아니라 까닭과 할 일을 미리 말한다."""
+
+    def no_link(self, code=None, other=True):
+        from unittest import mock
+        code = errno.ENOTSUP if code is None else code
+        return (mock.patch.object(self.m.os, "link", side_effect=OSError(code, "not supported")),
+                mock.patch.object(self.m, "_same_disk_as_home", return_value=not other, create=True))
+
+    def files(self):
+        return sorted(os.path.join(d, f) for d, _, fs in os.walk(self.home) for f in fs)
+
+    def test_refused_before_card_with_reason_and_what_to_do(self):
+        before = self.files()
+        for code in (errno.ENOTSUP, errno.EPERM, errno.EINVAL):        # 맥 exFAT·FAT(실측) · 리눅스 vfat · 윈도우 exFAT
+            l, d = self.no_link(code)
+            with l, d:
+                rc, o = self.propose(folder=os.path.join(self.home, "usb", "부서"))
+            self.assertEqual((rc, o.get("reason")), (2, "folder"), (code, o))
+            self.assertIn("exFAT", o["say"])
+            self.assertIn("이 컴퓨터 안의 위치", o["say"])
+        self.assertEqual(self.files(), before, "시험 파일 · 카드가 남으면 안 된다")
+
+    def test_disk_swapped_after_confirm_says_reason_and_registers_nothing(self):
+        rid = self.proposed_confirmed()
+        l, d = self.no_link()
+        with l, d:
+            self.tick()
+        r = self.req(rid)
+        self.assertEqual((r["state"], r["fail_reason"]), ("failed", "disk_no_link"), r.get("events"))
+        say = self.run_cmd("status", "--say", rid)[1]["say"]
+        self.assertIn("exFAT", say)
+        self.assertNotIn("내부 오류", say)
+        self.assertIn("남은 것은 없습니다", say, "등록하기 앞에서 멈춰야 한다")
+        self.assertFalse(os.path.exists(os.environ["CYS_DEPT_CATALOG"]))
+
+    def test_last_write_also_says_the_same_reason(self):
+        rid = self.proposed_confirmed()
+        l, d = self.no_link(other=False)                              # 미리 보기가 못 알아본 꼴
+        with l, d:
+            self.tick()
+        self.assertEqual(self.req(rid)["fail_reason"], "disk_no_link")
+
+    def test_other_errors_keep_their_own_path(self):
+        rid = self.proposed_confirmed()
+        l, d = self.no_link(errno.EIO)
+        with l, d:
+            self.tick()
+        self.assertEqual(self.req(rid)["fail_reason"], "crash:OSError")
+
+    def test_other_disk_that_can_link_is_used(self):
+        from unittest import mock
+        with mock.patch.object(self.m, "_same_disk_as_home", return_value=False, create=True):
+            rid = self.proposed_confirmed()
+            self.tick()
+        r = self.req(rid)
+        self.assertEqual(r["state"], "created", r.get("events"))
+        self.assertEqual(os.listdir(os.path.dirname(r["cwd"])), [os.path.basename(r["cwd"])], "시험 파일이 남았다")
+
+    def test_same_disk_as_home_is_not_probed(self):
+        from unittest import mock
+        with mock.patch.object(self.m.tempfile, "mkstemp", side_effect=AssertionError("시험 파일을 만들었다")):
+            self.assertFalse(self.m.link_unsupported(os.path.join(self.home, "없는", "자리")))
 
 
 class TestMissionDelivery(Base):

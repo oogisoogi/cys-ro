@@ -2507,13 +2507,14 @@ fn enqueue_schedule_divert(
     cap: usize,
     ttl_secs: Option<u64>,
 ) -> Result<bool, String> {
-    // 큐에는 예정 시각이 없다. 원샷은 run-now까지 포함해 발신 표시와 본문이 모두 같을 때만 합친다.
+    // 큐에는 예정 시각이 없다. 원샷은 run-now까지 포함해 발신 표시와 본문이 모두 같을 때만 합친다 —
+    // 기다리는 시한까지 같아야 한다(곧 만료될 주기 항목에 합치면 다시 오지 않는 원샷이 함께 사라진다).
     let oneshot = job.at.is_some() && job.every_minutes.is_none();
     let from = format!("{SCHEDULE_QUEUE_ORIGIN}:{}", job.id);
     if let Some(s) = daemon.get_surface(sid) {
         let q = s.pending_queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.iter()
-            .any(|e| e.from.as_deref() == Some(from.as_str()) && (!oneshot || e.text == text))
+            .any(|e| e.from.as_deref() == Some(from.as_str()) && (!oneshot || (e.text == text && e.ttl_secs == ttl_secs)))
         {
             return Ok(false);
         }
@@ -6870,6 +6871,21 @@ mod h2_schedule_hold_tests {
         *s.last_human_input.lock().unwrap() = Some(std::time::Instant::now() - std::time::Duration::from_secs(40));
         assert_eq!(deliver_push(&d, &j, s.id, "[heartbeat] c", None), Ok("pushed"));
         assert_eq!(h_ledger_count(&d, "schedule"), 1);
+        done(&s);
+    }
+
+    /// ★1.1.32(TICKET=codex-burn52-0101 · rv-b50-cysr 굵음 6) 고침 전에는 곧 만료될 주기 예약의 글이 이름과 글이 같은 한 번짜리 예약을 삼켰다
+    /// (한 번짜리는 파일에서 이미 지워져 다시 오지 않는다). 같은 한 번짜리끼리는 종전대로 합친다.
+    #[test]
+    fn cysr_1132_52_a_one_shot_is_not_swallowed_by_an_expiring_periodic() {
+        let (d, s) = rig("h2-oneshot");
+        h_paint(&s, H_IDLE_SCREEN);
+        *s.last_human_input.lock().unwrap() = Some(std::time::Instant::now() - std::time::Duration::from_secs(10));
+        assert_eq!(deliver_push(&d, &periodic("wake", 5), s.id, "[wake] A", None), Ok("queued(gate:human)"));
+        let once = job(json!({"id": "wake", "at": 4102444800i64, "once": true, "action": "push", "to": "master", "text": "A"}));
+        assert_eq!(deliver_push(&d, &once, s.id, "[wake] A", None), Ok("queued(gate:human)"));
+        assert_eq!(deliver_push(&d, &once, s.id, "[wake] A", None), Ok("queued(dedup)"));
+        assert_eq!(queue(&s).iter().map(|e| e.ttl_secs).collect::<Vec<_>>(), [Some(300), Some(0)]);
         done(&s);
     }
 

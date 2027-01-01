@@ -76,6 +76,16 @@ class Mission(IsolatedCase):
                 hold = got.pop("carry_hold", None)
                 self.assertEqual((got == rec, bool(hold) and sorted(hold)), (kept, kept and ["at", "prompt_sha12"]))
 
+    def test_unreadable_delivery_never_holds(self):
+        """배달 원장을 못 읽으면 누가 친 글인지 모른다 — 보류 표지를 세우지 않는다(Rust 와 같은 답 · 1.1.33)."""
+        ledger = Path(json.loads(self.cli("delivery-path", "--json").stdout)["path"])
+        self.cli("record", payload={"prompt": self.prompt, "session_id": "c1"})
+        for text, held in (("", False), (ledger.read_text(encoding="utf-8"), True)):
+            ledger.write_text(text, encoding="utf-8")
+            self.cli("record", payload={"prompt": "그만.", "session_id": "c1"})
+            got = json.loads(self.path.read_text(encoding="utf-8"))
+            self.assertEqual((got["mission"], "carry_hold" in got), (self.prompt, held))
+
     def test_same_hook(self):
         for prefix, source in (("", "prompt"), ("너는 마스터이다. ", "declaration_residual")):
             with self.subTest(source=source):

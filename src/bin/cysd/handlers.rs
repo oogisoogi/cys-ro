@@ -14360,6 +14360,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             surface.agent_seen.store(false, Ordering::Relaxed);
             surface.agent_exit_notified.store(false, Ordering::Relaxed);
             surface.bump_agent_epoch(); // ★(0.14.52 · S-a C5b) a new agent incarnation
+            // ★1.1.33 다음 세대의 것으로 미리 적힌 깊이는 감시가 못 본 채 끝난 에이전트의 것일 수 있다 — 새 에이전트에게서 다시 배운다.
+            seat_depths().lock().unwrap().remove(&(surface.pid, surface.created_at.to_bits()));
             drop(display_write);
             // ★(R3SH-4) 새 에이전트가 이 좌석에 앉는다 — 앞 에이전트의 사이클 창 표지(quiescing)는 이 에이전트의 것이 아니다.
             //   남겨 두면 H1 이 새 에이전트의 각성 지시(`send --queued`)까지 최대 600s 막는다(injected_unverified → '계속 실패').
@@ -29586,12 +29588,35 @@ mod tests {
         s.agent_exit_notified.store(true, Ordering::Relaxed);
         crate::usage::clear_lineage_seam::set(Some(Some(1)));
         usage_register_src(&daemon, sid, &r3_1_path(R3_B), Some("startup"), pid);
+        crate::usage::clear_lineage_seam::set(Some(Some(2)));
+        usage_register_src(&daemon, sid, &r3_1_path(R3_C), Some("startup"), pid);
+        assert_eq!(*s.registered_transcript.lock().unwrap(), Some(r3_1_path(R3_B)), "감시보다 먼저 온 보조가 본 대화를 덮었다");
         assert!(s.agent_exit_notified.swap(false, Ordering::Relaxed));
         s.bump_agent_epoch(); // governance 의 되살아남
-        crate::usage::clear_lineage_seam::set(Some(Some(2)));
         usage_register_src(&daemon, sid, &r3_1_path(R3_C), Some("startup"), pid);
         usage_report(&daemon, sid, json!({"session_file": r3_1_path(R3_C), "ctx_pct": 9}), pid);
         assert_eq!(*s.registered_transcript.lock().unwrap(), Some(r3_1_path(R3_B)), "보조가 다시 띄운 본 대화를 덮었다");
+        crate::usage::clear_lineage_seam::set(None);
+    }
+
+    /// 끝난 것을 알린 창에서 잠깐 떴다 감시에 안 잡힌 채 끝난 대화의 깊이는, 그 뒤 cys 가 껍데기 한 겹과 함께 다시 띄운 본 대화를 막지 않는다.
+    #[test]
+    fn cysr_1133_relaunch_forgets_an_unseen_agents_depth() {
+        let daemon = isolated_daemon();
+        let pid = Some(994_374);
+        let sid = r3_1_seat(&daemon, "worker-1", R3_A, 994_374);
+        let s = daemon.get_surface(sid).unwrap();
+        s.agent_exit_notified.store(true, Ordering::Relaxed);
+        crate::usage::clear_lineage_seam::set(Some(Some(1)));
+        usage_register_src(&daemon, sid, &r3_1_path(R3_B), Some("startup"), pid);
+        let req = Request { id: json!(1), method: "surface.set_meta".into(), params: json!({"surface_id": sid, "agent": "claude", "agent_bin": "claude"}) };
+        let Reply::Single(r) = dispatch(&daemon, req, None) else { panic!("set_meta 답") };
+        assert_eq!(r["ok"], json!(true), "전제: {r}");
+        for (depth, stem) in [(2, R3_C), (3, R3_N)] {
+            crate::usage::clear_lineage_seam::set(Some(Some(depth)));
+            usage_register_src(&daemon, sid, &r3_1_path(stem), Some("startup"), pid);
+            assert_eq!(*s.registered_transcript.lock().unwrap(), Some(r3_1_path(R3_C)), "깊이 {depth}");
+        }
         crate::usage::clear_lineage_seam::set(None);
     }
 

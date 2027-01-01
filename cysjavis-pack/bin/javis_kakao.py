@@ -357,9 +357,12 @@ def shown_as(v, msg):
     하나(U+FFFC)가 되고, 500자가 넘으면 앞 499자 뒤에 「…」 가 붙는다. 빈칸과 줄바꿈은 그대로 보인다."""
     v, m = (v or "").strip(), msg.strip()
     cut = len(msg) > 500 and v.endswith("…")
+    if v.endswith("…") and "\ufffc" not in v:      # 그림 글자(😀)는 UTF-16 으로 둘 — 카톡이 어느 쪽으로 세는지는 안 재어, 둘 다 받는다
+        u = m.encode("utf-16-le")
+        if v[:-1].rstrip() in [c for n, c in ((len(msg), m[:499].rstrip()), (len(u) // 2, u[:998].decode("utf-16-le", "ignore").rstrip())) if n > 500]:
+            return True
+        cut = False
     v = v[:-1].rstrip() if cut else v
-    if cut and "\ufffc" not in v:
-        return v == m[:499].rstrip()
     j = 0
     for c in v:
         e = re.compile(r"\([^()\s]{1,12}\)").match(m, j) if c == "\ufffc" else None

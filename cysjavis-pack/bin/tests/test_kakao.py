@@ -497,6 +497,18 @@ class Text(unittest.TestCase):
         w.after = lambda: w.tb.a["rows"].__setitem__(-1, line(t[:499] + "…"))
         w.text(t)
 
+    def test_long_text_cut_by_either_count(s):
+        """499 를 글자로 세든 UTF-16 으로 세든(그림 글자는 둘) 우리 글이다. 앞만 비슷한 딴 글은 아니다."""
+        for t in ("😀" + "가" * 600, "📌 가나" * 130, "😀" * 20 + "가" * 470, "😀" * 300):
+            u = t.encode("utf-16-le")[:998].decode("utf-16-le", "ignore")
+            s.assertTrue(M.shown_as(u + "…", t), t[:3])
+            if len(t) > 500:
+                s.assertTrue(M.shown_as(t[:499] + "…", t), t[:3])
+            s.assertFalse(M.shown_as(u[:-9] + "…", t), t[:3])
+        whole = "😀" * 20 + "가" * 470 + "…"
+        s.assertTrue(M.shown_as(whole, whole))
+        s.assertFalse(M.shown_as("가" * 485 + "…", "가" * 499 + "나" * 50))
+
     def test_rows_below_that_always_stay(s):
         """맨 아래에 옛 실패 줄이 여럿 있으면 새 글은 그 위로 든다."""
         bad_ = E("AXRow", [E("AXCell", [E("AXStaticText", value="업로드 실패")])])

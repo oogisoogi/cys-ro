@@ -2305,7 +2305,7 @@ def _record_step(parsed):
     if mission:
         write_ledger(mission, "prompt", reason, prompt, ledger_status=lstatus, session_id=session_id)
     else:
-        if stop:
+        if stop and lstatus != LEDGER_UNREADABLE:       # 못 읽으면 누가 친 글인지 모른다 — Rust 도 안 세운다
             _stamp_hold(prompt)
         _persist_anomalies(lstatus)   # 대장을 안 쓰는 경로에서도 흔적은 남긴다(위 영속 절 참조)
     _stderr_anomalies()

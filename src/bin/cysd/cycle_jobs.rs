@@ -368,7 +368,7 @@ pub fn rc_meaning(rc: Option<i32>) -> &'static str {
 pub fn done_meaning(d: &Done) -> &'static str {
     match d.rc {
         Some(84) if d.summary.contains(SAVE_SHRANK_TAG) => "저장 글이 반 넘게 줄어 비우지 않음(clear 송신 0건 · 다시 저장된 뒤 다시 맡긴다)",
-        Some(84) if d.summary.contains(SAVE_NOCOPY_TAG) => "작업 글의 사본을 못 만들어 비우지 않음(clear 송신 0건 · 디스크 자리나 폴더 권한이 풀린 뒤 다시 맡긴다)",
+        Some(84) if d.summary.contains(SAVE_NOCOPY_TAG) => "작업 글의 사본을 못 만들어 비우지 않음(clear 송신 0건 · 까닭이 풀린 뒤 다시 맡긴다)",
         _ => rc_meaning(d.rc),
     }
 }
@@ -883,6 +883,15 @@ mod tests {
             assert!(matches!(k.submit(spec(100 + t, false, 1, None), 0.0), Admit::Accepted { .. }));
         }
         assert_eq!(k.submit(spec(999, false, 1, None), 0.0), Admit::Full);
+    }
+
+    /// LIMITS 7: 작업 글을 못 읽은 것까지 「디스크 자리나 폴더 권한」 탓이라고 했다. 까닭은 끝 글이 말한다.
+    #[test]
+    fn cysr_1133_c_a_read_failure_is_not_blamed_on_the_disk() {
+        let why = "cycle-target-busy save-nocopy: 저장 앞 사본을 못 만들어 저장 지시를 보내지 않음(작업 글을 읽을 수 없음)";
+        let d = Done { id: 1, target: 32, requester: Origin::Seat(99), fire: None, rc: Some(84), at: 10.0, secs: 1.0, summary: why.into(), delivered: true };
+        let text = result_text(&d, None);
+        assert!(text.contains("읽을 수 없음") && !text.contains("디스크") && !text.contains("권한"), "{text}");
     }
 
     /// 검증자 교차: 검증 중인 좌석을 대상으로 하는 작업은 기다린다 · 일반 작업은 비워지는 좌석에 검증을 맡기지 않는다 · master 는

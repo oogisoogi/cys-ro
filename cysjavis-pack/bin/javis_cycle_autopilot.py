@@ -992,7 +992,7 @@ def evaluate_gates(role, ctx, now_ts):
     ctx 키:
       killed(bool), kill_reason(str), row(dict|None), measure(dict),
       owner_active_mtime(float|None), heartbeat_mtime(float|None),
-      cycle_agent_procs(int), ledger(dict: last_terminal_phase/last_terminal_ts/
+      cycle_agent_procs(int · 또는 부르면 세어 주는 함수 — 다른 관문이 모두 열렸을 때만 부른다), ledger(dict: last_terminal_phase/last_terminal_ts/
                                         cycles/incomplete/corrupt/held_streak/
                                         held_structural_streak), lease_free(bool)
     반환: {"pass":bool, "exit":int, "gates":[{id,name,ok,detail}], "reason":str}
@@ -1091,14 +1091,21 @@ def evaluate_gates(role, ctx, now_ts):
             add(5, "쿨다운·짝짓기", elapsed >= COOLDOWN_SECS,
                 "verified 후 %.0fs (필요 %.0fs)" % (elapsed, COOLDOWN_SECS))
 
-    # 5. single-flight
-    procs = ctx.get("cycle_agent_procs", 0)
-    add(6, "single-flight", ctx.get("lease_free", False) and procs == 0,
-        "lease_free=%s procs(cycle-agent)=%d" % (ctx.get("lease_free"), procs))
-
-    # 6. 검증자 워처 생존
     hb = ctx.get("heartbeat_mtime")
     hb_ok = hb is not None and (now_ts - hb) <= HEARTBEAT_MAX_AGE
+
+    # 5. single-flight
+    #   ★1.1.32(TICKET=codex-burn51-0101 ㉠): 세는 값이 비싸다(윈도우 = PowerShell 하나 · 25초까지 · 매분). 이미 막혔으면 이 값이 무엇이든
+    #   결과가 같으므로 안 센다. 안 센 것은 통과도 막힘도 아니다(ok=None) — 0 으로 적지 않고 사유에도 「안 셈」 으로 남긴다.
+    procs = ctx.get("cycle_agent_procs", 0)
+    if callable(procs):
+        procs = procs() if hb_ok and ctx.get("lease_free", False) and all(x["ok"] for x in g) else None
+    add(6, "single-flight", ctx.get("lease_free", False) and procs == 0,
+        "lease_free=%s procs(cycle-agent)=%s" % (ctx.get("lease_free"), "안 셈(다른 관문이 이미 막음)" if procs is None else procs))
+    if procs is None and ctx.get("lease_free", False):
+        g[-1]["ok"] = None
+
+    # 6. 검증자 워처 생존
     add(7, "검증자 heartbeat", hb_ok,
         "mtime=%s age=%s (<= %.0fs)" % (hb, None if hb is None else round(now_ts - hb, 1),
                                         HEARTBEAT_MAX_AGE))
@@ -1389,7 +1396,7 @@ def collect_ctx(role, now_ts, status, killed, kill_reason, records, bad, lease_f
         "measure": measure(row, role, now_ts),
         "owner_active_mtime": mtime_of(os.path.join(pack_dir(), "round", "OWNER_ACTIVE")),
         "heartbeat_mtime": mtime_of(HEARTBEAT),
-        "cycle_agent_procs": count_cycle_agent(runner),
+        "cycle_agent_procs": lambda: count_cycle_agent(runner),   # 판정이 정말 필요할 때만 센다(evaluate_gates)
         "ledger": ledger_view(records, role, bad),
         "lease_free": lease_free,
     }
@@ -2437,6 +2444,7 @@ def cmd_status(args):
     for role in roles():
         ctx = collect_ctx(role, now_ts, status or {}, killed, kreason, records, bad,
                           lease is None or lstatus in ("none", "terminal"))
+        ctx["cycle_agent_procs"] = ctx["cycle_agent_procs"]()   # 사람이 부른 진단은 막혀 있어도 값을 보여 준다
         v = evaluate_gates(role, ctx, now_ts)
         sfr = resolve_save_files(role, ctx.get("row"))   # [R2-A] 대상 surface 기준 dry 파생
         out["gates"][role] = {"pass": v["pass"], "exit": v["exit"], "reason": v["reason"],

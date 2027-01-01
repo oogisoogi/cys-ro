@@ -8492,6 +8492,10 @@ mod update_leftover_sweep_tests {
         let held = trash.join("msys-2.0.dll.prev4213.prev1756200000000");
         touch(&held);
         touch(&trash.join("nested/deep.prev7")); // 격리함 하위 디렉토리도 재귀 금지
+        // 위 둘은 설치기 잔해의 이름이 아니라 격리함에 들어가도 안 걸린다 — 들어가면 반드시 걸리는 이름을 둔다(1.1.32 · rv-b50-cysr 작음 11).
+        assert!(crate::is_installer_leftover("held.dll.prev42", false));
+        touch(&trash.join("held.dll.prev42"));
+        touch(&trash.join("nested/held.dll.prev42"));
 
         let mut stats = SweepStats::default();
         let mut remove_must_not_run = |p: &Path| panic!("격리함 안의 파일을 삭제하려 했다: {p:?}");

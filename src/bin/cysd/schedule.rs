@@ -1816,7 +1816,7 @@ fn requeue_oneshot_after_frozen_at(daemon: &Arc<Daemon>, path: &std::path::Path,
         None,
         json!({"job_id": job.id, "at": back.at, "ok": ok,
                "note": if ok { "kill-switch 경합으로 동결된 원샷을 파일에 되돌렸다 — 해제 뒤 다음 틱이 다시 발화한다" }
-                       else { "동결된 원샷을 파일에 되돌리지 못했다(잠금·판독·쓰기 실패 — 판독 불가 파일은 덮지 않는다) — 이 wake 는 다시 오지 않는다 · 수동 재등록 필요" }}),
+                       else { "동결된 원샷을 파일에 되돌리지 못했다(잠금·판독·쓰기 실패 — 판독 불가 파일은 덮지 않는다) — 원본이 파일에 남아 있으면 다음 틱이 다시 보내고, 없으면 다시 오지 않는다 · 재개 뒤 schedule list 로 확인하고 없을 때만 다시 등록" }}),
     );
 }
 
@@ -7419,6 +7419,9 @@ mod h2_schedule_hold_tests {
             assert_eq!(load_jobs()[0].at, Some(at));
             let requeued = events(d, "schedule.oneshot_requeued");
             assert_eq!(requeued[0]["payload"]["ok"], false);
+            // 아래에서 저절로 다시 가는 글이다 — 안 온다고 단정해 손으로 또 등록하게 하지 않는다(1.1.32 · rv-b50-cysr 작음 9).
+            let note = requeued[0]["payload"]["note"].as_str().unwrap();
+            assert!(!note.contains("수동 재등록 필요") && note.contains("다음 틱이 다시 보내"), "{note}");
             assert!(queue(&master.0).is_empty());
             d.set_paused(false);
             tick_and_drain(d, false);

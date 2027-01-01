@@ -93,7 +93,9 @@ def main():
             return 1
 
         # ② owner close(묘비 삽입): 데몬이 worker-fc 를 topology 묘비에 올린다(rev++).
-        h.cys("close-surface", ref)  # 기본 OwnerClose
+        r_cl = h.cys("close-surface", ref)  # 기본 OwnerClose
+        # 닫기가 거절되면 묘비도 없다 — 까닭을 그대로 찍는다. cys 좌석에서 바로 띄우면 조상에 다른 cysd 가 있어 늘 거절된다(close_denied · 좌석에서 떼어 돌릴 것).
+        check("② 닫기 수락", r_cl.returncode == 0, "rc=%s %s" % (r_cl.returncode, (r_cl.stderr or "").strip()[:240]))
         # ③ observe(reconcile — MISSING=부활필요·spawn 무): 엔트리 보존 + 부활 target 제외(묘비이므로 MISSING 아님).
         rec3, _ = _phoenix(["reconcile"])
         d3 = _desired()

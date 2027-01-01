@@ -27288,6 +27288,37 @@ fn cycle_save_verified(
 struct CycleShort {
     refusals: u32,
     was: std::collections::BTreeMap<String, u64>,
+    surface_id: Option<u64>,
+    created_at_bits: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    unavailable: std::collections::BTreeSet<std::path::PathBuf>,
+}
+
+/// 같은 역할도 새 좌석이면 처음부터. 번호가 다시 쓰일 수 있어 뜬 때까지 본다(시각은 JSON 왕복 때 반올림하지 않게 비트로).
+/// 옛 기록이나 시각 미보고는 아는 값끼리만 견주고, 다시 거절하면 그때 좌석을 함께 적는다.
+fn cycle_short_for(path: &std::path::Path, sid: u64, created_at: Option<f64>) -> CycleShort {
+    let mut short: CycleShort = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let created_at = created_at.map(f64::to_bits);
+    if short.surface_id.is_some_and(|old| old != sid)
+        || created_at.is_some() && short.created_at_bits.is_some() && short.created_at_bits != created_at
+    {
+        short = CycleShort::default();
+    }
+    short.surface_id = Some(sid);
+    short.created_at_bits = created_at.or(short.created_at_bits);
+    short
+}
+
+/// 부서 팩은 원래 따로다. 다만 동기 실행에서 --socket 만 바꾸면 호출자의 팩을 함께 쓰므로
+/// 그때는 거절 기록과 사본 양쪽 이름에 대상 레인의 지문을 넣는다. 제 팩의 옛 이름은 그대로.
+fn cycle_record_role(pack: &std::path::Path, socket: &std::path::Path, role_todo: &str) -> String {
+    let dept = cys::dept_name_from_socket(socket);
+    let lane = cys::lane::lane_key(socket);
+    if dept == cys::pack::dept_scope_of(pack) && (dept.is_some() || lane == "base") {
+        role_todo.to_string()
+    } else {
+        format!("lane-{}.{role_todo}", &sha256_hex(&lane)[..16])
+    }
 }
 
 const CYCLE_SHRANK_MAX: u32 = 2;
@@ -27356,7 +27387,7 @@ fn cycle_shrank_refuse(refusals: u32, shrank: &[(String, u64, u64)], kept: &dyn 
     refusals <= CYCLE_SHRANK_MAX || !shrank.iter().all(|(f, was, _)| std::fs::metadata(kept(f)).is_ok_and(|m| m.len() * 2 >= *was))
 }
 
-/// 저장 앞 사본의 자리(역할마다 한 벌 · 다음 순환이 새로 뜸). 이름에 **어느 파일의 것인가**를 넣는다 — 차례 번호로 찾으면 자동 순환
+/// 저장 앞 사본의 자리(다음에 그 파일을 맡길 때 새로 뜸). 이름에 **어느 파일의 것인가**를 넣는다 — 차례 번호로 찾으면 자동 순환
 /// (세션 상태 · 할 일)과 손으로 맡긴 순환(할 일 · 세션 상태, 또는 `--save-file` 하나)의 차례가 달라 딴 파일의 사본을 알려 줬다
 /// (TICKET=cysr1130-join-1231 · codex j1130). 뒤의 여덟 글자 = 자리의 지문(다른 폴더의 같은 이름을 가른다). 자리는 **폴더**만 푼다 —
 /// 파일까지 풀면 저장이 그 파일을 지운 뒤 지문이 바뀌어 처음의 사본을 못 찾는다.
@@ -27372,21 +27403,21 @@ fn cycle_before_prefix(role_todo: &str) -> String {
     format!("cycle-before.{}.", role_todo.trim_end_matches(".md"))
 }
 
-/// 저장 앞 사본을 뜬다. `fresh`(앞선 거절이 없음) = 지난 순환의 사본을 모두 걷고 새로 뜸 · 아니면 그때의 사본을 두고 없는 것만 더한다.
-fn cycle_keep_before(state: &std::path::Path, role_todo: &str, own: &[String], fresh: bool) {
+/// 이 순환에 처음 맡긴 파일만 새로 뜬다. 재시도 때 더한 파일도 지난 순환의 사본을 쓰지 않는다.
+fn cycle_keep_before(state: &std::path::Path, role_todo: &str, own: &[String], short: &mut CycleShort) {
     let _ = std::fs::create_dir_all(state);
-    if fresh {
-        let prefix = cycle_before_prefix(role_todo);
-        for e in std::fs::read_dir(state).into_iter().flatten().flatten() {
-            if e.file_name().to_string_lossy().starts_with(&prefix) {
-                let _ = std::fs::remove_file(e.path()); // 못 베꼈을 때 지난 순환의 사본을 이번 것으로 읽지 않게
-            }
-        }
-    }
+    let mut seen: std::collections::HashSet<_> = short.was.keys().map(|f| cycle_before_copy(state, role_todo, f)).collect();
     for f in own {
         let to = cycle_before_copy(state, role_todo, f);
-        if !to.exists() {
-            let _ = std::fs::copy(f, &to); // 없으면 만들 것도 없다
+        if !seen.insert(to.clone()) && !short.unavailable.contains(&to) && to.is_file() {
+            continue;
+        }
+        // 못 걷은 옛 사본이나 쓰다 끊긴 사본은 다음 거절 때도 믿지 않는다.
+        let blocked = std::fs::remove_file(&to).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
+        if blocked || std::fs::copy(f, &to).is_err() {
+            short.unavailable.insert(to);
+        } else {
+            short.unavailable.remove(&to);
         }
     }
 }
@@ -28509,12 +28540,14 @@ fn run_cycle_agent(
             .map(|f| (f.clone(), sha256_file(f)))
             .collect();
         // ★1.1.30(N11) 저장 앞 크기와 사본 — 앞선 거절이 있었으면 그때의 앞 크기와 사본을 그대로 쓴다(잘린 것으로 덮지 않음).
-        let state_dir = cys::pack::pack_dir().join("state");
-        let short_path = state_dir.join(format!("cycle-short.{role_todo}.json"));
-        let mut short: CycleShort = std::fs::read(&short_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let pack = cys::pack::pack_dir();
+        let state_dir = pack.join("state");
+        let record_role = cycle_record_role(&pack, &socket_path(), &role_todo);
+        let short_path = state_dir.join(format!("cycle-short.{record_role}.json"));
+        let mut short = cycle_short_for(&short_path, sid, entry["created_at"].as_f64());
         let own = cycle_own_files(&role_name, &role_todo, &files, given);
         let before = cycle_sizes_before(&own, &short);
-        cycle_keep_before(&state_dir, &role_todo, &own, short.refusals == 0);
+        cycle_keep_before(&state_dir, &record_role, &own, &mut short);
 
         // 0) [결재 6 ⓑ] 호출자==검증자 사전검사 — 저장 지시(첫 쓰기) 주입 **전**.
         if let Some(v) = &verifier {
@@ -28697,7 +28730,10 @@ fn run_cycle_agent(
             true,
         )?;
         // ★1.1.30(N11) 저장 턴까지 끝난 뒤 · 비우기 앞의 마지막 확인. `--force-no-verify` 는 이것도 건너뛴다(비상 탈출구의 뜻 그대로).
-        let kept = |f: &str| cycle_before_copy(&state_dir, &role_todo, f);
+        let kept = |f: &str| {
+            let p = cycle_before_copy(&state_dir, &record_role, f);
+            if short.unavailable.contains(&p) { std::path::PathBuf::new() } else { p }
+        };
         let shrank = if force_no_verify { Vec::new() } else { cycle_save_shrank(&before, &kept) };
         if !shrank.is_empty() {
             let each = |show: &dyn Fn(&(String, u64, u64)) -> String| shrank.iter().map(show).collect::<Vec<_>>().join(" · ");
@@ -28711,7 +28747,7 @@ fn run_cycle_agent(
             };
             short.refusals += 1;
             if cycle_shrank_refuse(short.refusals, &shrank, &kept) {
-                short.was = before;
+                short.was.extend(before); // 이번 목록에서 잠시 빠진 파일도 같은 순환에 다시 맡길 수 있다
                 if let Err(e) = cys::atomic_write_json(&short_path, &short) {
                     eprintln!("[cycle] {} 기록 실패: {e}", short_path.display());
                 }
@@ -50575,7 +50611,7 @@ Check the spelling of the name, or if a path was included, verify that the path 
         let (g, was, now) = shrank.first().cloned().expect("반 넘게 줄었는데 비운다");
         assert!(g == path && was == long.len() as u64 && now < 100);
         // 거절을 적은 뒤의 다음 시도 = 잘린 크기가 아니라 앞 크기가 기준이다.
-        let short = CycleShort { refusals: 1, was: before.clone() };
+        let short = CycleShort { refusals: 1, was: before.clone(), ..CycleShort::default() };
         assert!(!cycle_save_shrank(&cycle_sizes_before(&own, &short), &kept).is_empty(), "두 번째 시도가 잘린 크기를 기준으로 삼았다");
         // 지나가는 넷: 되돌려 저장 · 일부러 줄였다는 줄 · 옛 글을 곁이나 archive/ 로 옮김 · 조금 줄어듦.
         reset();
@@ -50638,11 +50674,14 @@ Check the spelling of the name, or if a path was included, verify that the path 
         let todo = file(&round, "MASTER_TODO.md", "처음의 할 일");
         let copy = |f: &str| std::fs::read_to_string(cycle_before_copy(&state, "MASTER_TODO.md", f)).unwrap_or_default();
         // 자동 순환 = [세션 상태, 할 일] → 세션 상태가 짧게 저장돼 거절.
-        cycle_keep_before(&state, "MASTER_TODO.md", &[session.clone(), todo.clone()], true);
+        let both = [session.clone(), todo.clone()];
+        let mut fresh = CycleShort::default();
+        cycle_keep_before(&state, "MASTER_TODO.md", &both, &mut fresh);
+        let mut retry = CycleShort { refusals: 1, was: cycle_sizes_before(&both, &fresh), ..CycleShort::default() };
         std::fs::write(&session, "끝").unwrap();
         // 손으로 다시 맡김 = [할 일, 세션 상태] · 그다음 `--save-file` 로 하나만.
         for own in [vec![todo.clone(), session.clone()], vec![session.clone()]] {
-            cycle_keep_before(&state, "MASTER_TODO.md", &own, false);
+            cycle_keep_before(&state, "MASTER_TODO.md", &own, &mut retry);
             assert_eq!(copy(&session), "처음의 세션 상태", "딴 파일의 사본을 알려 준다: {own:?}");
         }
         assert_eq!(copy(&todo), "처음의 할 일");
@@ -50659,14 +50698,146 @@ Check the spelling of the name, or if a path was included, verify that the path 
         // 이름이 같아도 자리가 다르면 다른 사본이고, 뒤늦게 든 파일은 그때 뜬다.
         let far = file(&other, "SESSION_STATE.md", "딴 폴더의 것");
         assert_eq!(copy(&far), "");
-        cycle_keep_before(&state, "MASTER_TODO.md", &[far.clone()], false);
+        cycle_keep_before(&state, "MASTER_TODO.md", std::slice::from_ref(&far), &mut retry);
         assert_eq!((copy(&far).as_str(), copy(&session).as_str()), ("딴 폴더의 것", "처음의 세션 상태"));
-        // 다음 순환은 지난 사본을 모두 걷고 새로 뜬다 — 다른 역할의 것은 건드리지 않는다.
-        cycle_keep_before(&state, "WORKER_TODO.md", &[todo.clone()], true);
-        cycle_keep_before(&state, "MASTER_TODO.md", &[session.clone()], true);
-        assert_eq!((copy(&session).as_str(), copy(&todo).as_str(), copy(&far).as_str()), ("끝", "", ""));
+        // 다음 순환은 이번에 맡긴 것만 새로 뜬다 — 같은 역할의 다른 파일도 그대로 남는다.
+        cycle_keep_before(&state, "WORKER_TODO.md", std::slice::from_ref(&todo), &mut fresh);
+        cycle_keep_before(&state, "MASTER_TODO.md", std::slice::from_ref(&session), &mut fresh);
+        assert_eq!((copy(&session).as_str(), copy(&todo).as_str(), copy(&far).as_str()), ("끝", "처음의 할 일", "딴 폴더의 것"));
         assert!(cycle_before_copy(&state, "WORKER_TODO.md", &todo).is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 앞 판은 세 번째에 비운 뒤 B만 맡겨도 A 사본을 걷었다. 재시도에 A를 더하면 그때 새로 떠야 한다.
+    #[test]
+    fn cysr_1131_35_only_refresh_files_in_this_cycle() {
+        let dir = b2_tmp("cycle-files");
+        let state = dir.join("state");
+        let role = "WORKER_TODO.md";
+        let [a, b] = ["a.md", "b.md"].map(|n| [dir.join(n).to_string_lossy().into_owned()]);
+        let kept = |f: &str| cycle_before_copy(&state, role, f);
+        let long = "a".repeat(4096);
+        std::fs::write(&a[0], &long).unwrap();
+        let mut short = CycleShort::default();
+        for attempt in 1..=3 {
+            cycle_keep_before(&state, role, &a, &mut short);
+            let before = cycle_sizes_before(&a, &short);
+            std::fs::write(&a[0], "끝").unwrap();
+            let shrank = cycle_save_shrank(&before, &kept);
+            assert_eq!(shrank.len(), 1);
+            short.refusals += 1;
+            assert_eq!(cycle_shrank_refuse(short.refusals, &shrank, &kept), attempt < 3);
+            short.was.extend(before);
+        }
+        let mut next = CycleShort::default();
+        std::fs::write(&b[0], "b").unwrap();
+        cycle_keep_before(&state, role, &b, &mut next);
+        assert_eq!(std::fs::read_to_string(kept(&a[0])).unwrap(), long);
+        next.was = cycle_sizes_before(&b, &next);
+        next.refusals = 1;
+        std::fs::write(&b[0], "바뀜").unwrap();
+        cycle_keep_before(&state, role, &[a[0].clone(), b[0].clone()], &mut next);
+        assert_eq!(std::fs::read_to_string(kept(&a[0])).unwrap(), "끝");
+        assert_eq!(std::fs::read_to_string(kept(&b[0])).unwrap(), "b");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 앞 판은 번호가 바뀌거나 같은 번호로 다시 떠도 옛 거절 수·크기·사본을 물려줬다.
+    #[test]
+    fn cysr_1131_35_refusal_belongs_to_one_seat() {
+        let dir = b2_tmp("cycle-seat");
+        let path = dir.join("short.json");
+        let state = dir.join("state");
+        let role = "WORKER_TODO.md";
+        let own = [dir.join(role).to_string_lossy().into_owned()];
+        let kept = |f: &str| cycle_before_copy(&state, role, f);
+        std::fs::write(&own[0], "a".repeat(8192)).unwrap();
+        let at = Some(1_800_000_000.125);
+        let mut old = cycle_short_for(&path, 7, at);
+        cycle_keep_before(&state, role, &own, &mut old);
+        old.was = cycle_sizes_before(&own, &old);
+        old.refusals = 1;
+        cys::atomic_write_json(&path, &old).unwrap();
+        std::fs::write(&own[0], "새 글").unwrap();
+        for time in [at, None] {
+            let same = cycle_short_for(&path, 7, time);
+            assert_eq!((same.refusals, &same.was, same.created_at_bits), (1, &old.was, old.created_at_bits));
+            assert_eq!(cycle_save_shrank(&cycle_sizes_before(&own, &same), &kept).len(), 1);
+        }
+        for (sid, time) in [(8, at), (7, Some(1_800_000_000.126))] {
+            let mut new = cycle_short_for(&path, sid, time);
+            assert!(new.refusals == 0 && new.was.is_empty());
+            cycle_keep_before(&state, role, &own, &mut new);
+            assert_eq!(std::fs::read_to_string(kept(&own[0])).unwrap(), "새 글");
+            assert!(cycle_save_shrank(&cycle_sizes_before(&own, &new), &kept).is_empty());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 앞 판은 옛 기록을 다시 적어도 좌석이 남지 않았다. 끊긴 JSON은 종전처럼 처음부터 잰다.
+    #[test]
+    fn cysr_1131_35_legacy_and_interrupted_record() {
+        let dir = b2_tmp("cycle-old");
+        let path = dir.join("short.json");
+        std::fs::write(&path, r#"{"refusals":2,"was":{"a":9000}}"#).unwrap();
+        let old = cycle_short_for(&path, 7, Some(1.25));
+        assert_eq!((old.refusals, old.was["a"]), (2, 9000));
+        cys::atomic_write_json(&path, &old).unwrap();
+        assert_eq!(cycle_short_for(&path, 8, Some(1.25)).refusals, 0);
+        std::fs::write(&path, b"{").unwrap();
+        let broken = cycle_short_for(&path, 7, Some(1.25));
+        assert!(broken.was.is_empty() && broken.refusals == 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 앞 판은 걷지 못한 옛 사본도 세 번째 통과의 근거로 썼다. 원문을 되살리면 다시 진행할 수 있다.
+    #[test]
+    fn cysr_1131_35_failed_copy_cannot_release_the_third_attempt() {
+        let dir = b2_tmp("cycle-blocked");
+        let state = dir.join("state");
+        let path = dir.join("short.json");
+        let role = "WORKER_TODO.md";
+        let own = [dir.join(role).to_string_lossy().into_owned()];
+        let copy = cycle_before_copy(&state, role, &own[0]);
+        std::fs::create_dir_all(&copy).unwrap(); // 사본 자리를 폴더로 막는다
+        let long = "x".repeat(4096);
+        std::fs::write(&own[0], &long).unwrap();
+        let mut short = cycle_short_for(&path, 7, Some(1.0));
+        cycle_keep_before(&state, role, &own, &mut short);
+        short.was = cycle_sizes_before(&own, &short);
+        short.refusals = 2;
+        cys::atomic_write_json(&path, &short).unwrap();
+        std::fs::remove_dir(&copy).unwrap();
+        std::fs::write(&copy, "옛 글".repeat(2000)).unwrap();
+        std::fs::write(&own[0], "끝").unwrap();
+        let mut retry = cycle_short_for(&path, 7, Some(1.0));
+        assert!(retry.unavailable.contains(&copy));
+        cycle_keep_before(&state, role, &own, &mut retry);
+        let kept = |_: &str| copy.clone();
+        let shrank = cycle_save_shrank(&retry.was, &kept);
+        assert!(cycle_shrank_refuse(3, &shrank, &kept));
+        std::fs::write(&own[0], long).unwrap();
+        assert!(cycle_save_shrank(&retry.was, &kept).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 앞 판은 같은 팩에서 소켓만 바꾸면 두 부서가 같은 기록과 사본에 썼다.
+    #[test]
+    fn cysr_1131_35_shared_pack_separates_lanes() {
+        let dir = b2_tmp("cycle-lane");
+        let role = "WORKER_TODO.md";
+        let socket = |dept: &str| {
+            #[cfg(windows)]
+            { std::path::PathBuf::from(format!(r"\\.\pipe\cys-dept-{dept}")) }
+            #[cfg(not(windows))]
+            { dir.join(format!("cys-dept-{dept}/cys.sock")) }
+        };
+        let [a, b] = ["a", "b"].map(|d| cycle_record_role(&dir, &socket(d), role));
+        assert_ne!(a, b);
+        assert_ne!(cycle_before_copy(&dir, &a, role), cycle_before_copy(&dir, &b, role));
+        assert_eq!(cycle_record_role(&dir.join("pack-dept-a"), &socket("a"), role), role);
+        assert_eq!(cycle_record_role(&dir, &dir.join("cys/cys.sock"), role), role);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// ★1.1.30 N11: 그 좌석이 쓰는 파일만 보고, 확인은 비우기 앞에 서며, 거절은 두 번까지다(영영 갇히지 않게). 데몬이 같은 표지를 안다.

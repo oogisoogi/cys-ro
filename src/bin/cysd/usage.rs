@@ -1535,11 +1535,6 @@ pub fn spawn_usage_collector(daemon: Arc<Daemon>) {
     });
 }
 
-#[cfg(test)]
-pub(crate) fn collect_once(daemon: &Arc<Daemon>) {
-    collect_tick(daemon, &mut HashMap::new(), &mut HashMap::new(), &mut ExternalTails::default());
-}
-
 fn collect_tick(
     daemon: &Arc<Daemon>,
     tails: &mut HashMap<u64, TailState>,
@@ -2528,6 +2523,11 @@ pub(crate) fn extract_session_id(agent: &str, path: &Path) -> Option<String> {
 }
 
 /// 시험 전용 — 깃발을 그 자리에서 읽는 꼴(`ctx_guard_wire_with` 의 짝). 여기 두는 까닭: 소스 핀들이 줄머리의 첫 cfg(test) 앞만 제품 코드로 본다 — 파일 중간에 두면 그 뒤 제품 코드가 핀에서 사라진다.
+#[cfg(test)]
+pub(crate) fn collect_once(daemon: &Arc<Daemon>) {
+    collect_tick(daemon, &mut HashMap::new(), &mut HashMap::new(), &mut ExternalTails::default());
+}
+
 #[cfg(test)]
 pub(crate) fn ctx_guard_wire(daemon: &Daemon, s: &Surface) -> Value {
     ctx_guard_wire_with(daemon, s, crate::knobs::cycle_gate_enabled())

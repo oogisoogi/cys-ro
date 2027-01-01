@@ -138,11 +138,12 @@ fn seat_depths() -> &'static std::sync::Mutex<std::collections::HashMap<(u32, u6
 
 fn seat_depth(s: &crate::state::Surface) -> (usize, u8) {
     let now = s.agent_epoch.load(Ordering::Acquire);
-    seat_depths().lock().unwrap().get(&(s.pid, s.created_at.to_bits())).filter(|v| v.0 == now).map_or((0, 0), |v| (v.1, v.2))
+    seat_depths().lock().unwrap().get(&(s.pid, s.created_at.to_bits())).filter(|v| v.0 >= now).map_or((0, 0), |v| (v.1, v.2))
 }
 
 fn set_seat_depth(s: &crate::state::Surface, depth: usize, misses: u8) {
-    let now = s.agent_epoch.load(Ordering::Acquire);
+    // 끝났다고 알린 좌석에서 온 등록 = 이미 새로 뜬 에이전트다. 감시가 그것을 뒤늦게 보고 세대를 하나 올리므로 그 세대의 것으로 적는다.
+    let now = s.agent_epoch.load(Ordering::Acquire) + u64::from(s.agent_exit_notified.load(Ordering::Relaxed));
     seat_depths().lock().unwrap().insert((s.pid, s.created_at.to_bits()), (now, depth, misses));
 }
 
@@ -29572,6 +29573,25 @@ mod tests {
         usage_register_src(&daemon, sid, &r3_1_path(R3_C), Some("startup"), pid);
         usage_report(&daemon, sid, json!({"session_file": r3_1_path(R3_C), "ctx_pct": 9}), pid);
         assert_eq!(got(), b, "새 좌석의 보조가 본 대화를 덮었다");
+        crate::usage::clear_lineage_seam::set(None);
+    }
+
+    /// 끝난 것을 알린 뒤 사람이 다시 띄운 본 대화가 먼저 등록하고, 감시가 나중에 되살아남을 보아 세대를 올려도 배운 깊이는 남는다.
+    #[test]
+    fn cysr_1133_late_revival_keeps_the_learned_depth() {
+        let daemon = isolated_daemon();
+        let pid = Some(994_373);
+        let sid = r3_1_seat(&daemon, "worker-1", R3_A, 994_373);
+        let s = daemon.get_surface(sid).unwrap();
+        s.agent_exit_notified.store(true, Ordering::Relaxed);
+        crate::usage::clear_lineage_seam::set(Some(Some(1)));
+        usage_register_src(&daemon, sid, &r3_1_path(R3_B), Some("startup"), pid);
+        assert!(s.agent_exit_notified.swap(false, Ordering::Relaxed));
+        s.bump_agent_epoch(); // governance 의 되살아남
+        crate::usage::clear_lineage_seam::set(Some(Some(2)));
+        usage_register_src(&daemon, sid, &r3_1_path(R3_C), Some("startup"), pid);
+        usage_report(&daemon, sid, json!({"session_file": r3_1_path(R3_C), "ctx_pct": 9}), pid);
+        assert_eq!(*s.registered_transcript.lock().unwrap(), Some(r3_1_path(R3_B)), "보조가 다시 띄운 본 대화를 덮었다");
         crate::usage::clear_lineage_seam::set(None);
     }
 

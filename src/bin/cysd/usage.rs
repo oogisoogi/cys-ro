@@ -1496,6 +1496,8 @@ impl TailState {
             .and_then(|mut f| f.seek(SeekFrom::Start(from)).map(|_| f))
             .and_then(|f| f.take(self.offset - from).read_to_end(&mut buf));
         if read.is_ok() {
+            // 개행으로 끝난 줄까지만 — 덜 적힌 끝 줄은 읽기만 하고 세지 않았다(carry).
+            buf.truncate(buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
             let text = String::from_utf8_lossy(&buf);
             self.counted_answer = text.lines().rev().find_map(parse_claude_message_cost).and_then(|m| m.answer_id);
         }
@@ -4227,6 +4229,14 @@ mod tests {
         let mut again = TailState::at(path.clone(), off, false, 0.0, 0.0);
         again.recall_counted();
         assert_eq!(outs(&mut again), vec![11], "다시 붙은 뒤 앞 답을 또 셌다");
+        // 다시 뜨기 앞에 덜 적힌 줄(개행 전)은 센 것이 아니다 — 그 답의 다음 줄을 버리면 안 된다(codex RV1).
+        put(line("f", 13, false).trim_end().to_string());
+        assert_eq!(outs(&mut again), Vec::<u64>::new());
+        let mut third = TailState::at(path.clone(), again.offset, false, 0.0, 0.0);
+        third.recall_counted();
+        put("\n".to_string() + &line("f", 13, false));
+        assert_eq!(outs(&mut third), vec![13], "세지 않은 답을 센 것으로 알았다");
+        assert_eq!(outs(&mut st), vec![11, 13], "한 번도 안 끊긴 쪽");
         // 번호 없는 옛 기록은 종전대로 줄마다.
         let bare = r#"{"type":"assistant","message":{"usage":{"input_tokens":1,"output_tokens":5}}}"#.to_string() + "\n";
         put(bare.clone() + &bare);
@@ -4237,7 +4247,7 @@ mod tests {
     /// 두 수집 길이 모두 위 길을 쓴다 — 하나가 줄마다 세는 함수를 바로 부르면 그쪽만 다시 두세 배가 된다.
     #[test]
     fn n26_both_collectors_count_by_answer() {
-        let src = include_str!("usage.rs");
+        let src = include_str!("usage.rs").replace("\r\n", "\n");
         let prod = &src[..src.find("#[cfg(test)]\nmod ").expect("시험 모듈 경계")];
         assert_eq!(prod.matches("claude_costs(state, &lines)").count(), 2, "좌석 · 창 밖 두 자리");
         assert_eq!(prod.matches("parse_claude_message_cost(").count(), 2, "정의 · claude_costs 만");

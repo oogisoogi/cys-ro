@@ -1,13 +1,14 @@
-// TICKET=codex-burn51-0101 ㉡ — 1분 점검이 느릴 때의 안내: 「빨라지면 저절로 사라집니다」 가 화면에서 사실인가.
+// TICKET=codex-burn51-0101 ㉡ · codex-burn52-0101(굵음 8) — 1분 점검의 느림 안내와 부팅 안내가 서로를 덮거나 걷지 않는가(진짜 main.ts 의 글을 돌림).
 import { expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 
 declare const Bun: { Transpiler: new (o: { loader: "ts" }) => { transformSync(code: string): string } };
 const src = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
+const rust = readFileSync(new URL("../../src-tauri/src/main.rs", import.meta.url), "utf8");
 const i = src.indexOf("const showOnboardNotice ="), j = src.indexOf("  try {", src.indexOf('await listen("onboard-notice"', i));
 const code = new Bun.Transpiler({ loader: "ts" }).transformSync(src.slice(i, j));
 
-it("느림 안내는 뜨고, 걷기 사건이 오면 화면에서 내려간다 · 다른 안내는 남는다", async () => {
+it("부팅 멈춤 → 점검 느림 → 점검 풀림 → 부팅 끝: 확인 안내는 부팅이 끝날 때까지 남는다", async () => {
   expect(i).toBeGreaterThan(0);
   expect(j).toBeGreaterThan(i);
   const shown = new Map<string, string[]>(), heard: Record<string, (e: { payload: unknown }) => void> = {};
@@ -16,10 +17,21 @@ it("느림 안내는 뜨고, 걷기 사건이 오면 화면에서 내려간다 �
     (id: string, _c: string, title: string, text: string) => shown.set(id, [title, text]),
     (id: string) => shown.delete(id),
   );
-  const say = (kind: string, message: string) => heard["onboard-notice"]({ payload: { kind, message } });
+  // 칸 이름은 앱(러스트)이 보내는 것 그대로.
+  const kind = (name: string) => rust.match(new RegExp(`const ${name}: &str = "([^"]+)"`))?.[1] ?? "";
+  const boot = kind("HANG_WATCH_KIND"), slow = kind("SLOW_ROUND_KIND");
+  const say = (k: string, message: string) => heard["onboard-notice"]({ payload: { kind: k, message } });
+  const clear = (k: string) => heard["hang-watch-clear"]({ payload: { kind: k } });
   say("pack-kept", "남는 안내");
-  say("hang-watch", "뒤에서 도는 점검 하나가 21초나 걸립니다.");
-  expect(shown.get("hang-watch")).toEqual(["cysr 안의 일이 오래 걸리고 있습니다", "뒤에서 도는 점검 하나가 21초나 걸립니다."]);
-  heard["hang-watch-clear"]({ payload: { kind: "hang-watch" } });
+  say(boot, "백신 확인 창을 허용해 주세요");
+  say(slow, "하실 일은 없습니다");
+  expect(shown.get("hang-watch")).toEqual(["cysr 실행을 기다리는 중", "백신 확인 창을 허용해 주세요"]);
+  expect(shown.get("slow-round")?.[1]).toBe("하실 일은 없습니다");
+  clear(slow);
+  expect([...shown.keys()]).toEqual(["pack-kept", "hang-watch"]);
+  say(slow, "하실 일은 없습니다");
+  clear(boot);
+  expect([...shown.keys()]).toEqual(["pack-kept", "slow-round"]);
+  clear(slow);
   expect([...shown.keys()]).toEqual(["pack-kept"]);
 });

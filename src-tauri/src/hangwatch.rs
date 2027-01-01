@@ -263,8 +263,7 @@ mod tests {
         let w2 = main_rs[..retry].rfind("hangwatch::start(hangwatch::DAEMON_START").expect("재시도 앞 감시 없음");
         assert!(w2 > boot && retry - w2 < 400, "재시도 회차 감시가 그 회차 바로 앞에 없음");
         assert!(main_ts.contains("kind === \"hang-watch\""), "프런트 kind 분기");
-        // ★1.1.32: 부팅의 멈춤과 1분 점검의 느림이 한 제목을 쓴다 — 두 쪽 모두에서 참인 말만.
-        assert!(main_ts.contains("\"cysr 안의 일이 오래 걸리고 있습니다\""), "토스트 제목의 화면 이름 = cysr");
+        assert!(main_ts.contains("\"cysr 실행을 기다리는 중\""), "토스트 제목의 화면 이름 = cysr");
         assert!(main_ts.contains("listen(\"hang-watch-clear\""), "프런트 걷기 리스너");
     }
 }

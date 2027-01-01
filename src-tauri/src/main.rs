@@ -3841,8 +3841,11 @@ fn push_onboard_notice(app: &AppHandle, kind: &'static str, message: String) {
 
 /// hang-watch 안내 kind — 프런트 `showOnboardNotice` 가 같은 문자열로 분기한다(배선 핀 `hang_watch_is_wired_at_boot_chain`).
 const HANG_WATCH_KIND: &str = "hang-watch";
+/// 1분 점검의 느림 안내 kind — ★1.1.32(TICKET=codex-burn52-0101 · rv-b50-cysr 굵음 8): 부팅 안내와 한 칸을 쓰면 확인 창을 눌러야 하는 안내가
+/// 「하실 일은 없습니다」 로 바뀌고, 점검이 풀릴 때 함께 사라졌다. 칸이 다르므로 저마다 제 안내만 걷는다.
+const SLOW_ROUND_KIND: &str = "slow-round";
 
-/// ★1.1.24(TICKET=cysr-1124-exec-hold-1217 · VERIFY C-2 의 2번): 데몬 사건 → hang-watch 안내(순수).
+/// ★1.1.24(TICKET=cysr-1124-exec-hold-1217 · VERIFY C-2 의 2번): 데몬 사건 → 1분 점검의 느림 안내(순수).
 /// `schedule.held`(1분 잡 회차가 느리거나 안 끝남) = 띄울 문구 · `schedule.released` = 걷기 · 그 밖·깃발 끔(`CYS_HANG_WATCH=0`) = None.
 /// 문구는 1분 점검의 것(`slow_round_message`) — 부팅 쪽의 백신 안내가 아니다(1.1.32 · 데몬은 까닭을 모른다).
 fn schedule_hold_notice(ev: &Value, on: bool) -> Option<Option<String>> {
@@ -3863,7 +3866,7 @@ fn schedule_hold_notice(ev: &Value, on: bool) -> Option<Option<String>> {
 static HELD_SOURCES: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
 
 /// (순수) held = 넣음 · released = 뺌. 돌려줌 = 안내를 걷을 때인가(뺀 소켓이 실제로 있었고 남은 것이 없다) —
-/// held 를 낸 적 없는 소켓의 released(새로 켜진 데몬의 첫 틱 등)는 아무것도 걷지 않는다(부팅 hang-watch 안내 보존).
+/// held 를 낸 적 없는 소켓의 released(새로 켜진 데몬의 첫 틱 등)는 아무것도 걷지 않는다.
 fn hold_sources_update(set: &mut std::collections::BTreeSet<String>, source: &str, held: bool) -> bool {
     if held {
         set.insert(source.to_string());
@@ -3873,21 +3876,12 @@ fn hold_sources_update(set: &mut std::collections::BTreeSet<String>, source: &st
     }
 }
 
-/// hang-watch 안내 걷기 — 저장소에서도 지운다(리스너 전에 걷혔으면 나중에 당겨도 안 보이게).
-/// ★1.1.24: 데몬이 실행 중 붙잡힘을 알린 채이면(HELD_SOURCES) 부팅 감시가 끝나도 걷지 않는다 — 그 안내는 데몬의 released 가 걷는다.
-fn clear_hang_watch_notice(app: &AppHandle) {
-    let held = HELD_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
-    if held.is_empty() {
-        clear_hang_watch_notice_now(app);
-    }
-}
-
-/// 걷기 본체 — HELD_SOURCES 를 쥔 쪽이 부른다(잠금 안에서 판정과 함께).
-fn clear_hang_watch_notice_now(app: &AppHandle) {
+/// 안내 걷기(그 칸만) — 저장소에서도 지운다(리스너 전에 걷혔으면 나중에 당겨도 안 보이게).
+fn clear_hang_watch_notice(app: &AppHandle, kind: &'static str) {
     if let Ok(mut v) = ONBOARD_NOTICES.lock() {
-        v.retain(|(k, _)| *k != HANG_WATCH_KIND);
+        v.retain(|(k, _)| *k != kind);
     }
-    let _ = app.emit("hang-watch-clear", json!({"kind": HANG_WATCH_KIND}));
+    let _ = app.emit("hang-watch-clear", json!({"kind": kind}));
 }
 
 /// ★U15(0.14.41) 개발자 도구(CLT) 없는 맥 안내의 onboard-notice kind — 프런트 `showOnboardNotice` 가 **같은
@@ -4383,7 +4377,7 @@ fn maybe_apply_pending_update(app: &AppHandle, hold: Option<cys::restore_hold::R
     //   디스크 바이트(반추출 가능)가 라이벌 cysd 로 autostart 되는 경로를 봉쇄한다.
     let pack_ok = apply_pending_pack(init_ok, || {
         let (h1, h2) = (app.clone(), app.clone());
-        let _hw = hangwatch::start(hangwatch::PACK_APPLY, move |s| push_onboard_notice(&h1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&h2));
+        let _hw = hangwatch::start(hangwatch::PACK_APPLY, move |s| push_onboard_notice(&h1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&h2, HANG_WATCH_KIND));
         let mut init_cmd = sealed_sidecar_cys(&["init-pack", "--no-install-hook"]);
         init_cmd.status().map(|s| s.success()).unwrap_or(false)
     });
@@ -4949,7 +4943,7 @@ fn spawn_org_restore(app: AppHandle) {
             None
         } else {
             let (h1, h2) = (app.clone(), app.clone());
-            hangwatch::start(hangwatch::RESTORE_HQ, move |s| push_onboard_notice(&h1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&h2))
+            hangwatch::start(hangwatch::RESTORE_HQ, move |s| push_onboard_notice(&h1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&h2, HANG_WATCH_KIND))
         };
         let (hq_ok, hq_summary) = if hq_pending { (true, None) } else { run_sidecar_restore_judged(None).await };
         drop(hw);
@@ -7350,7 +7344,7 @@ fn spawn_event_forwarder(app: AppHandle, socket: std::path::PathBuf) {
                                 obj.insert("socket_slug".into(), json!(slug));
                                 obj.insert("source_socket".into(), json!(source_socket));
                             }
-                            // ★1.1.24(TICKET=cysr-1124-exec-hold-1217): 실행 중 느림 = hang-watch 와 같은 안내 칸(kind) · 문구는 따로(1.1.32) · cys.exe 를 안 띄우는 길.
+                            // ★1.1.24(TICKET=cysr-1124-exec-hold-1217): 실행 중 느림 = 1분 점검의 제 안내 칸(1.1.32 부터 부팅 안내와 따로) · cys.exe 를 안 띄우는 길.
                             //   데몬(소켓)마다 따로 센다 — 한 데몬의 released 가 다른 데몬의 held 안내를 걷지 않게(codex R1 5번).
                             //   집합 바꾸기와 띄우기·걷기는 한 잠금 안에서(codex R2 — 사이에 낀 다른 소켓의 held 를 걷지 않게).
                             if let Some(show) = schedule_hold_notice(&v, hangwatch::enabled()) {
@@ -7358,11 +7352,11 @@ fn spawn_event_forwarder(app: AppHandle, socket: std::path::PathBuf) {
                                 match show {
                                     Some(msg) => {
                                         hold_sources_update(&mut held, &source_socket, true);
-                                        push_onboard_notice(&app, HANG_WATCH_KIND, msg)
+                                        push_onboard_notice(&app, SLOW_ROUND_KIND, msg)
                                     }
                                     None => {
                                         if hold_sources_update(&mut held, &source_socket, false) {
-                                            clear_hang_watch_notice_now(&app)
+                                            clear_hang_watch_notice(&app, SLOW_ROUND_KIND)
                                         }
                                     }
                                 }
@@ -7388,7 +7382,7 @@ fn spawn_event_forwarder(app: AppHandle, socket: std::path::PathBuf) {
                     {
                         let mut held = HELD_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
                         if hold_sources_update(&mut held, &source_socket, false) {
-                            clear_hang_watch_notice_now(&app);
+                            clear_hang_watch_notice(&app, SLOW_ROUND_KIND);
                         }
                     }
                     if let Some(set) = FORWARDERS.get() {
@@ -9780,7 +9774,7 @@ fn main() {
                 let boot_hold = if pending_update_plan() == PendingUpdatePlan::Apply { hold_auto_restore() } else { None };
                 // ★(1.1.24 · TICKET=cysr-1124-integ2-1217 · master#64bc85de 2) 데몬 기동 멈춤 알림 — 시계는 기동 **전에** 켠다(spawn 이 백신에 붙잡혀도 잡는다).
                 let (hw1, hw2) = (handle.clone(), handle.clone());
-                let hw_daemon = hangwatch::start(hangwatch::DAEMON_START, move |s| push_onboard_notice(&hw1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&hw2));
+                let hw_daemon = hangwatch::start(hangwatch::DAEMON_START, move |s| push_onboard_notice(&hw1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&hw2, HANG_WATCH_KIND));
                 let mut result = boot_first_daemon_step(
                     &default_socket(),
                     launchd_owns,
@@ -9816,7 +9810,7 @@ fn main() {
                         tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                         // (1.1.24 · master#64bc85de 2) 재시도 회차마다 — 15초 쉼은 멈춤이 아니라 감시 밖, 기동만 잰다(회차 끝 = drop).
                         let (hw1, hw2) = (handle.clone(), handle.clone());
-                        let _hw = hangwatch::start(hangwatch::DAEMON_START, move |s| push_onboard_notice(&hw1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&hw2));
+                        let _hw = hangwatch::start(hangwatch::DAEMON_START, move |s| push_onboard_notice(&hw1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&hw2, HANG_WATCH_KIND));
                         match ensure_daemon().await {
                             Ok(()) => {
                                 result = Ok(());
@@ -9875,7 +9869,7 @@ fn main() {
                 #[cfg(windows)]
                 let (init_ok, onboarded) = if needs_onboard {
                     let (h1, h2) = (handle.clone(), handle.clone());
-                    let _hw = hangwatch::start(hangwatch::ONBOARD, move |s| push_onboard_notice(&h1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&h2));
+                    let _hw = hangwatch::start(hangwatch::ONBOARD, move |s| push_onboard_notice(&h1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&h2, HANG_WATCH_KIND));
                     maybe_windows_onboard()
                 } else { (false, false) };
                 #[cfg(windows)]
@@ -9888,7 +9882,7 @@ fn main() {
                 #[cfg(target_os = "macos")]
                 let onboarded = needs_onboard && {
                     let (h1, h2) = (handle.clone(), handle.clone());
-                    let _hw = hangwatch::start(hangwatch::ONBOARD, move |s| push_onboard_notice(&h1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&h2));
+                    let _hw = hangwatch::start(hangwatch::ONBOARD, move |s| push_onboard_notice(&h1, HANG_WATCH_KIND, hangwatch::message(s)), move || clear_hang_watch_notice(&h2, HANG_WATCH_KIND));
                     maybe_macos_onboard()
                 };
                 #[cfg(target_os = "macos")]
@@ -12710,10 +12704,10 @@ exit 0
         assert!(ui_src.contains(&want), "프런트 거부 머리 문구가 백엔드와 다르다 — 기대: {want}");
     }
 
-    /// ★1.1.24(TICKET=cysr-1124-exec-hold-1217): 실행 중 느림 사건 → hang-watch 와 같은 kind · 풀림 → 걷기 · 그 밖 무시 · 깃발 끔 = 무시.
+    /// ★1.1.24(TICKET=cysr-1124-exec-hold-1217): 실행 중 느림 사건 → 제 안내 칸(1.1.32) · 풀림 → 걷기 · 그 밖 무시 · 깃발 끔 = 무시.
     /// ★1.1.32(TICKET=codex-burn51-0101 ㉡): 데몬이 아는 것은 걸린 초뿐이다 — 까닭을 지어내지 않고(백신·허용 0) 할 일이 없다고 말한다.
     #[test]
-    fn schedule_hold_event_maps_to_the_hang_watch_notice() {
+    fn schedule_hold_event_maps_to_its_own_notice() {
         let held = json!({"type": "event", "name": "schedule.held", "payload": {"secs": 75}});
         let msg = schedule_hold_notice(&held, true).expect("붙잡힘 사건").expect("띄울 문구");
         for guess in ["백신", "허용", "cys.exe", "cysd.exe", "멈춰"] {
@@ -12726,14 +12720,15 @@ exit 0
         assert_eq!(schedule_hold_notice(&json!({"name": "schedule.released", "payload": {}}), true), Some(None), "풀림 = 걷기");
         assert_eq!(schedule_hold_notice(&json!({"name": "schedule.skipped", "payload": {}}), true), None);
         assert_eq!(schedule_hold_notice(&held, false), None, "CYS_HANG_WATCH=0 = 종전");
-        // 배선: 사건 전달 고리에서 같은 kind 로 띄우고 같은 걷기를 부른다.
+        // 배선: 사건 전달 고리는 점검의 칸만 띄우고 걷는다(부팅 안내의 칸은 부르지 않는다).
         let src = include_str!("main.rs");
         let fwd = &src[src.find("fn spawn_event_forwarder(").expect("forwarder")..];
         let fwd = &fwd[..fwd.find("\n}\n").expect("끝")];
-        for needle in ["schedule_hold_notice(&v, hangwatch::enabled())", "push_onboard_notice(&app, HANG_WATCH_KIND, msg)",
-                       "let mut held = HELD_SOURCES.lock()", "hold_sources_update(&mut held, &source_socket, false)", "clear_hang_watch_notice_now(&app)"] {
+        for needle in ["schedule_hold_notice(&v, hangwatch::enabled())", "push_onboard_notice(&app, SLOW_ROUND_KIND, msg)",
+                       "let mut held = HELD_SOURCES.lock()", "hold_sources_update(&mut held, &source_socket, false)", "clear_hang_watch_notice(&app, SLOW_ROUND_KIND)"] {
             assert!(fwd.contains(needle), "사건 전달 고리에 {needle} 없음");
         }
+        assert!(!fwd.contains("HANG_WATCH_KIND") && SLOW_ROUND_KIND != HANG_WATCH_KIND, "점검이 부팅 안내를 덮거나 걷는다");
         // 데몬마다 따로: B 의 released 는 A 가 붙잡혀 있는 동안 안 걷는다 · 마지막이 풀리면 걷는다 · held 를 낸 적 없는 소켓은 아무것도 안 걷는다.
         let mut set = std::collections::BTreeSet::new();
         assert!(!hold_sources_update(&mut set, "/s/hq", true));
@@ -12742,13 +12737,10 @@ exit 0
         assert!(!hold_sources_update(&mut set, "/s/new", false), "held 를 낸 적 없는 소켓이 걷었다");
         assert!(hold_sources_update(&mut set, "/s/hq", false), "마지막이 풀렸는데 안 걷었다");
         assert!(!hold_sources_update(&mut set, "/s/hq", false), "두 번 걷음");
-        // 죽은 데몬의 소켓을 빼는 자리 · 부팅 감시의 걷기는 데몬 붙잡힘이 남아 있으면 안 걷는다.
+        // 죽은 데몬의 소켓을 빼는 자리.
         assert_eq!(fwd.matches("hold_sources_update(&mut held, &source_socket, false)").count(), 2, "released 와 죽은 소켓 정리 두 자리");
         let dead = &fwd[fwd.find("if fails >= 30 {").unwrap()..];
         assert!(dead.find("hold_sources_update(").unwrap() < dead.find("set.lock().unwrap().remove(&socket)").unwrap(), "전달기 자리를 내놓기 전에 붙잡힘을 정리해야 한다");
-        let clr = &src[src.find("fn clear_hang_watch_notice(app: &AppHandle)").unwrap()..];
-        let clr = &clr[..clr.find("\n}\n").unwrap()];
-        assert!(clr.contains("held.is_empty()"), "부팅 감시 걷기가 데몬 붙잡힘을 안 본다");
     }
 
     #[test]

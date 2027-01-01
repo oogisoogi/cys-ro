@@ -114,7 +114,7 @@ export function createBand(act: ChatCore, ui: BandUi): BandHandle {
     if (it.kind === "ask") {
       box.append(el("div", "cvb-text", `마스터가 물어요: ${it.q.text}`));
       box.append(el("div", "cvb-wait", ASK_WAIT_NOTE)); // (TICKET=cysr-1121-ui L ㉡ 단순안) 안 눌러도 되는 까닭 · 답이 없으면 그 일은 하지 않음
-      const waking = act.state.health !== "ready" && act.state.health !== "busy";
+      const waking = act.state.health === "none" || act.state.health === "off";
       const row = el("div", "cvb-actions"); // (1.1.30 · 11-2) 두 단추를 한 줄로 — 긴 물음에서도 띠 바닥에 붙어 보인다
       row.append(button(waking ? "대화에서 답하기 · 깨어나면 전달" : "대화에서 답하기", "cvb-answer", () => goTo(it.q)));
       // (s79 · S4-7 · 검증 F7) 마스터가 해결 표식을 안 내도 사람이 띠에서 내릴 길 — 마스터에게 보내는 것 0

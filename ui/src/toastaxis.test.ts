@@ -630,6 +630,23 @@ describe("TOAST 축 — 우리 포크(출하 값 false · S5 미채택 queue.sta
 
   // ★1.1.10 통합(cysr-1110-integrate): 큐 폐기 알림(winqueue Q1-A ①) ↔ ALERTS_QUIET — 스위치 true 면 알림도 끔 · false(우리 출하 값) 면 1줄 보임.
   const DROPPED_OWNER = { name: "queue.dropped", category: "queue", surface_id: 2, socket_slug: "base", payload: { reason: "surface_closed", owner_close: true, count: 2 } };
+  // 앞 판은 owner_close 없는 shell_sign 을 버려 경보를 켜도 한 줄이 나오지 않는다.
+  test("cysr_1131_37_shell_sign", () => {
+    const payload = { reason: "shell_sign", count: 2, queue_entry_ids: ["a", "b"] };
+    for (const count of [undefined, null, "2", 0, -1, 1.5]) expect(queueDropNotice({ ...payload, count })).toBeNull();
+    for (const reason of [undefined, "cleared", "shell_sign_extra"]) expect(queueDropNotice({ ...payload, reason })).toBeNull();
+    for (const quiet of [true, false]) {
+      const s = build({ quiet });
+      const timers: string[] = [];
+      s.store.toastTtl = (kind: string) => { timers.push(kind); return { ttlMs: 8000 }; };
+      s.fn.onDaemonEvent({ ...DROPPED_OWNER, payload });
+      expect([s.toasts.children.length, s.calls.pushAlarm?.length ?? 0, s.stickyMap.size, s.calls.sendNotification?.length ?? 0])
+        .toEqual(quiet ? [0, 0, 0, 0] : [1, 1, 0, 0]);
+      expect(timers).toEqual(quiet ? [] : ["volatile"]);
+      if (!quiet) expect(JSON.stringify(s.calls.pushAlarm[0])).toContain("「!」로 시작하는 글 2건은 명령으로 실행될 수 있어 보내지 않았어요. 기록은 남아 있어요.");
+    }
+    expect(queueDropNotice({ ...payload, count: 1, owner_close: false })?.title).toContain("글 1건은");
+  });
   test("queue.dropped(owner_close) — quiet=true 면 박스 0 / quiet=false 면 토스트 1(문구 = queueDropNotice) · 어느 쪽도 OS 배너·알람 이력·sticky 0", async () => {
     const q = build({ quiet: true });
     q.fn.onDaemonEvent(DROPPED_OWNER);

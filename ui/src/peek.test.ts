@@ -185,7 +185,7 @@ describe("main.ts 원천 검사 — 배출구·문의 자리(K-2 · K-3)", () =>
   it("injectRawToPane 첫 줄 · fitPane 첫 줄 · setFocus 첫 줄", () => {
     expect(after("async function injectRawToPane(rt: PaneRuntime, data: string) {\n", 400).startsWith("  if (rt.peek) {")).toBe(true);
     expect(after("async function injectRawToPane(rt: PaneRuntime, data: string) {\n", 400)).toContain('notePeekDrop("inject");\n    return toast("watchdog", "삽입 안 함"'); // 검증 M3 — 조용히 버리지 않음
-    expect(after("function fitPane(rt: PaneRuntime) {\n").startsWith("  if (rt.peek) return;")).toBe(true);
+    expect(after("function fitPane(rt: PaneRuntime, measureOnly = false) {\n").startsWith("  if (rt.peek) return;")).toBe(true);
     expect(after("function setFocus(sid: number) {\n").startsWith("  if (peekSid === sid) return;")).toBe(true);
   });
   it("paneAtPointStrict 는 보기 칸 좌석을 돌려주지 않는다 · 전역 keydown 은 IME 검사 바로 뒤에서 보기 칸 문", () => {

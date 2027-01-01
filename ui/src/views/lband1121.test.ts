@@ -6,6 +6,8 @@ import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { ASK_WAIT_NOTE, bandLabel, bandNeed, bandOf, type Band, type BandItem, type FeedApproval, type StallInput } from "./judge/confirms";
 import { pickWorkBand } from "./judge/workband";
+import { createBand, type BandUi } from "./chat/band";
+import type { ChatCore, Health } from "./core";
 
 const strip = (s: string) => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
 const appr = (o: Partial<FeedApproval> = {}): FeedApproval => ({ request_id: "r1", surface_id: 9, created_at: 100, body: "b", screen: true, fingerprint: "f", excerpt: "", command: "", readonly: null, ...o }) as FeedApproval;
@@ -13,6 +15,38 @@ const ask = (id: string): BandItem => ({ kind: "ask", key: id, q: { id, text: `�
 const helper = (stall: "deadman" | null, id = "h"): BandItem => ({ kind: "helper", key: id, a: appr({ request_id: id }), stall } as BandItem);
 const screen = (id = "s"): BandItem => ({ kind: "master_screen", key: id, a: appr({ request_id: id, surface_id: 5 }) });
 const band = (items: BandItem[], known = true): Band => ({ known, items });
+
+// 앞 판은 고르기·시작 확인 대기와 조회 실패까지 모두 깨워야 한다고 표시한다.
+it("cysr_1131_37_answer_health", () => {
+  const plain = "대화에서 답하기", wake = "대화에서 답하기 · 깨어나면 전달";
+  const labels: Record<Health, string> = {
+    question: plain, gate: plain, unknown: plain, ready: plain, busy: plain, none: wake, off: wake,
+  };
+  const g = globalThis as { document?: unknown };
+  const saved = g.document;
+  const nodes: { className: string; textContent: string }[] = [];
+  g.document = { createElement() {
+    const node = { className: "", textContent: "", dataset: {}, append() {}, replaceChildren() {}, setAttribute() {}, addEventListener() {} };
+    nodes.push(node);
+    return node;
+  } };
+  try {
+    const state = { health: "unknown" as Health };
+    const act = { state, confirm: { band: () => band([ask("q")]) } };
+    const b = createBand(act as unknown as ChatCore, { input: {} } as BandUi);
+    const shown = {} as Record<Health, string>;
+    for (const health of Object.keys(labels) as Health[]) {
+      nodes.length = 0;
+      state.health = health;
+      b.paint();
+      shown[health] = nodes.find(n => n.className === "cvb-answer")!.textContent;
+    }
+    expect(shown).toEqual(labels);
+  } finally {
+    if (saved === undefined) delete g.document;
+    else g.document = saved;
+  }
+});
 
 describe("L ㉢ 갈래 — 사람이 무엇을 해야 하나", () => {
   it("마스터 창 승인·멈춤으로 열린 도우미 허락 = 직접 답하실 것 · 표식 = 마스터 물음 · 평소 도우미 허락 = 마스터가 확인하는 중", () => {

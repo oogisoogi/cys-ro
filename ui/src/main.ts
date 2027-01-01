@@ -1710,11 +1710,15 @@ function applyFontFace(face: string | null) {
 // 동봉 JetBrains Mono(termrender.ts) — 올라오기 전에 만든 창은 대체 글꼴로 칸·한글 배율을 쟀으므로 다시 잰다.
 loadBundledFont().then((ok) => {
   if (!ok) return;
+  gridCell = null;
   for (const rt of panes.values()) {
     rt.term.options.fontFamily = termFontStack(composeFontFamily(fontFace), () => refreshGlyphWidths(rt.term));
     remeasureCells(rt.term);
-    fitPane(rt);
+    if (!gridCell) fitPane(rt, true); // 첫 실측만 먼저 — 접기 전 크기는 보내지 않는다.
   }
+  narrowMemo.clear(); // 동봉 글꼴이 올라와도 글꼴 이름·크기는 같아 대체 글꼴로 잰 값이 남는다.
+  recheckNarrow();
+  for (const rt of panes.values()) fitPane(rt);
 });
 
 // ── 영역별 폰트 커스터마이징(오너 요청 2026-07-14): 제목/본문/메뉴 크기·굵기 + 제목=역할색. localStorage 영속.
@@ -3908,12 +3912,13 @@ function noteSeatSize(rt: PaneRuntime, size: { rows?: unknown; cols?: unknown } 
   fitPane(rt);
 }
 /// Fit only when actually laid out — a detached/hidden pane must not shrink the PTY.
-function fitPane(rt: PaneRuntime) {
+function fitPane(rt: PaneRuntime, measureOnly = false) {
   if (rt.peek) return; // (TICKET=cysr-1119-s12 · K-3) 보기 칸 동안 PTY 크기 변경 0 — 화면 쪽 유일한 크기 변경 길의 첫 줄(ResizeObserver 포함 호출자 전부)
   if (rt.termHost.offsetWidth < 60 || rt.termHost.offsetHeight < 40) return;
   rt.keepReadingLine(() => rt.fit.fit()); // ★B-230: 위를 읽던 사람은 폭 리플로우 뒤에도 읽던 줄에 남는다(keepReadingLine)
   rt.snapToBottom(); // 리사이즈 리플로우가 뷰포트를 바닥에서 밀어내는 경우 복귀
   noteGridCell(rt); // (tabs-sidebar 2b-2) 격자 칸 최소 크기 재료 — render() 직전엔 창이 떼어져 잴 수 없어 여기서 기억한다
+  if (measureOnly) return;
   // (tabs-sidebar 2c · 설계 §3) 마지막으로 보낸 열·행과 같으면 보내지 않는다 — 탭 20회 왕복 실측 131회 중 122회가 같은 크기 재전송이었다.
   //   런타임마다 따로 기억(WeakMap) · 보내기 실패면 기억을 지워 다음 맞춤 때 다시 보낸다.
   const size = `${rt.term.cols}x${rt.term.rows}`;
@@ -7818,6 +7823,7 @@ const ftExpanded = new Set<string>(); // 펼쳐진 하위 폴더 경로
 function setFtOpen(open: boolean) {
   ftOpen = open;
   document.getElementById("ft-panel")!.hidden = !open;
+  recheckNarrow();
   if (open) updateFtRoot(); // pane 폭 변화는 ResizeObserver가 자동 보정
 }
 
@@ -11058,7 +11064,7 @@ function onDaemonEvent(event: Record<string, unknown>) {
     return;
   }
   if (name === "queue.dropped") {
-    // ★(1.1.10 · cysr-1110-winqueue Q1-A ①) 사람이 닫은 좌석의 큐 폐기 — 1건 이상일 때만 1줄(문구·조건 = queuedropnotice.ts).
+    // ★(1.1.10 · cysr-1110-winqueue Q1-A ①) 사람 닫기·느낌표 글 폐기 — 1건 이상일 때만 1줄(문구·조건 = queuedropnotice.ts).
     //   종전엔 이 이벤트를 GUI 가 소비하지 않아 화면 0 이었다(category "queue" 는 폴백 레인이 없다 — return 으로 달라지는 것 없음).
     //   ★(1.1.10 통합 · cysr-1110-integrate) 데몬 이벤트 출처라 TOAST 축 래퍼(daemonToast)를 탄다 — ALERTS_QUIET=true 면 이 알림도 꺼진다(우리 출하 값 false = 보임).
     const notice = queueDropNotice(payload);
@@ -12622,6 +12628,7 @@ function applyWsbarVars() {
 applyWsbarVars(); // 마운트 시 저장값 복원
 
 function refitAllPanes() {
+  recheckNarrow(); // 왼쪽 막대 끌기 끝·기본 폭 복귀 — 접은 뒤의 좌석 크기만 보낸다.
   for (const rt of panes.values()) {
     fitPane(rt); // 숨김/미배치 pane은 fitPane 내부 가드가 거른다
     rt.term.refresh(0, rt.term.rows - 1); // PTY rows/cols 불변이어도 화면 재렌더 보장

@@ -20,6 +20,7 @@ CI 는 잡 수준에서 PYTHONUTF8=1 을 두르고 돌아 이 조건을 본 적�
 실행: python3 cysjavis-pack/bin/tests/test_phoenix_encoding_default.py  (0=전건 PASS)
 """
 import json, os, shutil, signal, subprocess, sys, tempfile, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # 윈도우 동봉 파이썬(embeddable)은 이 폴더를 찾는 길에 안 넣는다
 import sealed_home; sealed_home.seal(home=False)  # noqa: E402,E702  끊겨도 제 데몬을 남기지 않게(집은 스스로 지켜본다)
 
 HERE = os.path.dirname(os.path.abspath(__file__))

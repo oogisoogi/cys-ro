@@ -66,7 +66,10 @@ for _ in range(32):                       # 데몬의 워크와 같은 상한 ·
         break
     cur = p
 with open(os.environ["CHAIN_LOG"], "a", encoding="utf-8") as f:
-    f.write(json.dumps({"argv": a, "ok": bool(chain) and chain[-1].split(":")[0] == str(root), "chain": chain}) + "\n")
+    f.write(json.dumps({"argv": a, "ok": bool(chain) and chain[-1].split(":")[0] == str(root), "chain": chain,
+                        "kind": os.environ.get("CYS_TIMEOUT_KIND", ""), "lane": os.environ.get("CHAIN_LANE", "")}) + "\n")
+if "--source" in a and os.environ.get("CHAIN_RC2"):
+    sys.exit(2)
 if a[:1] == ["reclaim-role"]:
     print("role=\nreason=no_candidate\nenv_role=unknown\ndetail=")
 elif a[:1] == ["--version"]:
@@ -125,7 +128,7 @@ def make_cys(binp):
         o.write(f.read() + b'#!"' + sys.executable.encode("utf-8") + b'"\r\n' + z.getvalue())
 
 
-def lab(top, name, cutter=False):
+def lab(top, name, cutter=False, ostype=None):
     d = os.path.join(top, name)
     pack, binp = os.path.join(d, "pack"), os.path.join(d, "bin")
     os.makedirs(os.path.join(pack, "directives"))
@@ -142,6 +145,8 @@ def lab(top, name, cutter=False):
     env.update({"CYS_PACK_DIR": pack, "CYS_SURFACE_ID": "3", "HOME": os.path.join(d, "home"), "CYS_STATE_DIR": os.path.join(d, "state"),
                 "CYS_NO_AUTOSTART": "1", "CHAIN_ROOT": str(os.getpid()), "CHAIN_LOG": os.path.join(d, "chain.log"),
                 "PATH": binp + os.pathsep + env.get("PATH", "")})
+    if ostype:
+        env["OSTYPE"] = ostype                              # bash 는 물려받은 값을 그대로 둔다
     return os.path.join(pack, "hooks"), env
 
 
@@ -153,8 +158,9 @@ def calls(env):
         return []
 
 
-def hook(top, name, source, cutter=False):
-    hooks, env = lab(top, name, cutter)
+def hook(top, name, source, cutter=False, ostype=None, more=None):
+    hooks, env = lab(top, name, cutter, ostype)
+    env.update(more or {})
     raw = json.dumps({"source": source, "transcript_path": "/u/x/.claude/projects/-p/22222222-2222-4222-8222-222222222222.jsonl"}) + "\n"
     r = subprocess.run([BASH, os.path.join(hooks, "session-start.sh")], input=raw, capture_output=True, text=True, encoding="utf-8",
                        errors="replace", env=env, timeout=120)
@@ -177,6 +183,28 @@ def pick(got, *head):
 
 def say(tag, name, c):
     print("%s %s — %s" % (tag, name, "불리지 않음" if c is None else "%s · %s" % ("이어짐" if c["ok"] else "끊김", " ← ".join(c["chain"]) or "부모 없음")))
+
+
+def record_forms(top):
+    """기록 둘(판정 아님 · 붉히지 않음) — 위 판정은 파이썬이 bash 를 바로 띄워 못 보는 꼴: 제품이 등록하는 글자 그대로(bash -c 가 bash 로 훅을 띄움) ·
+    그 꼴로 떠서 다른 레인의 훅으로 다시 exec 한 뒤(_lib.sh cys_lane_redirect). 윈도우에서 여기가 끊기면 고침이 그 좌석에는 안 닿는다."""
+    for name, lane in (("등록 글자 그대로(bash -c)", False), ("등록 글자 그대로 + 부서 레인으로 넘김", True)):
+        try:
+            hooks, env = lab(top, "form-%d" % lane)
+            if lane:
+                there, other = lab(top, "form-lane")
+                env["CYS_PACK_DIR"] = other["CYS_PACK_DIR"]
+                h = os.path.join(there, "session-start.sh")     # 넘겨받은 쪽이 정말 돌았는지 가르는 표시(사본에만)
+                with io.open(h, encoding="utf-8") as f:
+                    first, rest = f.read().split("\n", 1)
+                write(h, first + "\nCHAIN_LANE=1; export CHAIN_LANE\n" + rest)
+            raw = json.dumps({"source": "clear", "transcript_path": "/u/x/.claude/projects/-p/22222222-2222-4222-8222-222222222222.jsonl"}) + "\n"
+            line = 'bash "%s"' % os.path.join(hooks, "session-start.sh").replace("\\", "/")
+            subprocess.run([BASH, "-c", line], input=raw, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=60)
+            c = pick(calls(env), "usage-register")
+            say("기록", name + (" · 레인 넘김을 안 지남(못 잼)" if lane and c and not c["lane"] else ""), c)
+        except Exception as e:                              # 기록이 판정을 붉히지 않게
+            print("기록 %s — 못 잼(%s)" % (name, type(e).__name__))
 
 
 def main():
@@ -213,7 +241,23 @@ def main():
                   'CYS_TIMEOUT_KIND_PATH="bash:$BASH:$BASH_VERSION:$PATH"; export CYS_TIMEOUT_KIND CYS_TIMEOUT_KIND_PATH; cys_timeout_run 10 cys kind; :')
             subprocess.run([BASH, "-c", sh, "x", hooks, kind], env=env, timeout=60, capture_output=True)
             say("기록", "실행기 %s" % {"k": "timeout 프로그램", "sh": "셸 감시"}[kind], pick(calls(env), "kind"))
+        record_forms(top)
         fails = 0
+        if not NT:                                          # 윈도우 갈래를 흉내: 끊는 timeout 앞에서 윈도우면 이어지고(셸 감시로 감) 아니면 종전 길 그대로 끊긴다
+            for name, src, head in (("/clear 뒤 대화 등록", "clear", ("usage-register",)), ("역할 이어받기", "startup", ("reclaim-role", "--auto"))):
+                for ostype, want in (("msys", True), ("darwin27", False), ("linux-gnu", False)):
+                    _, got = hook(top, "w-%s-%s" % (src, ostype), src, cutter=True, ostype=ostype)
+                    c = pick(got, *head)
+                    ver = pick(got, "--version")            # 바로 뒤의 다른 부름은 어느 쪽이든 종전 실행기로 돌아와 있어야 한다
+                    ok = (c is not None and c["ok"] is want and (c["kind"] == "sh") is want
+                          and (src != "clear" or "--source" in c["argv"]) and (ver is None or ver["kind"].startswith("k:")))
+                    say("PASS" if ok else "FAIL", "%s · OSTYPE=%s + 끊는 timeout = %s" % (name, ostype, "이어져야 함" if want else "종전 길(끊김) 그대로"), c)
+                    fails += not ok
+            _, got = hook(top, "w-rc2", "clear", cutter=True, ostype="msys", more={"CHAIN_RC2": "1"})
+            two = [c for c in got if c["argv"][:1] == ["usage-register"]]
+            ok = len(two) == 2 and all(c["ok"] for c in two) and "--source" in two[0]["argv"] and "--source" not in two[1]["argv"]
+            say("PASS" if ok else "FAIL", "옛 cys(rc 2)면 플래그 없이 한 번 더 · 둘 다 이어져야 함(부름 %d번)" % len(two), two[-1] if two else None)
+            fails += not ok
         for name, src, head in (("/clear 뒤 대화 등록(usage-register --source clear)", "clear", ("usage-register",)),
                                 ("빈 창의 역할 이어받기(reclaim-role --auto)", "startup", ("reclaim-role", "--auto"))):
             rc, got = hook(top, "p-" + src, src)

@@ -394,7 +394,8 @@ fn surface_crashed(
         return false; // 성공 ack가 없으면 "ack 후 후행 실패" 패턴 성립 불가
     };
     recent_health.iter().any(|h| {
-        h["surface_id"].as_u64() == Some(surface_id) && {
+        // 경보를 이야기한 줄(담화)은 실패가 아니다 — 경보를 안 낸 줄로 「멈춤」 을 알리지 않는다.
+        crate::state::is_alert_record(h) && h["surface_id"].as_u64() == Some(surface_id) && {
             let ts = h["ts"].as_f64().unwrap_or(0.0);
             ts > ack_ts && ts <= ack_ts + window
         }
@@ -22465,6 +22466,17 @@ mod tests {
         let mut rh6 = VecDeque::new();
         rh6.push_back(mk(8, 105.0));
         assert!(!surface_crashed(&rh6, Some(100.0), 7, window), "타 surface 실패 → not crash");
+    }
+
+    /// TICKET=cysr1133-b-0101 P2 — 경보를 **이야기한** 줄(담화 · 경보는 이미 억제됨)만으로는 「멈춤」 이 아니다. 진짜 실패가 섞이면 멈춤이다.
+    #[test]
+    fn cysr1133_talk_about_an_alert_is_not_a_silent_crash() {
+        use super::surface_crashed;
+        let mut rh = VecDeque::new();
+        rh.push_back(serde_json::json!({"surface_id": 7, "ts": 103.0, "rule": "auth_401", "line": "x", "discourse": "narration-prose"}));
+        assert!(!surface_crashed(&rh, Some(100.0), 7, 10.0), "이야기한 줄을 멈춤으로 셌다");
+        rh.push_back(serde_json::json!({"surface_id": 7, "ts": 104.0, "rule": "auth_401", "line": "x", "discourse": null}));
+        assert!(surface_crashed(&rh, Some(100.0), 7, 10.0), "진짜 실패를 놓쳤다");
     }
 
     // ── T4-5B: 좀비 하트비트 — 연속 3회 ping 미스 시 좀비 정리 ──

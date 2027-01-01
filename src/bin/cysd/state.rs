@@ -10574,6 +10574,7 @@ const ALERT_MACHINERY_MARKERS: &[&str] = &[
     "health.alert",
     "health.action",
     "health.storm",
+    "alert.rate_limit",
     "watchdog.",
     "add-health-rule",
     "health-rules",
@@ -14323,6 +14324,10 @@ mod tests {
             judge("health.alert rule=rate_limited line=\"rate limit\"", "rate_limited"),
             Some("alert-machinery-token")
         );
+        // TICKET=cysr1133-b-0101 P2 — 우리 한도 경보의 사건 이름은 진짜 한도 걸림이 아니다(뒤의 말이 짧아도).
+        for line in ["alert.rate_limit 3건", "{\"name\":\"alert.rate_limit\",\"surface_id\":4}"] {
+            assert_eq!(judge(line, "rate_limited"), Some("alert-machinery-token"), "{line}");
+        }
         // ② 룰 이름 언급(식별자 꼴)
         assert_eq!(
             judge("token_expired 룰 확인 요망 — token expired", "token_expired"),

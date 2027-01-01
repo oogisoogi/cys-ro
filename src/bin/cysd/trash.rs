@@ -802,6 +802,23 @@ fn deleter_release() {
     DELETER_BUSY.store(false, std::sync::atomic::Ordering::Release);
 }
 
+// 명령은 한 번에 한 항목만 봉인한다. 병렬 시험은 서로 다른 뿌리에서 집행하므로 경로로 가른다.
+static ACTIVE_SEALS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+struct ActiveSeal<'a>(&'a Path);
+
+impl<'a> ActiveSeal<'a> {
+    fn register(path: &'a Path) -> Self {
+        ACTIVE_SEALS.lock().unwrap_or_else(|e| e.into_inner()).push(path.to_path_buf());
+        Self(path)
+    }
+}
+
+impl Drop for ActiveSeal<'_> {
+    fn drop(&mut self) {
+        ACTIVE_SEALS.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p.as_path() != self.0);
+    }
+}
+
 // ─── 미리보기 잡(비동기) — ★S8 재착륙 §1 · Option A ────────────────────────────────────────────
 // 델타 §1.1: `trash.delete` → `order_id` 즉시 반환 → `trash.order` 폴링과 **같은 꼴**로 조립한다.
 // 그 선례가 이 파일에 실재하므로(`orders()` · `OrderState`) 새 패턴을 발명하지 않는다.
@@ -1010,10 +1027,14 @@ impl RootDir {
     /// 뿌리 바로 아래 `name` 의 (dev, ino) — 심링크를 따라가지 않는다. 없으면 `Err(NotFound)`.
     #[cfg(unix)]
     fn id_at(&self, name: &str) -> std::io::Result<(u64, u64)> {
+        #[cfg(test)]
+        tests::lookup_error(name)?;
         at::lstat_at(&self.fd, name.as_bytes()).map(|st| at::id_of(&st))
     }
     #[cfg(not(unix))]
     fn id_at(&self, name: &str) -> std::io::Result<(u64, u64)> {
+        #[cfg(test)]
+        tests::lookup_error(name)?;
         std::fs::symlink_metadata(self.path.join(name)).map(|md| dev_ino(&md))
     }
     #[cfg(unix)]
@@ -1112,14 +1133,21 @@ pub fn execute_one_at(
         remaining: None,
         errors: vec![],
     };
-    // 이미 사라졌는가 — 손댈 것이 없다(성공도 실패도 아닌 사실).
-    if rd.id_at(name).is_err() {
-        out.outcome = "already_gone".into();
-        out.duration_ms = t0.elapsed().as_millis() as u64;
-        return out;
-    }
-    // (2) 신원 재확인 — 미리보기 이후 바뀌었으면 손대지 않는다.
-    let fresh = match certify_entry(&src, dev_of) {
+    // (2) 신원 재확인 — 부재만 이미 사라진 것으로 본다. 판독 실패는 인증 거부와 같이 기록한다.
+    let checked = match rd.id_at(name) {
+        Ok(_) => certify_entry(&src, dev_of),
+        Err(e) if root_missing(&e) => {
+            out.outcome = "already_gone".into();
+            out.duration_ms = t0.elapsed().as_millis() as u64;
+            return out;
+        }
+        Err(e) => Err(Refusal {
+            code: R_UNREADABLE,
+            boundary: Some(src.display().to_string()),
+            detail: format!("lstat 실패: {e}"),
+        }),
+    };
+    let fresh = match checked {
         Ok(c) => c,
         Err(r) => {
             out.reason_code = Some(r.code.to_string());
@@ -1169,11 +1197,16 @@ pub fn execute_one_at(
     }
     // (3) 봉인 — 옛 이름으로 계속 쓰는 생산자가 봉인된 객체에 자동으로 닿지 못하게 한다.
     let sealed = root.join(&sealed_name);
-    if rd.id_at(&sealed_name).is_ok() {
+    let seal_error = match rd.id_at(&sealed_name) {
+        Err(e) if root_missing(&e) => None,
+        Err(e) => Some(format!("lstat 실패: {e}")),
+        Ok(_) => Some("같은 이름의 봉인이 이미 있다(중단된 명령) — 자동 재개하지 않는다".into()),
+    };
+    if let Some(detail) = seal_error {
         let r = Refusal {
             code: R_SEAL_FAILED,
             boundary: Some(sealed.display().to_string()),
-            detail: "같은 이름의 봉인이 이미 있다(중단된 명령) — 자동 재개하지 않는다".into(),
+            detail,
         };
         out.reason_code = Some(r.code.to_string());
         out.boundary = r.boundary.clone();
@@ -1183,6 +1216,8 @@ pub fn execute_one_at(
     }
     #[cfg(test)]
     fire_root_hook(&BEFORE_SEAL_HOOK, root);
+    // rename 직후부터 목록에 중단으로 보이지 않게 한다. 실패를 포함한 모든 반환에서 풀린다.
+    let _active = ActiveSeal::register(&sealed);
     if let Err(e) = rd.rename_at(name, &sealed_name) {
         let r = Refusal {
             code: R_SEAL_FAILED,
@@ -1257,14 +1292,17 @@ pub fn execute_one_at(
         return out;
     }
     // (6) lstat 검증 — 없어졌는가(핸들 기준).
-    if rd.id_at(&sealed_name).is_ok() {
-        out.outcome = "removal_error".into();
-        out.reason_code = Some(R_REMOVE_ERROR.to_string());
-        out.errors.push("제거 뒤에도 봉인 경로가 남아 있다".into());
-        out.duration_ms = t0.elapsed().as_millis() as u64;
-        return out;
+    match rd.id_at(&sealed_name) {
+        Err(e) if root_missing(&e) => out.outcome = "deleted_verified".into(),
+        result => {
+            out.outcome = "removal_error".into();
+            out.reason_code = Some(R_REMOVE_ERROR.to_string());
+            out.errors.push(match result {
+                Ok(_) => "제거 뒤에도 봉인 경로가 남아 있다".into(),
+                Err(e) => format!("lstat 실패: {e}"),
+            });
+        }
     }
-    out.outcome = "deleted_verified".into();
     out.duration_ms = t0.elapsed().as_millis() as u64;
     out
 }
@@ -1588,6 +1626,10 @@ pub fn list_payload(root: &Path, state: &Path) -> std::io::Result<Value> {
                 continue;
             }
             let p = root.join(&name);
+            // 지금 지우는 중인 봉인만 건너뛴다 — 중단된 명령의 잔재는 그대로 보이고 고를 수 없다.
+            if name.starts_with(TRASH_SEAL_PREFIX) && ACTIVE_SEALS.lock().unwrap_or_else(|e| e.into_inner()).contains(&p) {
+                continue;
+            }
             let md = match std::fs::symlink_metadata(&p) {
                 Ok(m) => m,
                 Err(e) => {
@@ -2767,6 +2809,105 @@ mod tests {
         let out = execute_one(&root, name, &base, &real_dev, now_epoch() + 100_000.0, &state, "od-4");
         assert_eq!(out.outcome, "already_gone");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // 이 시험 스레드에서 지정한 이름의 앞선 조회 skip번은 실제로 읽고, 그 다음 한 번만 실패시킨다.
+    thread_local! {
+        static LOOKUP_ERROR: std::cell::Cell<Option<(&'static str, usize, std::io::Error)>> =
+            const { std::cell::Cell::new(None) };
+    }
+    pub(super) fn lookup_error(name: &str) -> std::io::Result<()> {
+        LOOKUP_ERROR.with(|slot| {
+            if let Some((target, skip, error)) = slot.take() {
+                if target == name && skip == 0 {
+                    return Err(error);
+                }
+                slot.set(Some((target, if target == name { skip - 1 } else { skip }, error)));
+            }
+            Ok(())
+        })
+    }
+
+    // 앞 판은 조회 실패를 삭제 전후에는 성공으로, 봉인 직전에는 덮어써도 되는 빈자리로 봤다.
+    #[test]
+    fn cysr_1131_54_lookup_errors() {
+        use std::io::{Error, ErrorKind};
+        let dir = rig("54-lookup");
+        let root = dir.join("trash");
+        let state = dir.join("state");
+        let name = "dept";
+        let seal = ".deleting-dept";
+        let entry = root.join(name);
+        for kind in [ErrorKind::NotFound, ErrorKind::PermissionDenied, ErrorKind::Other] {
+            // 봉인 이름은 빈자리 확인 → 봉인 뒤 신원 확인 → 제거 뒤 확인 순서다.
+            for (target, skip) in [(name, 0), (seal, 0), (seal, 2)] {
+                mk(&entry, "state/note", b"keep");
+                let base = certify_entry(&entry, &real_dev).unwrap();
+                let error = if kind == ErrorKind::Other {
+                    Error::other("I/O error")
+                } else {
+                    Error::from(kind)
+                };
+                LOOKUP_ERROR.with(|slot| slot.set(Some((target, skip, error))));
+                let run = || {
+                    execute_one(&root, name, &base, &real_dev, now_epoch() + 100_000.0, &state, "od-54")
+                };
+                let out = run();
+                assert!(LOOKUP_ERROR.with(|slot| slot.take().is_none()), "{out:?}");
+                if kind == ErrorKind::NotFound {
+                    assert_eq!(out.outcome, if target == name { "already_gone" } else { "deleted_verified" });
+                } else if skip == 2 {
+                    assert_eq!(out.outcome, "removal_error");
+                    assert_eq!(out.reason_code.as_deref(), Some(R_REMOVE_ERROR));
+                    assert!(!out.errors.is_empty());
+                } else {
+                    let reason = if target == name { R_UNREADABLE } else { R_SEAL_FAILED };
+                    assert_eq!(out.outcome, "refused");
+                    assert_eq!(out.reason_code.as_deref(), Some(reason));
+                    assert_eq!(ledger_lines(&state).last().unwrap()["reason_code"], reason);
+                }
+                if target == name || (skip == 0 && kind != ErrorKind::NotFound) {
+                    assert_eq!(std::fs::read_to_string(entry.join("state/note")).unwrap(), "keep");
+                    assert_eq!(run().outcome, "deleted_verified", "조회가 회복되면 새 명령으로 지울 수 있다");
+                }
+                assert!(!entry.exists() && !root.join(seal).exists());
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // 앞 판은 봉인 뒤 대조가 도는 순간에도 중단 표지를 붙였다.
+    #[test]
+    fn cysr_1131_54_active_seal() {
+        let dir = rig("54-live");
+        let root = dir.join("trash");
+        let state = dir.join("state");
+        let entry = root.join("dept");
+        let sealed = root.join(".deleting-dept");
+        mk(&entry, "state/note", b"keep");
+        mk(&root, ".deleting-old/note", b"old");
+        let base = certify_entry(&entry, &real_dev).unwrap();
+        // 봉인 뒤 첫 장치 조회에서 목록을 읽고, 대조가 실패하도록 파일을 더한다.
+        let observe = |p: &Path, md: &std::fs::Metadata| {
+            if p == sealed.as_path() {
+                let v = list_payload(&root, &state).unwrap();
+                let rows = v["entries"].as_array().unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["name"], ".deleting-old");
+                assert_eq!(rows[0]["interrupted_deleting"], true);
+                assert_eq!(rows[0]["deletable"], false);
+                mk(p, "added", b"new");
+            }
+            real_dev(p, md)
+        };
+        let out = execute_one(&root, "dept", &base, &observe, now_epoch() + 100_000.0, &state, "od-54");
+        assert_eq!(out.outcome, "sealed_not_removed");
+        let v = list_payload(&root, &state).unwrap();
+        let rows = v["entries"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r["interrupted_deleting"] == true && r["deletable"] == false));
+        assert!(sealed.join("state/note").exists() && sealed.join("added").exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     // ─── D-r2-5 M3 표식 읽기 ─────────────────────────────────────────────────────────────────

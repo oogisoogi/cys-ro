@@ -91,6 +91,7 @@ MUTANTS = [
     ("시험 뒤에 멈추라는 말을 안 봄", MAIN, '                if stopping():\n                    none("cut")\n', ''),
     ("신호가 아무 데서나 튀어나옴", MAIN, '    CUT["cut"] = True      # 표지만', '    raise Cut("cut")      # 표지만'),
     ("같은 말로 시작하면 우리 글로", MAIN, '    return j >= 480 if cut else j == len(m) and j > 0', '    return j > 0'),
+    ("잘린 글을 끝까지 안 봄", MAIN, '        return v == m[:499].rstrip()', '        return m.startswith(v[:480])'),
     ("입력칸에 우리 글이 남아도 보냄으로", MAIN, 'if left != msg and len(r1)', 'if len(r1)'),
     ("바쁜 것을 권한 탓으로 말함", MAIN, 'raise Stop("no_answer" if read(k.app, "AXFrontmost")[0] == -25211 else "front_unknown")', 'raise Stop("no_answer")'),
     ("산 일감의 표지를 지움", MAIN, '        if alive is None:\n            return\n        with alive:\n            lock =', '        with alive or open(os.devnull):\n            lock ='),

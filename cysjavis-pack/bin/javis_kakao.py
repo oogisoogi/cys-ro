@@ -358,6 +358,8 @@ def shown_as(v, msg):
     v, m = (v or "").strip(), msg.strip()
     cut = len(msg) > 500 and v.endswith("…")
     v = v[:-1].rstrip() if cut else v
+    if cut and "\ufffc" not in v:
+        return v == m[:499].rstrip()
     j = 0
     for c in v:
         e = re.compile(r"\([^()\s]{1,12}\)").match(m, j) if c == "\ufffc" else None
@@ -1869,8 +1871,8 @@ WHY = (
     ("cut", "도중에 멈춰 보내지 않았습니다."),
     ("before", "앞의 것이 안 나가 함께 멈췄습니다."),
     ("after_unknown", "앞의 것이 나갔는지 몰라 함께 멈췄습니다."),
-    ("front_unknown", "컴퓨터가 바쁜지 카카오톡이 답을 하지 않아 보내지 않았습니다. 잠시 뒤에 다시 해 보겠습니다."),
-    ("rows_unreadable", "컴퓨터가 바쁜지 카카오톡이 답을 하지 않아 보내지 않았습니다. 잠시 뒤에 다시 해 보겠습니다."),
+    ("front_unknown", "컴퓨터가 바쁜지 카카오톡이 답을 하지 않아 보내지 않았습니다. 조금 뒤에 다시 하시면 됩니다."),
+    ("rows_unreadable", "컴퓨터가 바쁜지 카카오톡이 답을 하지 않아 보내지 않았습니다. 조금 뒤에 다시 하시면 됩니다."),
     ("list_moving", "새 글이 계속 들어와 채팅 목록을 다 읽지 못했습니다."),
 )
 

@@ -1195,6 +1195,91 @@
    "expect": {"mission": null}
   },
   {
+   "name": "ME-ack-closing-well-done",
+   "text": "수고하셨습니다!",
+   "expect": {"mission": null}
+  },
+  {
+   "name": "ME-ack-closing-well-done-soft",
+   "text": "수고하셨어요~",
+   "expect": {"mission": null}
+  },
+  {
+   "name": "ME-ack-closing-thanks-formal",
+   "text": "고맙습니다.",
+   "expect": {"mission": null}
+  },
+  {
+   "name": "ME-ack-yes-comma-thanks",
+   "text": "네, 감사합니다.",
+   "expect": {"mission": null}
+  },
+  {
+   "name": "ME-ack-pieces-space",
+   "text": "네 감사합니다",
+   "expect": {"mission": null}
+  },
+  {
+   "name": "ME-ack-pieces-two-closings",
+   "text": "감사합니다, 수고하셨습니다!",
+   "expect": {"mission": null}
+  },
+  {
+   "name": "ME-ack-pieces-tilde",
+   "text": "네~ 고맙습니다",
+   "expect": {"mission": null}
+  },
+  {
+   "name": "ME-ack-pieces-pause",
+   "text": "네, 잠깐.",
+   "expect": {"mission": null}
+  },
+  {
+   "name": "ME-ack-pieces-one-is-instruction",
+   "text": "좋아, 배포해",
+   "expect": {"mission": "좋아, 배포해"}
+  },
+  {
+   "name": "ME-ack-pieces-choice",
+   "text": "네, 2번으로",
+   "expect": {"mission": "네, 2번으로"}
+  },
+  {
+   "name": "ME-ack-pieces-thanks-then-work",
+   "text": "고마워 이제 문서 고쳐",
+   "expect": {"mission": "고마워 이제 문서 고쳐"}
+  },
+  {
+   "name": "ME-ack-pieces-pause-after-instruction",
+   "text": "배포해. 아니, 잠깐.",
+   "expect": {"mission": "배포해. 아니, 잠깐."}
+  },
+  {
+   "name": "ME-ack-pieces-pause-between",
+   "text": "네, 대기. 고쳐라. 아니, 잠깐.",
+   "expect": {"mission": "고쳐라. 아니, 잠깐."}
+  },
+  {
+   "name": "ME-ack-pieces-pause-before-instruction",
+   "text": "아니, 잠깐. 배포해.",
+   "expect": {"mission": "배포해."}
+  },
+  {
+   "name": "ME-ack-pieces-thanks-after-instruction",
+   "text": "배포해. 네, 감사합니다.",
+   "expect": {"mission": "배포해. 네, 감사합니다."}
+  },
+  {
+   "name": "ME-ack-pieces-no-after-instruction",
+   "text": "배포해. 아니, 아니!",
+   "expect": {"mission": "배포해. 아니, 아니!"}
+  },
+  {
+   "name": "ME-ack-closing-then-instruction",
+   "text": "수고하셨습니다! 이제 배포 점검을 끝내라.",
+   "expect": {"mission": "이제 배포 점검을 끝내라."}
+  },
+  {
    "name": "ME-ack-with-instruction",
    "text": "네, 진행해.",
    "expect": {"mission": "네, 진행해."}

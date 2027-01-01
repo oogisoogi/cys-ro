@@ -215,6 +215,7 @@ MISSION_MAX_CHARS = 400
 ACK_CLAUSES = frozenset([
     "네", "넵", "예", "응", "어", "ㅇㅇ", "ㅇㅋ", "ok", "okay", "오케이", "그래", "좋아",
     "hi", "hello", "안녕", "안녕하세요", "고마워", "고맙다", "감사", "감사합니다", "수고",
+    "고맙습니다", "수고하셨습니다", "수고하셨어요",
     "ㅋㅋ", "ㅎㅎ", "yes", "y", "n", "no", "아니", "잠깐", "대기",
 ])
 
@@ -1711,6 +1712,20 @@ def split_clauses(text, detect):
     return [c for c in (s.strip() for s in out) if c]
 
 
+def _is_ack(clause, detect, after_instruction=False):
+    """맞장구·인사뿐인 절인가(Rust `is_ack_clause` 와 같은 규칙) — 통째로, 또는 쉼표·빈칸으로 나눈 조각이 모두.
+
+    조각 가운데 하나라도 아니면 지시로 본다("좋아, 배포해"). 부호뿐인 절·조각은 버린다.
+    여러 조각짜리는 앞에 지시가 없을 때만 본다 — 지시 뒤의 「아니, 잠깐」 은 그 지시를 거두는 말일 수 있다(원문대로 남김).
+    """
+    def key(s):
+        return _WS.sub("", s).lower().rstrip(detect.CLAUSE_BOUNDARY + "~～,，、:：")
+    if not key(clause) or key(clause) in ACK_CLAUSES:
+        return True
+    return not after_instruction and all(
+        key(p) in ACK_CLAUSES for p in re.split(r"[\s,，、]+", clause) if key(p))
+
+
 def extract_mission(prompt, detect):
     """프롬프트 → (임무 문자열 or None, 사유). **순수 함수**(부작용 0 · 로케일 비의존).
 
@@ -1731,8 +1746,7 @@ def extract_mission(prompt, detect):
             dropped.append(("질의·인용절", c))
             continue
         # 질의 판정 뒤 비교용으로만 끝 부호를 뗀다. 부호뿐인 절은 버리고 지시문은 그대로 둔다.
-        ack = _WS.sub("", c).lower().rstrip(detect.CLAUSE_BOUNDARY + "~～,，、:：")
-        if not ack or ack in ACK_CLAUSES:
+        if _is_ack(c, detect, bool(kept)):
             dropped.append(("ack절", c))
             continue
         kept.append(c)

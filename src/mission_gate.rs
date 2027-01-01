@@ -1815,9 +1815,10 @@ pub fn dedup_anomalies(all: &[(String, String)]) -> Vec<(String, String)> {
 
 /// ack 단독절 — 이것만 남으면 임무가 아니다(python `ACK_CLAUSES`).
 /// 비교는 **공백 전량 제거 + 소문자화** 후 수행한다([`is_ack_clause`]).
-pub const ACK_CLAUSES: [&str; 30] = [
+pub const ACK_CLAUSES: [&str; 33] = [
     "네", "넵", "예", "응", "어", "ㅇㅇ", "ㅇㅋ", "ok", "okay", "오케이", "그래", "좋아",
     "hi", "hello", "안녕", "안녕하세요", "고마워", "고맙다", "감사", "감사합니다", "수고",
+    "고맙습니다", "수고하셨습니다", "수고하셨어요",
     "ㅋㅋ", "ㅎㅎ", "yes", "y", "n", "no", "아니", "잠깐", "대기",
 ];
 
@@ -1826,8 +1827,24 @@ pub const ACK_CLAUSES: [&str; 30] = [
 /// ★`to_lowercase` 를 쓰는 이유: python `str.lower()` 는 유니코드 전체 소문자화이고
 /// `to_ascii_lowercase` 는 ASCII 만 건드린다. 현재 목록은 전부 ASCII·한글이라 두 답이 같지만,
 /// 목록에 한 줄만 추가되면 갈린다 — **오늘 같다는 이유로 다른 술어를 쓰지 않는다**.
+///
+/// ★1.1.33(TICKET=cysr1133-b-0101 P3) 쉼표·빈칸으로 나눈 **조각이 모두** 맞장구여도 맞장구다(「네, 감사합니다」). 하나라도 아니면 지시로 본다.
 pub fn is_ack_clause(clause: &str) -> bool {
-    ACK_CLAUSES.contains(&ack_key(clause).as_str())
+    is_ack_word(clause) || (ack_pieces(clause).next().is_some() && ack_pieces(clause).all(is_ack_word))
+}
+
+fn is_ack_word(s: &str) -> bool {
+    ACK_CLAUSES.contains(&ack_key(s).as_str())
+}
+
+/// 멈추라는 말(「대기」·「잠깐」)인가.
+fn is_pause_word(s: &str) -> bool {
+    matches!(ack_key(s).as_str(), "대기" | "잠깐")
+}
+
+/// 절을 쉼표·빈칸으로 나눈 조각(끝 부호를 뗌 · 부호뿐인 조각은 버림).
+fn ack_pieces(clause: &str) -> impl Iterator<Item = &str> {
+    clause.split(|c| is_py_space(c) || ",，、".contains(c)).map(strip_ack_tail).filter(|p| !p.is_empty())
 }
 
 fn ack_key(clause: &str) -> String {
@@ -1898,7 +1915,8 @@ pub fn extract_mission(prompt: &str) -> MissionExtract {
         }
         // 파이썬 extract_mission 과 같은 규칙: 질의 판정 뒤 비교용으로만 끝 부호를 뗀다(부호뿐인 절은 버림 · 지시문은 그대로).
         let ack = strip_ack_tail(&c);
-        if ack.is_empty() || is_ack_clause(ack) {
+        // 여러 조각짜리 맞장구는 앞에 지시가 없을 때만 버린다 — 지시 뒤의 「아니, 잠깐」 은 그 지시를 거두는 말일 수 있어 원문대로 남긴다.
+        if ack.is_empty() || is_ack_word(ack) || (kept.is_empty() && is_ack_clause(ack)) {
             dropped.push("ack절");
             continue;
         }
@@ -2268,21 +2286,22 @@ pub fn carry_apply(rec: &LedgerRecord, step: &CarryStep, ev: &CarryEvidence) -> 
 /// 「그만해」 = 3자(거짓 · 그 말이 임무로 적힌다). 임무 추출([`extract_mission`])은 무변경.
 pub fn carry_hold_wanted(prompt: &str) -> bool {
     let mut kept: Vec<String> = Vec::new();
+    let mut pause = false;
     for c in split_clauses(drop_client_autocont_line(prompt)) {
         if crate::declaration::is_declaration_clause(&c) || crate::declaration::is_question_clause(&c) {
             continue;
         }
         let t = strip_ack_tail(&c);
-        let ack = ack_key(t);
         // 「대기」·「잠깐」 은 임무는 아니지만 맞장구도 아니다 — 멈추라는 말이므로 재시작 때 앞 임무를 이어받지 않게 표지를 세운다.
-        if matches!(ack.as_str(), "대기" | "잠깐") {
-            kept.push(ack);
-        } else if !t.is_empty() && !ACK_CLAUSES.contains(&ack.as_str()) {
+        //   맞장구에 붙어 와도(「네, 잠깐」) 같다.
+        if is_ack_clause(t) {
+            pause |= std::iter::once(t).chain(ack_pieces(t)).any(is_pause_word);
+        } else if !t.is_empty() {
             kept.push(t.to_string());
         }
     }
     let n = collapse_ws(&kept.join(" ")).chars().count();
-    n > 0 && n < MISSION_MIN_CHARS
+    n < MISSION_MIN_CHARS && (pause || n > 0)
 }
 
 /// ★A2(규칙 1·3) 훅이 이번 기록에 얹는 대화·역할·보류 표지(순수 · [`apply_plan`] 결과에 적용).
@@ -3739,6 +3758,10 @@ mod win_resume_a2_tests {
         for (p, want) in [
             ("그만", true), ("그만.", true), ("멈춰!", true), ("중지", true), ("1", true), ("A", true), ("그만 !", true),
             ("대기!", true), ("대기", true), ("잠깐.", true), ("잠깐만요 이것부터", false),
+            // 1.1.33 P3: 맞장구에 붙은 멈춤 말도 멈춤이다 — 임무를 덮지 않게 된 대신 표지가 없으면 재시작 때 멈춘 일을 이어받는다.
+            ("네, 잠깐", true), ("네 대기.", true), ("아니, 잠깐!", true), ("네, 감사합니다.", false), ("네, 잠깐만요 이것부터", false),
+            // 멈추라는 말을 거듭해도 멈춤이다(codex 1회차 막음) · 뒤에 지시가 오면 그 지시가 임무다.
+            ("네, 잠깐. 대기.", true), ("네, 잠깐. 그만", true), ("잠깐. 대기!", true), ("네, 잠깐. 문서부터 고쳐", false),
             ("응", false), ("응.", false), ("네!", false), ("ㅇㅋ~", false), ("ok.", false),
             ("그만할까?", false), ("멈출까?", false), ("그만해", false), ("릴리스 게이트를 통과시켜라", false), ("", false),
             ("너는 마스터다.", false), ("너는 마스터다. 그만", true),
@@ -3843,6 +3866,33 @@ mod win_resume_a4_tests {
         }
         assert!(!carry_hold_wanted("네，"));
         assert_eq!(extract_mission("이 일부터 해줘,").mission.as_deref(), Some("이 일부터 해줘,"));
+    }
+
+    // TICKET=cysr1133-b-0101 P3 — 일을 마치며 하는 인사를 차례로 넣어도 적어 둔 임무와 시각이 그대로다. 그 뒤의 진짜 지시는 적힌다.
+    #[test]
+    fn cysr1133_closing_words_keep_the_mission() {
+        let owner = OriginVerdict { machine: false, layer: None, reason: String::new(), anomalies: Vec::new() };
+        let mut led = LedgerRead::Ok(Box::new(base()));
+        for (i, p) in ["수고하셨습니다!", "네, 감사합니다.", "고맙습니다", "수고하셨어요~"].into_iter().enumerate() {
+            let now = 200.0 + i as f64;
+            let d = record_fold_from_origin(p, &owner, &led, &[]);
+            if let Some(mut r) = apply_plan(&d.plan, &led, "7", now, Some(5.0), LedgerStatus::Ok, &d.anomalies, None, Some(p)) {
+                stamp_carry_fields(&mut r, matches!(d.plan, LedgerPlan::Write { .. }), true, p, Some("c1"), "master", now);
+                led = LedgerRead::Ok(Box::new(r));
+            }
+            assert_eq!(led, LedgerRead::Ok(Box::new(base())), "{p:?} 가 임무를 바꿨다");
+        }
+        let d = record_fold_from_origin("수고하셨습니다! 이제 문서를 고쳐라.", &owner, &led, &[]);
+        assert!(matches!(d.plan, LedgerPlan::Write { mission: Some(ref m), .. } if m == "이제 문서를 고쳐라."), "{:?}", d.plan);
+    }
+
+    /// 두 목록(여기 · javis_mission.py)은 글자와 차례까지 같다 — 한쪽만 고치면 붉다.
+    #[test]
+    fn cysr1133_ack_list_is_the_same_in_both_languages() {
+        let py = include_str!("../cysjavis-pack/bin/javis_mission.py");
+        let list = py.split_once("ACK_CLAUSES = frozenset([").and_then(|(_, t)| t.split_once("])")).expect("파이썬 목록").0;
+        let words: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
+        assert_eq!(words, ACK_CLAUSES);
     }
 
     #[test]

@@ -83,6 +83,16 @@ class Mission(IsolatedCase):
                 self.assertEqual(rec["mission"], self.prompt)
                 self.assertEqual(rec.get("conversation"), "conv-a")
 
+    def test_closing_words_keep_mission(self):
+        # TICKET=cysr1133-b-0101 P3 — 일을 마치며 하는 인사가 하던 임무를 덮으면 안 된다. 인사 뒤의 진짜 지시는 적힌다.
+        for text in ("수고하셨습니다!", "네, 감사합니다.", "고맙습니다", "수고하셨어요~"):
+            with self.subTest(text=text):
+                at = time.time() - 30
+                rec = self.triage(text, ts_epoch=at)
+                self.assertEqual((rec["mission"], rec["ts_epoch"]), (self.prompt, at))
+        rec = self.triage("수고하셨습니다! 이제 문서를 고쳐라.")
+        self.assertEqual(rec["mission"], "이제 문서를 고쳐라.")
+
     def test_truncated_mission(self):
         prefix = "가" * 400
         # 물려받는 것은 같은 대화의 번호와 역할뿐이라 잘린 뒷부분과 무관하다 · 바쁜 컴퓨터의 9초 지연도 같은 훅이다

@@ -1747,6 +1747,8 @@ pub enum NpmPrefixVerdict {
     },
     /// 기본값 좌표가 없다(home·%LOCALAPPDATA% 부재) → 무접촉. **fail-open**.
     NoDefault,
+    /// 사용자 값 부재 · nvm 을 쓰는 집 → 무접촉([`npm_prefix_yields_to_nvm`] · 1.1.33 N29).
+    YieldNvm,
 }
 
 /// [`NpmPrefixVerdict`] 산출(**순수**). env·디스크는 호출부가 관측해 인자로 넘긴다.
@@ -1990,6 +1992,28 @@ pub fn inject_npm_config_prefix_for(
     ));
 }
 
+/// nvm 을 쓰는 집인가(디스크 관측). `dirs` = nvm 폴더 후보. 홈브루 nvm 은 `nvm.sh` 를 집에 두지 않으므로 깐 판 폴더도 본다.
+fn nvm_in_use(dirs: &[PathBuf]) -> bool {
+    dirs.iter().any(|d| d.join("nvm.sh").is_file() || d.join("versions").join("node").is_dir())
+}
+
+/// 동봉 npm 이 env 없이도 전역 설치를 설치본 밖에 두는가 — 동봉 npm 이 없으면 참 · 있으면 그 내장 `npmrc` 에 prefix 가 적혔을 때만 참
+/// (적는 쪽 = scripts/install-mac-runtime-shims.sh). 옛 런타임이면 거짓 = 종전처럼 env 를 얹어 코드서명을 지킨다.
+fn bundled_npm_is_self_contained(exe_dir: &Path) -> bool {
+    let Some(rt) = macos_devtools::mac_runtime_root(exe_dir) else { return true };
+    let npm = rt.join("node").join("lib").join("node_modules").join("npm");
+    !npm.is_dir()
+        || std::fs::read_to_string(npm.join("npmrc"))
+            .is_ok_and(|s| s.lines().any(|l| l.trim_start().starts_with("prefix=")))
+}
+
+/// ★1.1.33 N29: nvm 은 env 에 `npm_config_prefix` 가 있으면(값이 nvm 나무 밖) 오류 두 줄을 내고 **스스로 꺼진다**(nvm.sh `nvm_die_on_prefix`)
+/// → 좌석에서 nvm 의 claude · codex · node 가 사라졌다. nvm 을 쓰는 집이고 동봉 npm 이 제 `npmrc` 로 이미 안전할 때만 우리 기본값을 안 얹는다.
+/// nvm 이 없는 집과 윈도우(nvm-windows 는 이 검사가 없음)는 판정이 종전 그대로다.
+fn npm_prefix_yields_to_nvm(os: &str, exe_dir: &Path, nvm_dirs: &[PathBuf]) -> bool {
+    os != "windows" && nvm_in_use(nvm_dirs) && bundled_npm_is_self_contained(exe_dir)
+}
+
 /// [`npm_config_prefix_verdict_for`] 를 **현재 프로세스 env** 로 계산한다(관측 층).
 ///
 /// 경고 문안이 필요한 소비자(pane 첫 줄 고지·preflight 브리지)가 `spawn_env_pairs` 의
@@ -2004,13 +2028,21 @@ pub fn npm_config_prefix_verdict_from_process(exe_dir: &Path) -> NpmPrefixVerdic
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let user = std::env::var(ENV_NPM_CONFIG_PREFIX).ok();
-    npm_config_prefix_verdict_for(
+    let verdict = npm_config_prefix_verdict_for(
         std::env::consts::OS,
         exe_dir,
         Some(home.as_path()),
         localappdata.as_deref(),
         user.as_deref(),
-    )
+    );
+    // nvm 설치기의 기본 자리 = $NVM_DIR · $XDG_CONFIG_HOME/nvm · ~/.nvm(앱이 띄운 데몬에는 앞의 둘이 없는 것이 보통이라 ~/.config 도 본다).
+    let mut nvm_dirs = vec![home.join(".nvm"), home.join(".config").join("nvm")];
+    nvm_dirs.extend(std::env::var_os("NVM_DIR").filter(|v| !v.is_empty()).map(PathBuf::from));
+    nvm_dirs.extend(std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join("nvm")));
+    if matches!(verdict, NpmPrefixVerdict::Inject(_)) && npm_prefix_yields_to_nvm(std::env::consts::OS, exe_dir, &nvm_dirs) {
+        return NpmPrefixVerdict::YieldNvm;
+    }
+    verdict
 }
 
 /// [`npm_config_prefix_verdict_from_process`] 를 **현재 실행물의 디렉터리**로 부른다.
@@ -6337,6 +6369,42 @@ mod tests {
             atomic_write_json(&blocker.join("deep.json"), &serde_json::json!({"x": 1})).is_err(),
             "부모가 파일인데 쓰기가 성공했다"
         );
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    /// ★1.1.33 N29: nvm 을 쓰는 집에만 · 동봉 npm 이 제 npmrc 로 안전할 때만 env 를 안 얹는다.
+    #[test]
+    fn cysr_1133_n29_npm_prefix_yields_to_nvm_only_when_bundle_is_safe() {
+        let td = std::env::temp_dir().join(format!("cys-n29-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        let exe = td.join("X.app/Contents/MacOS");
+        let npm = td.join("X.app/Contents/Resources/runtime/node/lib/node_modules/npm");
+        let nvm = vec![td.join("home/.nvm")];
+        std::fs::create_dir_all(&exe).unwrap();
+        std::fs::create_dir_all(td.join("home/.nvm")).unwrap();
+        let yields = |os: &str| npm_prefix_yields_to_nvm(os, &exe, &nvm);
+        // 대조: nvm 이 없거나 빈 폴더뿐이면 종전대로 얹는다.
+        assert!(!npm_prefix_yields_to_nvm("macos", &exe, &[td.join("none")]));
+        assert!(!yields("macos"));
+        // 공식 설치기(nvm.sh) · 동봉 npm 없음 → 비킨다. 윈도우 판정은 안 바뀐다.
+        std::fs::write(nvm[0].join("nvm.sh"), "").unwrap();
+        assert!(yields("macos") && yields("linux") && !yields("windows"));
+        // 홈브루 꼴(nvm.sh 없이 깐 판만)도 nvm 이다.
+        std::fs::remove_file(nvm[0].join("nvm.sh")).unwrap();
+        std::fs::create_dir_all(nvm[0].join("versions/node")).unwrap();
+        assert!(yields("macos"));
+        // ★바탕 사고(862c71f64): 동봉 npm 에 제 prefix 가 없으면 nvm 이 있어도 env 를 지킨다.
+        std::fs::create_dir_all(&npm).unwrap();
+        assert!(!yields("macos"), "npmrc 없는 동봉 npm 을 맨몸으로 두었다");
+        std::fs::write(npm.join("npmrc"), "# prefix=x\n").unwrap();
+        assert!(!yields("macos"), "주석을 설정으로 읽었다");
+        std::fs::write(npm.join("npmrc"), "prefix=${HOME}/.local\n").unwrap();
+        assert!(yields("macos"));
+        // 비킴 판정은 쌍을 만들지 않는다 · 짓는 스크립트가 실제로 그 줄을 적는다.
+        let mut env = Vec::new();
+        inject_npm_config_prefix_for(&mut env, &NpmPrefixVerdict::YieldNvm, false);
+        assert!(env.is_empty());
+        assert!(include_str!("../scripts/install-mac-runtime-shims.sh").contains("printf 'prefix=${HOME}/.local\\n' > \"$NPM/npmrc\""));
         let _ = std::fs::remove_dir_all(&td);
     }
 

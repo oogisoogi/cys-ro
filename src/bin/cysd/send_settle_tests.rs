@@ -2580,7 +2580,7 @@ fn daemon_made_submit_jobs_enter_the_writer_only_with_the_handed_mark() {
     }
     assert_eq!(
         got,
-        [("boot_supervisor.rs", 1, 0), ("channels.rs", 1, 0), ("governance.rs", 2, 0), ("handlers.rs", 1, 1), ("schedule.rs", 1, 0)],
+        [("boot_supervisor.rs", 1, 0), ("channels.rs", 1, 0), ("governance.rs", 2, 0), ("handlers.rs", 0, 1), ("schedule.rs", 1, 0)],
         "(파일, 표식 있는 인계, 표식 없는 인계)"
     );
 }

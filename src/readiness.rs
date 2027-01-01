@@ -3940,7 +3940,7 @@ mod tests {
             ("선택지 둘 + 옛 답".into(), format!("❯ 1. Yes\n  2. No\n\n⏺ 네.\n\n{rule}\n❯ \n{below}")),
             ("번호 항목에 바로 붙은 결과 줄".into(), format!("❯ 1. Dark mode\n  2. Light mode\n  ⎿  done\n{rule}\n❯ \n{below}")),
             // ↓ K0-2: 커서 줄 바로 위에 글이 붙어 있으면 창이다(보낸 말 위는 빈 줄이거나 화면 머리).
-            ("물음 줄이 바로 위".into(), format!("Select login method:\n❯ 1. Claude account\n\n⏺ 네.\n\n{rule}\n❯ \n{below}")),
+            ("물음 줄이 바로 위".into(), format!("Which account?\n❯ 1. Claude account\n\n⏺ 네.\n\n{rule}\n❯ \n{below}")),
             ("다른 선택지가 바로 위".into(), format!("  1. Claude account\n❯ 2. Console account\n\n⏺ 네.\n\n{rule}\n❯ \n{below}")),
             ("종료 선택지".into(), n25_screen("No, exit", "⏺ 네.", &rule)),
             ("번호 붙은 종료 선택지".into(), n25_screen("1. No, exit", "⏺ 네.", &rule)),

@@ -222,7 +222,7 @@ mod tests {
     fn write_sites_are_all_accounted_for() {
         // (파일, 자리 수, 창을 보는 법)
         let table: [(&str, usize, &str); 8] = [
-            ("handlers.rs", 2, "try_write = send_key·send_text 관문 · CEO 결재 = machine_direct_hold"),
+            ("handlers.rs", 1, "try_write = send_key·send_text 관문"),
             ("governance.rs", 7, "빈 좌석 입구 · 보류 Return 다시 내기 · 큐 Return 재전송 · 큐 배달 둘 = 큐의 창 판독 · feed reply 집행 둘(press_seen 의 키 하나 · 바이트 0 인 확인 표지) = 예외(화면을 읽고 누름)"),
             ("boot_supervisor.rs", 1, "pane_notice_hold"),
             ("channels.rs", 1, "master_hold"),

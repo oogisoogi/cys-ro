@@ -6980,6 +6980,7 @@ _U5_PACK_CREATIONFLAGS = {
     "javis_idle_audit.py":              1,
     "javis_idle_gate.py":               1,   # 1.1.16(cysr-no-hands-gui-1118) — 캡처 스폰 1곳은 `**NOWIN` 전개라 토큰이 없고 NOWIN 정의 1곳만 센다
     "javis_intake.py":                  1,   # 0.14.52 편입 r2(3e7ae36c) — 원작자 새/변경 캡처 스폰 4곳에 우리 NOWIN 정본 정의(정의 1)
+    "javis_kakao.py":                   1,   # 1.1.33(kakao-cysr-0102) — 스폰 2곳은 `**NOWIN` 전개라 토큰이 없고 NOWIN 정의 1곳만 센다
     "javis_learn.py":                   1,
     "javis_lock.py":                    1,
     "javis_merge_check.py":             1,

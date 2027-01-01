@@ -1,5 +1,5 @@
 {
- "_doc": "스킬 발동 회귀 시험 문장 30개(TICKET=cysr-1112-skill-fold). ok = 정답으로 인정하는 스킬 집합(하위 단계를 부모가 맡아도 같은 일이 되므로 부모·하위 둘 다 정답). 전/후 같은 집합으로 채점한다.",
+ "_doc": "스킬 발동 회귀 시험 문장 32개(TICKET=cysr-1112-skill-fold). ok = 정답으로 인정하는 스킬 집합(하위 단계를 부모가 맡아도 같은 일이 되므로 부모·하위 둘 다 정답). 전/후 같은 집합으로 채점한다.",
  "cases": [
   {"id": 1, "text": "쇼핑몰 웹사이트 하나 만들어줘. 코드부터 짜지 말고 기획부터 하자.", "ok": ["appbuild", "vibecoding", "appbuild-plan"]},
   {"id": 2, "text": "앱 기획 문서(PRD)를 인터뷰 방식으로 나랑 같이 만들어 보자.", "ok": ["appbuild-plan-interview", "appbuild-plan", "appbuild"]},
@@ -30,6 +30,8 @@
   {"id": 27, "text": "우리 고객상담 업무를 자동화하는 에이전트 팀 하네스 만들어줘.", "ok": ["harness-creator", "harness-engineering"]},
   {"id": 28, "text": "재귀적 자기개선 학습 루프 돌려서 지금보다 나은 방법 공부해.", "ok": ["rsi-learning-loop", "eval-driven-self-improvement"]},
   {"id": 29, "text": "다크모드까지 포함해서 디자인 토큰 시스템 구축해줘.", "ok": ["design-token-system"]},
-  {"id": 30, "text": "바이브코딩으로 이 기능 만들고 싶은데 Level 판정부터 해줘.", "ok": ["vibecoding"]}
+  {"id": 30, "text": "바이브코딩으로 이 기능 만들고 싶은데 Level 판정부터 해줘.", "ok": ["vibecoding"]},
+  {"id": 31, "text": "카톡으로 우리 모임 방에 이 공지 좀 보내줘.", "ok": ["computer-control"]},
+  {"id": 32, "text": "이 PDF 파일 카카오톡 나와의 채팅으로 보내 줘.", "ok": ["computer-control"]}
  ]
 }

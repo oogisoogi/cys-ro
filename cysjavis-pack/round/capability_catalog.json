@@ -192,7 +192,7 @@
       "stability": "beta"
     },
     {
-      "description": "마스터에게 컴퓨터 통제권(크롬·커넥터·화면 조작·앱·폴더)을 넘기고 거두고 묻는 절차, 로그인·결제·자료 내보내기 전 사용자 확인 판단, 사용자가 일하는 동안 앱·키·클릭을 보낼 때의 유휴 관문(javis_computer_control.py · javis_idle_gate.py · say 를 그대로 말한다). 「내 컴퓨터 맡겨도 돼 / 크롬·카톡·한글 다뤄 줘 / 뭘 켜야 해」 요청 때.",
+      "description": "마스터에게 컴퓨터 통제권(크롬·커넥터·화면 조작·앱·폴더)을 넘기고 거두고 묻는 절차, 로그인·결제·자료 내보내기 전 사용자 확인 판단, 사용자가 일하는 동안 앱·키·클릭을 보낼 때의 유휴 관문(javis_computer_control.py · javis_idle_gate.py · say 를 그대로 말한다). 「내 컴퓨터 맡겨도 돼 / 크롬·카톡·한글 다뤄 줘 / 카톡으로 보내 줘 / 뭘 켜야 해」 요청 때.",
       "id": "skill:computer-control",
       "kind": "skill",
       "name": "computer-control",

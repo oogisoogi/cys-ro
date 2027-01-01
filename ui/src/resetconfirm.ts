@@ -285,7 +285,7 @@ export function resetResultBody(rep: ResetResult): string {
   if (rep.report_path) parts.push(`결과 요약 파일: ${rep.report_path} (이 창을 닫아도 남습니다)`);
   if (rep.trash_dir) parts.push(`되돌리려면: cysr factory-reset --undo ${rep.trash_dir}`);
   parts.push(
-    "지금 앱을 종료하세요. 다시 실행하면 설치 온보딩이 처음부터 시작됩니다.\n(종료 전까지는 데몬·부서 생성이 차단됩니다 — 반쪽 상태에서의 재생성 방지)",
+    "지금 앱을 종료하세요. 다시 실행하면 설치 온보딩이 처음부터 시작됩니다.\n(종료 전까지는 엔진·부서 생성이 차단됩니다 — 반쪽 상태에서의 재생성 방지)",
   );
   return parts.join("\n\n");
 }

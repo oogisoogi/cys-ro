@@ -235,20 +235,20 @@ describe("패널 모델 — 정직한 공백", () => {
     expect(m.others.every((o) => o.unobserved && o.dim && o.text.startsWith("관측 전"))).toBe(true);
     expect(m.message).toContain("아직 관측된 사용량 없음");
   });
-  it("3회 연속 실패면 값은 유지하고 '데몬 응답 없음 — HH:MM 기준 값'", () => {
+  it("3회 연속 실패면 값은 유지하고 '엔진 응답 없음 — HH:MM 기준 값'", () => {
     const a = acct({ rate: [win("5h", 40)] });
     const m = buildUsageBarModel([a], NOW, { everOk: true, failStreak: 3, okAtSec: NOW - 120 }, noRedact);
     expect(m.primary).not.toBeNull();
     const d = new Date((NOW - 120) * 1000);
     const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-    expect(m.footer).toContain("데몬 응답 없음");
+    expect(m.footer).toContain("엔진 응답 없음");
     expect(m.footer).toContain(hhmm);
     expect(buildUsageBarModel([a], NOW, { everOk: true, failStreak: 2, okAtSec: NOW }, noRedact).footer).toBe("");
   });
   it("한 번도 성공 못 하고 3회 실패 → 값 없이 응답 없음", () => {
     const m = buildUsageBarModel([], NOW, { everOk: false, failStreak: 3, okAtSec: null }, noRedact);
     expect(m.primary).toBeNull();
-    expect(m.footer).toContain("데몬 응답 없음");
+    expect(m.footer).toContain("엔진 응답 없음");
   });
   it("헤드라인 = 주 계정 5h·7d 요약 · codex 5h 누락은 '—'", () => {
     const a = acct({ rate: [win("5h", 78), win("7d", 31)] });

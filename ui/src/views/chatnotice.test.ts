@@ -5,16 +5,17 @@ import { CHAT_NOTICE_KEY, CHAT_NOTICE_ON, CHAT_NOTICE_TEXT, createChatNotice } f
 import type { MasterRow } from "./judge/gate";
 import { storedViewText, VIEW_KEY } from "./judge/viewpick";
 
-const REST: MasterRow = { surface_id: 7, exited: false, agent_alive: true, pending_input_bytes: 0, pending_input_human_bytes: 0, input_paste_open: false, gate_pending: null, human_idle_secs: null, working: false, registered_session_id: "s-1" };
+const REST: MasterRow = { surface_id: 7, exited: false, agent_alive: true, pending_input_bytes: 0, pending_input_human_bytes: 0, input_paste_open: false, gate_pending: null, human_idle_secs: null, working: false, registered_session_id: "s-1", question_open: false };
 function rig(outcome: unknown = "queued") {
   const kv = new Map<string, string>();
   const log = { reads: 0, writes: 0, asks: 0, sent: [] as Record<string, unknown>[] };
-  const box = { row: REST as MasterRow | null | undefined, outcome };
+  const box = { row: REST as MasterRow | null | undefined, outcome, feed: [] as unknown };
   const deps = {
     get: (k: string) => (log.reads++, kv.get(k) ?? null),
     set: (k: string, v: string) => void (log.writes++, kv.set(k, v)),
     master: async () => (log.asks++, box.row),
     invoke: async (cmd: string, a: Record<string, unknown>) => {
+      if (cmd === "feed_list" && a.status === "pending") return box.feed;
       log.sent.push({ cmd, ...a });
       if (box.outcome === "throw") throw new Error("x");
       return { outcome: box.outcome };
@@ -75,8 +76,30 @@ test("안 들어갔으면(failed) 표지 없이 다시 · 모르면(uncertain·�
   }
 });
 
-test("이 판의 깃발은 꺼짐 · 꺼져 있으면 타이머도 안 건다", () => {
-  expect(CHAT_NOTICE_ON).toBe(false);
+test("★1.1.33 고를 창 · 승인 카드 · 모르는 값 · 붙여넣는 중이면 몇 번을 쉬어도 0건 · 풀리면 새로 두 번 쉬고 정확히 한 번", async () => {
+  const blocks: [string, Partial<MasterRow>, unknown][] = [
+    ["고를 창이 떠 있음", { question_open: true }, []],
+    ["그 칸이 없는 옛 데몬", { question_open: undefined }, []],
+    ["승인 카드(이때 데몬은 question_open 을 거짓으로 보낸다)", {}, [{ kind: "approval", status: "pending", surface_id: 7 }]],
+    ["승인 목록을 못 읽음", {}, null],
+    ["붙여넣는 중", { input_paste_open: true }, []],
+  ];
+  for (const [why, row, feed] of blocks) {
+    const w = rig();
+    const step = createChatNotice(w.deps);
+    expect(await step()).toBe(false);
+    w.box.row = { ...REST, ...row };
+    w.box.feed = feed;
+    for (let i = 0; i < 4; i++) expect([why, await step()]).toEqual([why, false]);
+    expect([why, w.log.sent.length, w.log.writes]).toEqual([why, 0, 0]);
+    w.box.row = REST;
+    w.box.feed = [{ kind: "approval", status: "pending", surface_id: 8 }]; // 다른 창의 승인은 막지 않는다
+    expect([why, await step(), await step(), await step(), w.log.sent.length]).toEqual([why, false, true, true, 1]);
+  }
+});
+
+test("이 판의 깃발은 켜짐(기다리던 신호가 들어왔다) · 타이머는 깃발 안에만", () => {
+  expect(CHAT_NOTICE_ON).toBe(true);
   const src = readFileSync(new URL("./index.ts", import.meta.url), "utf8");
   expect(src.includes("  if (CHAT_NOTICE_ON) {\n    const step = createChatNotice(")).toBe(true);
 });

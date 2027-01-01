@@ -163,7 +163,7 @@ export function bulkConfirmSummary(items: readonly FeedFacts[]): string {
 
 export const ENDED_SEAT_MARK = "요청한 좌석이 종료됨";
 export const NOTICE_CONFIRM_LABEL = "확인";
-export const BULK_CONFIRM_TITLE = "기다리는 쪽이 없는 정보성 알림을 한 번에 닫습니다(데몬이 직접 올린 보고·승인 요청·결정 카드는 닫지 않습니다).";
+export const BULK_CONFIRM_TITLE = "기다리는 쪽이 없는 정보성 알림을 한 번에 닫습니다(엔진이 직접 올린 보고·승인 요청·결정 카드는 닫지 않습니다).";
 
 /** 부서 항목의 단추 규칙(설계 C2) — 본부 전용 절차가 붙은 두 종류(팀 만들기 제안 · CEO 승격 요청)는 부서 소켓에서 Allow 를 두지 않고 「그 부서로 이동」만. */
 export function isHeadOnlyProcedureKind(kind: unknown): boolean {

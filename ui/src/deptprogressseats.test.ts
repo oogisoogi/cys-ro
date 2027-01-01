@@ -188,9 +188,9 @@ describe("최종 화면 문구 — 자리 판정의 결과(seated · check · si
     });
     expect(deptFormationText({ seats: 0, elapsedSec: 905, state: "check" }).body).toBe("15분이 지났는데 자리가 다 안 붙었어요(3자리 중 0자리) — 자비스를 다시 열어 주세요");
   });
-  it("silent(좌석 목록을 못 받는 채 15분 상한) — 제목 「팀 데몬이 응답하지 않습니다 — 확인 필요」 · 본문 「좌석 목록을 받지 못했습니다 — Control Center 에서 팀 상태를 확인하세요 · 경과 <분>」", () => {
+  it("silent(좌석 목록을 못 받는 채 15분 상한) — 제목 「팀 엔진이 응답하지 않습니다 — 확인 필요」 · 본문 「좌석 목록을 받지 못했습니다 — Control Center 에서 팀 상태를 확인하세요 · 경과 <분>」", () => {
     expect(deptFormationText({ seats: 0, elapsedSec: DEPT_FORMATION_CAP_SECS, state: "silent" })).toEqual({
-      title: "팀 데몬이 응답하지 않습니다 — 확인 필요",
+      title: "팀 엔진이 응답하지 않습니다 — 확인 필요",
       body: "좌석 목록을 받지 못했습니다 — Control Center 에서 팀 상태를 확인하세요 · 경과 15분",
     });
   });

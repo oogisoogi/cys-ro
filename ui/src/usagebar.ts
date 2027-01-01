@@ -777,8 +777,8 @@ export function buildUsageBarModel(
   const footer = !failing
     ? ""
     : fetch.everOk && fetch.okAtSec
-      ? `데몬 응답 없음 — ${hhmm(fetch.okAtSec)} 기준 값(자동 재시도 중)`
-      : "데몬 응답 없음 — 사용량을 가져오지 못했습니다(자동 재시도 중)";
+      ? `엔진 응답 없음 — ${hhmm(fetch.okAtSec)} 기준 값(자동 재시도 중)`
+      : "엔진 응답 없음 — 사용량을 가져오지 못했습니다(자동 재시도 중)";
   const empty: UsageBarModel = {
     headline: "",
     headlineSev: "",

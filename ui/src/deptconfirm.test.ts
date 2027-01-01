@@ -16,7 +16,7 @@ describe("deptCreateConfirm — 무엇이 바뀌는지 3줄", () => {
   });
 
   it("★① 데몬 1개가 더 켜진다는 사실이 적혀 있다 (cys-dept:1263)", () => {
-    expect(c.body).toContain("데몬");
+    expect(c.body).toContain("엔진");
   });
 
   it("★② 좌석 3개가 만들어진다는 사실이 **수와 함께** 적혀 있다 (cys-dept:1300 · 상비편성 3좌석)", () => {

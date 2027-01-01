@@ -256,8 +256,8 @@ export function originCloseVerdict(f: HandoffFacts): CloseVerdict {
   }
   if (!f.acked) {
     let note = "목적지가 인수 확인 파일을 아직 쓰지 않았다";
-    if (f.durable === false) note += " · 큐 항목이 디스크에 확정되지 않았다(durable:false — 데몬 재기동 시 유실 가능)";
-    if (f.entryId == null) note += " · 데몬이 큐 항목 id 를 돌려주지 않았다(구 데몬 — 적재 미확인)";
+    if (f.durable === false) note += " · 큐 항목이 디스크에 확정되지 않았다(durable:false — 엔진 재기동 시 유실 가능)";
+    if (f.entryId == null) note += " · 엔진이 큐 항목 id 를 돌려주지 않았다(옛 판 엔진 — 적재 미확인)";
     return { close: false, hold: "not-acked", gone: false, note };
   }
   return { close: true };

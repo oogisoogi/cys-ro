@@ -38,7 +38,7 @@ export function daemonInfoTitle(status: DaemonStatus): string {
 // 입력은 rotate_daemon 이 낸 오류 문자열 그대로 — 계약은 접두 `live_sessions:`(install_update 와 공유).
 export function holdReasonText(raw: string): string {
   const m = /live_sessions:(\S+)/.exec(raw ?? "");
-  if (!m) return "데몬 교대에 실패했습니다(사유 미상) — 다음 점검에서 다시 시도합니다.";
+  if (!m) return "엔진을 새 판으로 바꾸지 못했습니다(사유 미상). 다음 점검 때 다시 합니다.";
   if (m[1] === "unknown") return "세션 수를 확인하지 못해 교대를 보류했습니다(확인 실패 = 보류).";
   return `작업 세션 ${m[1]}개가 살아 있어 교대를 보류했습니다(세션 보존 우선).`;
 }

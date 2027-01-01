@@ -176,7 +176,7 @@ export function trashRefusalText(code: string): { text: string; action: "preview
     case "unsupported_platform_pending_validation":
       return { text: "이 빌드에서는 삭제가 꺼져 있습니다(목록과 표시는 그대로 동작합니다).", action: "none" };
     case "base_daemon_only":
-      return { text: "휴지통은 기계에 하나입니다 — 기본 데몬에서만 다룹니다.", action: "none" };
+      return { text: "휴지통은 컴퓨터에 하나입니다 — 본부에서만 다룹니다.", action: "none" };
     case "owner_gui_required":
       return { text: "이 창에서만 내리는 명령입니다.", action: "none" };
     // ★S8 재착륙 §1 — 비동기 미리보기 잡의 코드 넷. 앞의 셋은 데몬이 보내는 문자열이고
@@ -185,7 +185,7 @@ export function trashRefusalText(code: string): { text: string; action: "preview
     case "preview_busy":
       return { text: "다른 미리보기가 돌고 있습니다 — 그것이 끝난 뒤 다시 누르세요.", action: "preview_again" };
     case "job_unknown":
-      return { text: "미리보기를 이어서 읽을 수 없습니다(데몬이 다시 떴거나 시간이 지났습니다).", action: "preview_again" };
+      return { text: "미리보기를 이어서 읽을 수 없습니다(엔진이 다시 켜졌거나 시간이 지났습니다).", action: "preview_again" };
     case TRASH_PREVIEW_EXPIRED_CODE:
       return { text: "미리보기가 만료됐습니다 — 결과를 쓰지 않았습니다.", action: "preview_again" };
     case "cannot_certify_in_time":
@@ -215,7 +215,7 @@ export function trashRefusalText(code: string): { text: string; action: "preview
 }
 
 /// 데몬이 없거나 너무 낡아 `trash.*` 를 모를 때 — **빈 휴지통으로 보여주지 않는다**.
-export const TRASH_UNAVAILABLE = "휴지통을 열 수 없습니다 — 데몬을 업데이트하세요.";
+export const TRASH_UNAVAILABLE = "휴지통을 열 수 없습니다 — 엔진을 업데이트하세요.";
 export function trashUnavailableText(err: unknown): string {
   const s = String(err ?? "");
   return /unknown_method|trash\./.test(s) ? TRASH_UNAVAILABLE : `휴지통을 열 수 없습니다 — ${s}`;
@@ -271,7 +271,7 @@ export function trashPreviewOnlyLines(
   const lines = [TRASH_PREVIEW_ONLY_NOTE, "", ...trashEntryLines(entries, nowEpoch)];
   if (refused.length) {
     if (entries.length) lines.push("");
-    lines.push("이번에 지우지 않는 것(데몬이 거부했습니다):");
+    lines.push("이번에 지우지 않는 것(엔진이 거부했습니다):");
     for (const r of refused) lines.push(`• ${r.name} — ${trashRefusalText(r.reason_code).text}`);
   }
   return lines;
@@ -363,4 +363,4 @@ export function trashOrderSeverity(order: TrashOrder): "ok" | "warn" | "fail" {
 
 /// 결과를 끝까지 읽지 못했을 때의 문구 — '성공'도 '실패'도 주장하지 않고 정본을 가리킨다.
 export const TRASH_ORDER_UNKNOWN =
-  "결과를 확인할 수 없습니다 — 삭제 명령은 데몬이 들고 있고, 기록(DELETE-LEDGER.jsonl)이 정본입니다.";
+  "결과를 확인할 수 없습니다 — 삭제 명령은 엔진이 들고 있고, 기록(DELETE-LEDGER.jsonl)이 정본입니다.";

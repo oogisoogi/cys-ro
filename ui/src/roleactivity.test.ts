@@ -39,7 +39,7 @@ describe("★F-01 parseDisplayActivity — 데몬 꼴만 믿는다(빠짐·형�
     });
   });
   it("missing key (old daemon), the degenerate unknown form and malformed values all project Unknown", () => {
-    expect(parseDisplayActivity(undefined)).toEqual({ kind: "unknown", reason: "활동 정보 없음(구버전 데몬)", malformed: false });
+    expect(parseDisplayActivity(undefined)).toEqual({ kind: "unknown", reason: "활동 정보 없음(옛 판 엔진)", malformed: false });
     expect(parseDisplayActivity({ state: "unknown", raw: "unknown", reason: "no observation", retained: false })).toEqual({
       kind: "unknown", reason: "no observation", malformed: false,
     });

@@ -1,13 +1,12 @@
 // (1.1.29 · TICKET=cysr1129-ui-1230 · UI-1126 묶음 5 A · 박사님 11-17 설계 P2-DESIGN §10 「1회 안내」)
 // 「대화 화면」 이 있다는 것을 마스터가 말로 한 번 알려 준다 — 앱은 쉬고 있는 마스터에게 부탁 한 건만 넣는다(데몬 큐 · 기계 표지).
 //
-// ★깃발이 꺼져 있다(master#0e1394bd ②): 마스터의 선택지 창을 대화 화면이 알려 주는 신호(㉠ · 데몬)가 든 판에서만 켠다.
-//   안내는 기기마다 한 번뿐이라, 꺼져 있는 동안에는 「한 번 봤음」 표지를 읽지도 쓰지도 않고 조회도 0 이다 → 켠 판에서 처음 한 번 나간다.
-import type { MasterRow } from "./judge/gate";
+// ★1.1.33(TICKET=cysr1133-c-0101 P8)에서 켰다 — 기다리던 신호(㉠ 마스터의 선택지 창 = org.status `question_open`)가 데몬과 대화 화면에 들어와 있다.
+//   고를 창이 떠 있거나 그 칸을 모르는 옛 데몬이면 보내지 않고 다음 걸음에 다시 본다. 안내는 기기마다 한 번뿐이다.
+import { approvalSeatsOf, type MasterRow, sendGate } from "./judge/gate";
 import { pickView, VIEW_KEY } from "./judge/viewpick";
 
-/** ㉠ 신호가 들어간 판에서 true 로. */
-export const CHAT_NOTICE_ON = false;
+export const CHAT_NOTICE_ON = true;
 export const CHAT_NOTICE_KEY = "cys-view-notice";
 export const CHAT_NOTICE_POLL_MS = 30_000;
 export const CHAT_NOTICE_TEXT =
@@ -22,10 +21,6 @@ export interface ChatNoticeDeps {
   now(): number;
 }
 
-/** 쉬고 있는가 — 살아 있고 · 대화가 이어져 있고(첫 기동 관문 뒤) · 일하지 않고 · 입력줄이 비었다. 모르는 값이 있으면 아니다. */
-const resting = (m: MasterRow | null | undefined): m is MasterRow =>
-  !!m && m.agent_alive === true && !m.working && (m.gate_pending === null || m.gate_pending === undefined) && !!m.registered_session_id && m.pending_input_bytes === 0;
-
 /** 30초마다 한 번 부르는 걸음. 돌려주는 값 true = 더 부를 일 없음. 두 번 잇달아 쉬고 있을 때만 보낸다(하던 일 사이의 짧은 쉼이 아니게). */
 export function createChatNotice(d: ChatNoticeDeps, on: boolean = CHAT_NOTICE_ON): () => Promise<boolean> {
   let rested: number | null = null;
@@ -38,7 +33,10 @@ export function createChatNotice(d: ChatNoticeDeps, on: boolean = CHAT_NOTICE_ON
       if (d.get(CHAT_NOTICE_KEY) !== null) return true;
       if (pickView(d.get(VIEW_KEY), ["chat", "work"]) === "chat") return true; // 이미 대화 화면을 쓰는 분
       const m = await d.master();
-      if (!resting(m)) {
+      // 쉬고 있는가 = 대화 화면이 글을 넣기 앞에 보는 그 문(모르는 값이 있으면 아니다) + 대화가 이어져 있음 · 일하지 않음.
+      // 승인 카드가 서 있는 동안 데몬은 question_open 을 거짓으로 보내므로 승인 목록도 함께 본다.
+      const asks = m?.question_open === false && m.registered_session_id ? await d.invoke("feed_list", { status: "pending" }).catch(() => null) : null;
+      if (!m || !sendGate({ master: m, approvalSeats: approvalSeatsOf(asks), busyPasteOk: false }).ok) {
         rested = null;
         return false;
       }

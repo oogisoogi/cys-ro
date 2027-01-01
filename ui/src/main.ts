@@ -845,7 +845,7 @@ function renderSidebarUsage(surfaces: SurfaceLike[]) {
         const tag2 = shortSocketTag(r.socket);
         const who2 = r.accountLabel ? `${r.agent} · ${r.accountLabel}` : r.agent;
         const tip = [
-          `${who2}${tag2 ? ` (데몬 ${tag2})` : ""} · ${r.label} ${r.windowStale ? "—" : `${Math.round(r.usedPct)}%`}`,
+          `${who2}${tag2 ? ` (부서 ${tag2})` : ""} · ${r.label} ${r.windowStale ? "—" : `${Math.round(r.usedPct)}%`}`,
         ];
         if (r.windowStale)
           tip.push(
@@ -1458,7 +1458,7 @@ function trashConfirmModal(names: string[], previewOnly = false): Promise<{ ok: 
       const lines = [...trashModalLines(modalEntries, Date.now() / 1000)];
       if (refused.length) {
         lines.push("");
-        lines.push("이번에 지우지 않는 것(데몬이 거부했습니다):");
+        lines.push("이번에 지우지 않는 것(엔진이 거부했습니다):");
         for (const r of refused) lines.push(`• ${r.name} — ${trashRefusalText(r.reason_code).text}`);
       }
       lines.push("");
@@ -1523,7 +1523,7 @@ function trashConfirmModal(names: string[], previewOnly = false): Promise<{ ok: 
       }
       if (gen !== trashPreviewGen) return;
       if (!job?.job_id) {
-        refuse("unknown", "데몬이 job_id 를 주지 않았습니다");
+        refuse("unknown", "엔진이 작업 번호를 주지 않았습니다");
         return;
       }
       void poll(job.job_id);
@@ -2311,7 +2311,7 @@ function paintRoleDot(rt: PaneRuntime, nowMs: number) {
   // (tabs-sidebar 1c · master#6ecef1a2 ④) 좌석 줄과 같은 판정 하나(seatrows.seatDot) — 승인 피드가 대기 중이면 입력 대기(◆)로 두 표시가 같다.
   const approval = approvalSeats.has(`${rt.socket}#${rt.sid}`);
   const view = seatDot(p.view, surfaceWorking(rt.sid, rt.socket), approval);
-  const text = view === p.view ? p.text : approval ? "입력 대기 · 승인 창(승인 피드 대기 중)" : "작업 중 · 자기보고(데몬 관측 없음)";
+  const text = view === p.view ? p.text : approval ? "입력 대기 · 승인 창(승인 피드 대기 중)" : "작업 중 · 그 창이 스스로 알린 상태(엔진은 아직 확인 못 함)";
   applyDotPaint(rt.roleEl, { visible: true, color, view, label: `역할: ${role} · ${text}` });
 }
 
@@ -3167,7 +3167,7 @@ async function makePane(sid: number, title: string, socket?: string, opts?: Make
     try {
       await closePane(sid, socket);
     } catch (e) {
-      toast("watchdog", "pane 종료 실패", "데몬이 닫힘을 확인하지 않아 창을 그대로 두었습니다 — 다시 닫아 보세요.", undefined, String(e)); // D4 #14: 원문은 원문 칸으로만
+      toast("watchdog", "pane 종료 실패", "창이 닫혔다는 답을 엔진에서 받지 못해 그대로 두었습니다. 다시 닫아 보세요.", undefined, String(e)); // D4 #14: 원문은 원문 칸으로만
       return;
     }
     render();
@@ -4050,7 +4050,7 @@ async function transferPaneToWs(sid: number, destWsId: number) {
   const destWs = workspaces.find((w) => w.id === destWsId);
   if (!destWs || destWs === srcWs) return;
   if (destWs.pending) {
-    toast("watchdog", "전출 불가", "대상 부서 데몬이 아직 준비 중입니다");
+    toast("watchdog", "전출 불가", "옮겨 갈 부서의 엔진이 아직 준비 중입니다");
     return;
   }
   if ((destWs.socket ?? undefined) !== (srcWs.socket ?? undefined)) {
@@ -6021,7 +6021,7 @@ function buildTab(ws: Workspace): HTMLElement {
   const close = document.createElement("span");
   close.className = "ws-close";
   close.textContent = "×";
-  close.title = "완전 삭제 — 클릭하면 확인 창이 열립니다 (부서면 데몬 종료·부활 차단 포함)";
+  close.title = "완전 삭제 — 클릭하면 확인 창이 열립니다 (부서면 엔진도 끄고 다시 살아나지 않게 막습니다)";
   titleRow.append(label, close);
   // WP-10: 부서 준비 중 탭엔 스피너 글리프를 라벨 앞에 붙이고 aria-busy 로 진행을 알린다(CSS가 회전·정지 담당).
   if (ws.pending) {
@@ -6057,7 +6057,7 @@ function buildTab(ws: Workspace): HTMLElement {
   const sub = document.createElement("span");
   sub.className = "ws-sub";
   if (ws.pending) {
-    sub.textContent = "부서 데몬 시작 중…";
+    sub.textContent = "부서 엔진 시작 중…";
     sub.classList.add("ws-sub-pending");
   } else {
     // 노드 신호 집계(B3): 상태 dot + worst CTX% + idle + dead 카운트. pane 수·title 표시는 보존.
@@ -6141,7 +6141,7 @@ function buildTab(ws: Workspace): HTMLElement {
     const ok = await confirmModal(
       ws.socket ? `부서 "${wsName}" 완전 삭제` : `워크스페이스 "${wsName}" 완전 삭제`,
       (ws.socket
-        ? "이 부서의 pane(에이전트 세션)이 전부 종료되고 부서 데몬도 종료됩니다. 삭제 의도가 기록되어 " +
+        ? "이 부서의 pane(에이전트 세션)이 전부 종료되고 부서 엔진도 종료됩니다. 삭제 의도가 기록되어 " +
           "앱을 재시작해도 부활하지 않습니다."
         : "이 워크스페이스의 pane(에이전트 세션)이 전부 종료되고 탭이 제거됩니다.") +
         "\n\n완전히 삭제하시겠습니까?",
@@ -6232,7 +6232,7 @@ function buildTab(ws: Workspace): HTMLElement {
         // idle 패널이 받는다). 같은 탭을 다시 닫으면 이 경로가 통째로 재시도된다.
         ws.tree = null;
         ws.stopFailed = true; // ★G5: idle 패널이 '앱을 다시 켜면 준비됩니다' 대신 실제 동작을 말하게
-        toast("watchdog", "부서 데몬 종료 실패", verdict.detail ?? "");
+        toast("watchdog", "부서 엔진 종료 실패", verdict.detail ?? "");
         render();
         return;
       }
@@ -7112,7 +7112,7 @@ function openThemePopover(anchor: HTMLElement) {
   };
   const wsNewRow = document.createElement("div"); wsNewRow.className = "theme-pop-row";
   const wsNewBtn = document.createElement("button"); wsNewBtn.type = "button"; wsNewBtn.textContent = "＋ 새 워크스페이스";
-  wsNewBtn.title = "새 워크스페이스 — 같은 조직(현재 데몬)의 화면 그룹입니다";
+  wsNewBtn.title = "새 워크스페이스 — 지금 보는 조직(본부나 부서)의 화면 그룹입니다";
   wsNewBtn.addEventListener("click", () => newWorkspaceFromUser()); wsNewRow.appendChild(wsNewBtn);
   expert.body.append(expertRow, redactRow, acctList, cliRow, wsNewRow);
   expert.sec.querySelector(".sp-sec-head")?.addEventListener("click", probeCliIfShown);
@@ -7668,7 +7668,7 @@ async function actionClose() {
   try {
     await closePane(sid, ws.socket);
   } catch (e) {
-    toast("watchdog", "pane 종료 실패", "데몬이 닫힘을 확인하지 않아 창을 그대로 두었습니다 — 다시 닫아 보세요.", undefined, String(e)); // D4 #14: 원문은 원문 칸으로만
+    toast("watchdog", "pane 종료 실패", "창이 닫혔다는 답을 엔진에서 받지 못해 그대로 두었습니다. 다시 닫아 보세요.", undefined, String(e)); // D4 #14: 원문은 원문 칸으로만
     return;
   } finally {
     closingPaneKeys.delete(key);
@@ -8204,12 +8204,12 @@ function startFtDrag(e0: MouseEvent, full: string) {
 function feedReplyErrorText(e: unknown): string {
   const s = String(e);
   if (s.includes("self_approval_denied"))
-    return "자기승인 차단(§3.2) — 발행자와 같은 프로세스의 승인은 거부됩니다. 데몬이 옛 판이면 새 판으로 바뀐 뒤 다시 시도하세요.";
+    return "자기승인 차단(§3.2) — 발행자와 같은 프로세스의 승인은 거부됩니다. 엔진이 옛 판이면 새 판으로 바뀐 뒤 다시 시도하세요.";
   // ★REVIEW1 m4: operator token 회전 경합(팩 재시작 등)에서 나는 코드 — Tauri 가 1회 재시도해도
   // 좁은 창을 못 넘기면 여기로 온다. 팀 제안처럼 "앱에서만 처리할 수 있는 항목"이면 재클릭이
   // 새 토큰으로 다시 붙는다(allocate 는 멱등이라 팀이 이미 만들어졌어도 다시 만들지 않는다).
   if (s.includes("owner_gui_required"))
-    return "앱에서만 처리할 수 있는 항목입니다 — 다시 눌러 주세요(데몬 토큰이 막 바뀌었을 수 있습니다).";
+    return "앱에서만 처리할 수 있는 항목입니다 — 다시 눌러 주세요(엔진이 막 바뀌었을 수 있습니다).";
   // ★0.14.44 C2: 백엔드가 응답을 보낼 수 없는 소켓(부서 등록부에 없음 · 토큰 폴더가 본부와 같음)을 거부한 코드.
   if (s.includes("socket_not_allowed")) return "이 부서의 항목은 앱에서 처리할 수 없습니다 — 해당 부서로 이동해 그 pane 에서 처리하세요.";
   if (s.includes("not_found")) return "항목을 찾을 수 없습니다(만료·삭제되었을 수 있음).";
@@ -8262,8 +8262,8 @@ function renderOtherWorkspacePending(box: HTMLElement): number {
   const warn = document.createElement("div");
   warn.className = "cc-empty";
   warn.textContent =
-    `⚠ 다른 워크스페이스(부서 데몬)의 대기 ${total}건은 이 목록에서 처리할 수 없습니다 — ` +
-    `아래에서 해당 부서로 이동해 그 pane 에서 처리하세요. (이 목록의 Allow/Deny 는 기본 데몬 전용입니다.)`;
+    `⚠ 다른 워크스페이스(부서)의 대기 ${total}건은 이 목록에서 처리할 수 없습니다 — ` +
+    `아래에서 해당 부서로 이동해 그 pane 에서 처리하세요. (이 목록의 Allow/Deny 는 본부 전용입니다.)`;
   box.appendChild(warn);
   for (const r of rows) {
     const row = document.createElement("div");
@@ -8298,7 +8298,7 @@ function renderOtherWorkspacePending(box: HTMLElement): number {
         //   해 주되(그 탭이 준비 스피너를 보여준다) 상태를 사실대로 알린다.
         case "pending":
           setCcOpen(false);
-          toast("feed", "부서 데몬 준비 중", `${r.label} 워크스페이스로 이동했습니다 — 기동이 끝나면 pane 이 나타납니다.`);
+          toast("feed", "부서 엔진 준비 중", `${r.label} 워크스페이스로 이동했습니다 — 기동이 끝나면 pane 이 나타납니다.`);
           break;
         case "missing":
           toast("feed", "이동 불가", `${r.label} 탭이 이미 닫혔습니다 — 부서를 다시 열어 주세요.`);
@@ -8320,7 +8320,7 @@ function jumpToDeptSurface(socket: string, sid: number | null, label: string) {
       return;
     }
     if (out === "pending") {
-      toast("feed", "부서 데몬 준비 중", `${label} 워크스페이스로 이동했습니다 — 기동이 끝나면 pane 이 나타납니다.`);
+      toast("feed", "부서 엔진 준비 중", `${label} 워크스페이스로 이동했습니다 — 기동이 끝나면 pane 이 나타납니다.`);
     } else if (sid != null) {
       jumpToSurface(sid, socket);
       const rt = panes.get(paneKey(sid, socket));
@@ -8474,7 +8474,7 @@ async function refreshFeed() {
     }
     const empty = document.createElement("div");
     empty.className = "cc-empty";
-    empty.textContent = "(기본 데몬에는 항목이 없습니다)";
+    empty.textContent = "(본부에는 항목이 없습니다)";
     box.appendChild(empty);
     renderOtherWorkspacePending(box);
     return;
@@ -8612,8 +8612,8 @@ async function refreshFeed() {
       //      방치 시계가 그때마다 처음부터 다시 간다.
       //  ∴ 치우기는 '이미 사람이 응답했거나 pane 이 죽은' 항목에 쓰는 정리 버튼이다.
       note.textContent =
-        "데몬이 화면에서 감지한 승인 대기입니다 — 여기서 승인/거부해도 앱에는 전달되지 않습니다. 해당 pane에서 직접 응답하세요. " +
-        "('알림 치우기'는 이 목록에서만 지웁니다. 그 pane에 승인 프롬프트가 아직 떠 있으면 데몬이 잠시 뒤 다시 감지해 항목이 재등장할 수 있고, 치울 때마다 방치 경보 대기시간이 다시 시작됩니다.)";
+        "엔진이 화면에서 감지한 승인 대기입니다 — 여기서 승인/거부해도 앱에는 전달되지 않습니다. 해당 pane에서 직접 응답하세요. " +
+        "('알림 치우기'는 이 목록에서만 지웁니다. 그 pane에 승인 프롬프트가 아직 떠 있으면 엔진이 잠시 뒤 다시 감지해 항목이 재등장할 수 있고, 치울 때마다 방치 경보 대기시간이 다시 시작됩니다.)";
       const actions = document.createElement("div");
       actions.className = "fi-actions";
       const jump = document.createElement("button");
@@ -8640,8 +8640,8 @@ async function refreshFeed() {
       const dismiss = document.createElement("button");
       dismiss.textContent = "알림 치우기";
       dismiss.title =
-        "이 알림 항목만 목록에서 지웁니다 — 앱에는 아무것도 전달되지 않습니다(pane 종료 등으로 데몬 자동 정리가 닿지 않는 항목의 수동 해소 경로).\n" +
-        "⚠ 해당 pane에 승인 프롬프트가 아직 떠 있으면 데몬이 잠시 뒤(최대 1분) 다시 감지해 항목이 재등장합니다 — 정상 동작입니다.\n" +
+        "이 알림 항목만 목록에서 지웁니다 — 앱에는 아무것도 전달되지 않습니다(pane 종료 등으로 엔진 자동 정리가 닿지 않는 항목의 수동 해소 경로).\n" +
+        "⚠ 해당 pane에 승인 프롬프트가 아직 떠 있으면 엔진이 잠시 뒤(최대 1분) 다시 감지해 항목이 재등장합니다 — 정상 동작입니다.\n" +
         "⚠ 치울 때마다 '사람 개입 필요' 방치 경보(approval.stalled)의 대기시간이 처음부터 다시 시작됩니다.";
       wireFeedDismiss(dismiss, item.request_id, sock); // 클릭 배선 = 공용 헬퍼(주석·근거는 그쪽)
       actions.append(jump, dismiss);
@@ -8731,7 +8731,7 @@ async function refreshFeed() {
                 const r = (await invoke("approve_ceo_promotion")) as string;
                 try {
                   await invoke("feed_reply", { requestId: item.request_id, decision });
-                  toast("watchdog", "✅ CEO 승격 완료", r || "기본 데몬 master를 CEO로 승격했습니다.");
+                  toast("watchdog", "✅ CEO 승격 완료", r || "본부 마스터를 CEO로 승격했습니다.");
                 } catch (e) {
                   // 승격은 성공, feed 항목 해소만 실패(pending 잔존) — 두 사실을 모두 표시.
                   toast("health", "CEO 승격 완료 · feed 해소 실패",
@@ -8851,7 +8851,7 @@ function daemonActionBlockedMsg(): string {
     return "완전 초기화가 끝났습니다 — 앱을 종료하세요. 다시 실행하면 설치 온보딩이 시작됩니다.";
   if (factoryResetting) return "완전 초기화가 진행 중입니다 — 끝날 때까지 기다려 주세요.";
   if (purgingDept) return "부서 완전 삭제가 진행 중입니다 — 잠시 후 다시 시도하세요.";
-  return "데몬 교대·재시작이 진행 중입니다 — 잠시 후 다시 시도하세요.";
+  return "엔진을 바꾸거나 다시 켜는 중입니다. 잠시 뒤 다시 해 주세요.";
 }
 
 // 데몬을 새로 만들거나 되살리는 액션의 공통 진입 가드(true면 차단·안내 완료).
@@ -9178,7 +9178,7 @@ async function restartContinuityToast(since: number) {
 const DRAIN_RESTORING_RETRY_MS = 30_000;
 // ↻ 단추 진입 확인 문구(11-18 실수 클릭 사례 뒤 복원) — 왕초보 말투 · 겁주는 말 없음. 거절 쪽이 기본 초점이다.
 const RESTART_CONFIRM_TEXT = {
-  title: "데몬을 다시 시작할까요?",
+  title: "엔진을 다시 시작할까요?",
   body: "일하던 자리들이 잠깐 멈췄다가 대화 기억과 함께 다시 켜집니다.",
   yes: "다시 시작",
   no: "취소",
@@ -9222,7 +9222,7 @@ async function manualRestartAllDaemons() {
     if (fallback) {
       const t = drainVerifyFallbackToast(fallback);
       restartNote("save", "health", t.title, t.body); // (E#9) 저장 줄을 폴백 경고로 덮는다(등급 health 그대로)
-      restartNote("restart", "feed", "↻ 데몬 재시작", "저장 후 데몬을 다시 시작하는 중… 부서·노드를 자동 복원합니다.");
+      restartNote("restart", "feed", "↻ 엔진 재시작", "대화를 저장하고 엔진을 다시 켜는 중입니다. 부서와 작업 창을 저절로 되돌립니다.");
       const { failedDepts, deptRestoreFailed, restoreNotes, engineNote } = await restartAllDaemons(false);
       restartResultToast(failedDepts, deptRestoreFailed, restoreNotes, engineNote);
       void restartContinuityToast(restartStartedAt);
@@ -9248,7 +9248,7 @@ async function manualRestartAllDaemons() {
     //    한 번 눌러 재시작까지 한 번에 · 중간에 묻는 단계 0).
     // 3) verified 재시작 — 사전 검증했으므로 rotate는 이중 drain 생략(skipDrain=true).
     restartNote("save", "feed", "↻ 저장 검증", "끝났습니다."); // (E#9) 진행 줄 → 결과 줄
-    restartNote("restart", "feed", "↻ 데몬 재시작", "저장 검증 완료 — 데몬을 다시 시작하고 노드를 복원하는 중…");
+    restartNote("restart", "feed", "↻ 엔진 재시작", "대화가 저장된 것을 확인했습니다. 엔진을 다시 켜고 작업 창을 되돌리는 중입니다.");
     const { failedDepts, deptRestoreFailed, restoreNotes, engineNote } = await restartAllDaemons(true);
     // 저장 여부와 만료 여부는 대기 건수만으로 알 수 없다.
     const pending = (verify?.pending_loss_warning ?? []).reduce((a, p) => a + (p.pending_undelivered || 0), 0);
@@ -9636,7 +9636,7 @@ async function buildPaletteItems(): Promise<PaletteItem[]> {
       confirm: {
         title: "feed 승인",
         body:
-          `다음 요청 1건을 Allow 합니다(기본 데몬):\n` +
+          `다음 요청 1건을 Allow 합니다(본부):\n` +
           `· kind: ${oldestApprovable.kind}\n` +
           `· 제목: ${oldestApprovable.title}\n` +
           `· request_id: ${rid}\n` +
@@ -9671,7 +9671,7 @@ async function buildPaletteItems(): Promise<PaletteItem[]> {
         confirm: {
           title: "CEO 승격",
           body:
-            "기본 데몬 master를 CEO로 승격합니다(동의 요청이 feed에 뜹니다).\n" +
+            "본부 마스터를 CEO로 승격합니다(동의 요청이 feed에 뜹니다).\n" +
             "본부 마스터 지침 파일(MASTER_DIRECTIVE.md)이 CEO 규약으로 교체됩니다 — .pre-ceo 백업으로 되돌릴 수 있고, 부서를 모두 지우면 자동으로 되돌아갑니다.",
         },
         action: async () => {
@@ -9725,7 +9725,7 @@ async function buildPaletteItems(): Promise<PaletteItem[]> {
       // ★v110-sidebar ⓒ: 팔레트도 **같은 문**으로 들어간다(launchDept). 종전엔 addDeptWorkspace 를
       //   직접 불러 확인 창은 물론 연타 차단까지 통째로 비껴갔다 — 단추에만 가드를 달면 단추 없이
       //   같은 일을 하는 이 경로가 조용히 남는다(B22 의 구조). daemonActionBlocked 도 launchDept 가 건다.
-      { id: "act:dept", title: "부서 워크스페이스 추가 (독립 부서장·전용 데몬)", keywords: "dept workspace 부서 부서장 master", action: () => { void launchDept(); } },
+      { id: "act:dept", title: "부서 워크스페이스 추가 (독립 부서장·전용 엔진)", keywords: "dept workspace 부서 부서장 master", action: () => { void launchDept(); } },
     );
   // (TICKET=cysr-1122-ui-main · 덧일 1) 대화 화면 = 보이지 않는 포커스 좌석을 만들거나 닫는 항목(새 탭·분할·패널 닫기)을 내지 않는다(viewkeys.ts 전수 표)
   const workVisible = workRuntimeWanted();
@@ -9971,7 +9971,7 @@ function purgeConfirmModal(
         : "대화기억(state) 디렉토리 없음(격리 대상 없음)",
       // ★D2a(purge-safety 2026-07-16): 작업 폴더(cwd)는 격리하지 않는다 — 전 부서 cwd=$HOME(공유)
       // 현실에서 "작업물 격리" 고지는 홈 격리 약속이 되는 오도였다. GUI는 --purge-workdir 미요청.
-      `삭제되는 것: 부서 데몬 종료 + ${IS_WINDOWS ? "" : "대화기억·"}pack 격리 + 재시작 부활 영구 차단(묘비 존치). 작업 폴더(cwd)는 보존됩니다.`,
+      `삭제되는 것: 부서 엔진 종료 + ${IS_WINDOWS ? "" : "대화기억·"}pack 격리 + 재시작 부활 영구 차단(묘비 존치). 작업 폴더(cwd)는 보존됩니다.`,
       info.isLast ? "⚠ 이 부서가 마지막입니다 — 삭제 시 CEO가 표준 master로 강등됩니다." : "",
       "복구: 즉시 삭제가 아니라 ~/.local/state/cys-trash/ 로 격리 보관되어 되돌릴 수 있습니다. " + trashKeepNotice(IS_WINDOWS), // 윈 = 휴지통 삭제 꺼짐 · 저절로 지워지지도 않음(cysr-1110-counsel-off ⓒ)
       say.ask,
@@ -10087,7 +10087,7 @@ async function purgeDept(ws: Workspace) {
   // ★[F3-R TOCTOU] 진입 가드는 모달 '전'이라, 부서명 타이핑 모달이 열려 있던 수초간 checkVersionSkew
   // 타이머/수동 restart가 rotatingDaemon을 잡았을 수 있다. 모달 확인 직후·집행 직전에 재확인한다.
   if (rotatingDaemon) {
-    toast("feed", "작업 진행 중", "데몬 재시작이 진행 중입니다 — 잠시 후 다시 시도하세요.");
+    toast("feed", "작업 진행 중", "엔진을 다시 켜는 중입니다. 잠시 뒤 다시 해 주세요.");
     return;
   }
   // ★[F3] 데몬 폐역 구간 동안 restart를 배제(manualRestartAllDaemons·checkVersionSkew가 purgingDept 존중).
@@ -10286,7 +10286,7 @@ async function factoryResetFlow() {
   if (!ok) return;
   // TOCTOU 재확인(purgeDept와 동일 근거): 모달이 열려 있던 동안 restart/purge가 시작됐을 수 있다.
   if (rotatingDaemon || purgingDept) {
-    toast("feed", "작업 진행 중", "데몬 재시작 또는 부서 삭제가 진행 중입니다 — 잠시 후 다시 시도하세요.");
+    toast("feed", "작업 진행 중", "엔진을 다시 켜거나 부서를 지우는 중입니다. 잠시 뒤 다시 해 주세요.");
     return;
   }
   // ★W-3-b(reviewer-codex R3-M1): 실행 직전에 부팅 관문을 **다시 조회**한다 — 확인 창이 떠 있던 동안 복원·부팅 상태가
@@ -10298,7 +10298,7 @@ async function factoryResetFlow() {
   factoryResetting = true;
   const failId = "reset-fail";
   try {
-    stickyToast("factory-reset", "watchdog", "⟲ 완전 초기화 중", "데몬 정지·격리 진행 중… 앱을 닫지 마세요.");
+    stickyToast("factory-reset", "watchdog", "⟲ 완전 초기화 중", "엔진을 끄고 자료를 따로 보관하는 중입니다. 앱을 닫지 마세요.");
     let rep: ResetResult;
     try {
       // purgeLicense/purgeLocal=false — 라이선스와 직접 만든 오버레이(~/.cys/local)는 보존이 기본이다
@@ -10329,7 +10329,7 @@ async function factoryResetFlow() {
       dismissToast(failId);
     }
     if (rep.revived_warning) {
-      stickyToast("reset-revived", "health", "⚠ 초기화 중 데몬 부활", rep.revived_warning);
+      stickyToast("reset-revived", "health", "⚠ 초기화 중 엔진이 다시 켜짐", rep.revived_warning);
     }
     // ★P1-2: "되돌릴 수 있습니다"를 실제로 손에 쥐여 준다 — 격리 폴더를 파일 관리자로 연다.
     // 초보가 터미널 없이도 무엇이 보관됐는지(REPORT.txt 포함) 눈으로 확인할 수 있는 유일한 경로.
@@ -10525,7 +10525,7 @@ async function deferredFreshReset() {
     "fresh-timeout",
     "feed",
     "⏳ 새로 시작 확인 창을 아직 열지 않았습니다",
-    "시작 작업이나 데몬 교대·부서 삭제가 오래 이어져 기다림을 멈췄습니다(아무것도 바뀌지 않았습니다) — 끝난 뒤 상단의 「완전 초기화」를 눌러 주세요. 상단에 보이지 않으면 「화면 설정」 → 「상단 단추」에서 「완전 초기화」를 켜면 나타납니다.",
+    "시작 작업이나 엔진 교대·부서 삭제가 오래 이어져 기다림을 멈췄습니다(아무것도 바뀌지 않았습니다) — 끝난 뒤 상단의 「완전 초기화」를 눌러 주세요. 상단에 보이지 않으면 「화면 설정」 → 「상단 단추」에서 「완전 초기화」를 켜면 나타납니다.",
   );
 }
 
@@ -11470,7 +11470,7 @@ async function start() {
       stickyToast(
         "daemon-hint",
         "health",
-        "데몬 시작 대기 중",
+        "엔진이 켜지기를 기다리는 중",
         loginItemsGuide(IS_MACOS),
         IS_MACOS ? () => openPrivacySettings("login") : undefined,
       );
@@ -12158,7 +12158,7 @@ async function start() {
     toast(
       "watchdog",
       `부서 ${budgetLaunch}곳은 준비하지 못했습니다`,
-      "데몬 응답이 느려 이번 기동에서는 시간 안에 켜지 못했습니다. 탭은 그대로 있으니 [지금 켜기]를 누르거나 앱을 다시 켜 주세요.",
+      "엔진의 답이 늦어 부서를 제때 켜지 못했습니다. 탭은 그대로 있으니 [지금 켜기]를 누르거나 앱을 다시 켜 주세요.",
     );
   }
   if (unnamedLaunch > 0) {

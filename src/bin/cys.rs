@@ -9460,7 +9460,15 @@ fn schedule_write_path() -> Result<std::path::PathBuf, String> {
         // 소켓 파일은 아직 없어도 된다. ..과 링크를 푼 직접 부모 이름만 부서 판정에 쓴다.
         parent = socket.parent().and_then(|p| p.canonicalize().ok());
         match &parent {
-            Some(p) => std::path::Path::new(p.file_name().and_then(|n| n.to_str()).filter(|n| !n.contains('\\')).ok_or_else(schedule_lane_refused)?),
+            Some(p) => {
+                let name = p.file_name().and_then(|n| n.to_str()).filter(|n| !n.contains('\\')).ok_or_else(schedule_lane_refused)?;
+                // 데몬은 적힌 길의 부서로 뜬다. 적힌 부서와 푼 이름이 다르면 어느 팩이 맞는지 모르므로 쓰지 않는다.
+                let (said, real) = (cys::dept_name_from_socket(&socket), name.strip_prefix("cys-dept-"));
+                if said.is_some_and(|d| !real.is_some_and(|r| r.eq_ignore_ascii_case(&d))) {
+                    return Err(schedule_lane_refused());
+                }
+                std::path::Path::new(name)
+            }
             // 폴더가 아직 없으면 부서라고 적힌 길만 거절한다 — 데몬을 켠 적 없는 본부의 예약은 종전처럼 적힌다.
             None if cys::is_dept_socket(&socket) => return Err(schedule_lane_refused()),
             None => std::path::Path::new(""),
@@ -37505,6 +37513,16 @@ mod tests {
         cli(&base, r"\\.\pipe\cys-dept-b", &remove, 0);
         let saved = read_schedule_for_update(&other.join("schedule.json")).unwrap();
         assert_eq!(saved["jobs"], json!([]));
+        // ★1.1.32(rv-b50-cysr 굵음 5): 부서 폴더를 딴 이름의 폴더로 이어 두면 본부 예약을 지웠다 → 어느 쪽에도 안 쓴다.
+        fs::write(&hq, original).unwrap();
+        fs::create_dir(dir.join("state-moved")).unwrap();
+        std::os::unix::fs::symlink("state-moved", dir.join("cys-dept-moved")).unwrap();
+        std::os::unix::fs::symlink("cys-dept-b", dir.join("cys-dept-c")).unwrap();
+        for moved in ["cys-dept-moved/cys.sock", "cys-dept-c/cys.sock"] {
+            cli(&base, moved, &remove, 1);
+            cli(&base, moved, &add, 1);
+        }
+        assert_eq!(read_schedule_for_update(&other.join("schedule.json")).unwrap()["jobs"], json!([]));
         // 데몬을 켠 적 없어 소켓 폴더가 아직 없는 본부도 종전처럼 적힌다.
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "tests::cysr_1131_69_schedule_socket", "--nocapture"])

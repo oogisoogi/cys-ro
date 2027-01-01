@@ -3799,6 +3799,10 @@ def _bd_big_delete(command, places, env, whole=None, depth=0):
         else:
             seg.append(t)
 
+    def spot(p):
+        """자리를 견줄 한 꼴로 — 윈도우는 `/` 와 `\\` 가 섞여 와서, 만든 폴더와 옮겨 간 자리를 같은 꼴로 적어야 같은 폴더로 알아본다."""
+        return _bd_native(os.path.normpath(p))
+
     def move(args, run, home_too):
         """cd · pushd 뒤의 (자리, 성공) 들 — 있는 폴더(또는 앞에서 만든 폴더)면 성공만, 아니면 성공과 실패 둘 다."""
         to = [a for a in args if a == "-" or not a.startswith("-")]
@@ -3809,7 +3813,7 @@ def _bd_big_delete(command, places, env, whole=None, depth=0):
         for p, _ in run:
             for g in got or [None]:
                 new = full(g, p) if g and g != "-" and g[0] != "~" and not any(c in g for c in "*?[") else None
-                new = _bd_native(os.path.normpath(new.translate(BD_UNLIT))) if new else None
+                new = spot(new.translate(BD_UNLIT)) if new else None
                 out.append((new, True))
                 if new is None or not (new in made or os.path.isdir(new)):
                     out.append((p, False))
@@ -3921,8 +3925,10 @@ def _bd_big_delete(command, places, env, whole=None, depth=0):
                 sure = ops[:1] != ["||"] and any(re.match(r"-[a-zA-Z]*p", _txt(a)) for a in args)
                 if sure:
                     after = [(p, True) for p, _ in work]
+                # 가운데에 `..` 가 든 길은 링크를 지나 딴 곳에 생길 수 있어 만든 것으로 치지 않는다.
                 if not ghost and not neg and not piped and (sure or ops[:1] == ["&&"] or ops[:1] == [";"] and errexit):
-                    made.update(q for a in args if not a.startswith("-") for w in words(a) for p, _ in work for q in [full(w, p)] if q)
+                    made.update(spot(q) for a in args if not a.startswith("-") for w in words(a) for p, _ in work for q in [full(w, p)]
+                                if q and ".." not in re.split(r"[/\\]", q))
             elif head in ("echo", "printf", "true", ":", "set"):
                 after = [(p, True) for p, _ in work]
                 if head == "set" and not ghost and not piped and ops[:1] not in (["|"], ["|&"], ["&"]):

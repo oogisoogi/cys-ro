@@ -550,6 +550,23 @@ async fn new_disabled_job_clears_its_pace_and_notice() {
     assert_eq!(r.events("schedule.released"), 1, "끈 잡의 느림 기록이 남아 안내가 안 걷혔다");
 }
 
+/// ★1.1.32(TICKET=codex-burn51-0101 ㉡) 안내가 「빨라지면 저절로 사라집니다」 라고 말한다 — 두 번 느려 알린 뒤 한 번 제때 끝나면 걷는다.
+#[tokio::test]
+async fn new_slow_notice_is_lifted_after_one_quick_round() {
+    let r = Rig::new("cys-lift", false);
+    *TEST_TIMES.lock().unwrap() = Some((Duration::from_secs(1), Duration::from_secs(600)));
+    r.paced_job_with("1.5");
+    r.one_round(100_000, 1).await;
+    r.one_round(70, 2).await;
+    scheduler_tick(&r.daemon);
+    assert_eq!(r.events("schedule.held"), 1, "시험 전제: 두 번 잇달아 느림 = 알림");
+    std::fs::write(r.root.join("fast"), b"").unwrap();
+    let before = r.events("schedule.released");
+    let took = r.one_round(130, 3).await;
+    scheduler_tick(&r.daemon);
+    assert_eq!(r.events("schedule.released"), before + 1, "빨라졌는데 안내가 안 걷혔다(그 회차 {took:?})");
+}
+
 /// 새로 켜진 데몬(옛 held 를 모름)은 붙잡힘이 없으면 첫 틱에 released 를 한 번만 낸다.
 #[tokio::test]
 async fn new_fresh_daemon_says_released_once() {

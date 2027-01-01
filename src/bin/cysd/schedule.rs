@@ -3692,7 +3692,7 @@ impl Drop for RunningGuard {
 //   · 벌리기: 회차(자리를 잡은 때 → 놓은 때)가 **두 번 잇달아** 20초를 넘기면 간격을 2 → 5 → 10분으로(원래 간격보다 짧게는 안 함) ·
 //     한 번 20초 안에 끝나면 바로 원래대로. 1분 틱은 cys 가 붙잡혀도 안에서 실패를 삼키고 0 으로 끝나므로 「느림」 만 본다(VERIFY C-3).
 //   · 알림: 1분 잡의 회차가 60초 넘게 안 끝나거나 두 번 잇달아 느리면 `schedule.held` 1건 · 풀리면 `schedule.released` 1건
-//     (앱이 hang-watch 와 같은 안내 kind·문구로 띄우고 걷는다 · 이 길에 cys.exe 없음).
+//     (앱이 hang-watch 와 같은 안내 kind 로 띄우고 걷는다 · 문구는 까닭을 말하지 않는 것(1.1.32) · 이 길에 cys.exe 없음).
 //   · 범위 밖: 셸은 끝났는데 손자만 남은 것 · 데몬 재시작(새 데몬은 옛 셸·느린 회차를 모른다 = 잡마다 최대 하나 더 · 벌림은 처음부터).
 //   · 되돌리기: `CYS_SCHED_OVERLAP=1` = 종전(겹쳐 띄움 · 벌림·알림 없음) · `CYS_SCHED_BACKOFF=0` = 벌리기만 끔.
 static ROUNDS: std::sync::Mutex<BTreeMap<String, Round>> = std::sync::Mutex::new(BTreeMap::new());

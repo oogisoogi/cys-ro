@@ -49,6 +49,12 @@ pub fn message(site: Site) -> String {
     )
 }
 
+/// ★1.1.32(TICKET=codex-burn51-0101 ㉡) 1분 점검이 느릴 때의 사람 말(순수). 데몬이 아는 것은 걸린 초뿐이다 — 무엇이 붙잡는지의 증거가
+/// 없으므로 백신·허용을 말하지 않는다(느린 것이 PowerShell 일 때도 「cys.exe 를 허용」 이라고 하던 자리).
+pub fn slow_round_message(secs: u64) -> String {
+    format!("뒤에서 도는 점검 하나가 {secs}초나 걸립니다. 까닭은 아직 모릅니다. 하실 일은 없습니다. 빨라지면 이 안내는 저절로 사라집니다.")
+}
+
 /// 실행 하나를 지켜보는 표. 버리면(drop) 「끝남」.
 pub struct Watch {
     _done: mpsc::Sender<()>,
@@ -257,7 +263,8 @@ mod tests {
         let w2 = main_rs[..retry].rfind("hangwatch::start(hangwatch::DAEMON_START").expect("재시도 앞 감시 없음");
         assert!(w2 > boot && retry - w2 < 400, "재시도 회차 감시가 그 회차 바로 앞에 없음");
         assert!(main_ts.contains("kind === \"hang-watch\""), "프런트 kind 분기");
-        assert!(main_ts.contains("\"cysr 실행을 기다리는 중\""), "토스트 제목의 화면 이름 = cysr");
+        // ★1.1.32: 부팅의 멈춤과 1분 점검의 느림이 한 제목을 쓴다 — 두 쪽 모두에서 참인 말만.
+        assert!(main_ts.contains("\"cysr 안의 일이 오래 걸리고 있습니다\""), "토스트 제목의 화면 이름 = cysr");
         assert!(main_ts.contains("listen(\"hang-watch-clear\""), "프런트 걷기 리스너");
     }
 }

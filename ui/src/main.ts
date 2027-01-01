@@ -11844,8 +11844,8 @@ async function start() {
     else if (kind === "restored") stickyToast("onboard-restored", "health", "Claude 연결 설정을 다시 넣었습니다", message);
     // ★U15(0.14.41): 개발자 도구(CLT) 없는 맥 — 고장이 아니라 환경 안내(버전당 1회 · src-tauri DEVTOOLS_NOTICE_KIND 와 같은 문자열).
     else if (kind === "devtools-missing") stickyToast("onboard-devtools", "health", "개발자 도구 없이 동작 중입니다", message);
-    // ★hang-watch(1.1.24 후보 · TICKET=win-v3-block-1217): 부팅 사슬의 cys 실행이 N초째 안 끝남 — 백신 확인 창 안내(풀리면 hang-watch-clear 로 걷힘).
-    else if (kind === "hang-watch") stickyToast("hang-watch", "health", "cysr 실행을 기다리는 중", message);
+    // ★hang-watch(1.1.24 후보 · TICKET=win-v3-block-1217): 부팅 사슬의 cys 실행이 N초째 안 끝남(백신 확인 창 안내) · 1분 점검이 느림(까닭 모름 · 1.1.32) — 풀리면 hang-watch-clear 로 걷힘.
+    else if (kind === "hang-watch") stickyToast("hang-watch", "health", "cysr 안의 일이 오래 걸리고 있습니다", message);
     // ★1.1.30 N2 ㉮: 고쳐 쓰던 파일을 새 것으로 바꾸고 고친 내용은 옆에 남김(src-tauri packkept::KIND 와 같은 문자열).
     else if (kind === "pack-kept") stickyToast("pack-kept", "health", "고쳐 쓰시던 파일이 새 것으로 바뀌었어요", message);
     else if (kind === "pack-apply") stickyToast("pack-apply", "health", "도구 묶음 확인 필요", message);

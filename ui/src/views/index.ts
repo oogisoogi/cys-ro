@@ -197,7 +197,7 @@ export function bootViews(deps: BootDeps): { core: ChatCore; registry: Registry<
   paintSwitch(switchHost, registry);
   void registry.start(first);
   if (CHAT_NOTICE_ON) {
-    const step = createChatNotice({ get: store.get, set: store.set, now: () => Date.now(), invoke: deps.invoke, master: async () => masterRowOf(await deps.invoke("org_status", { socket: null }).catch(() => undefined), deps.working) });
+    const step = createChatNotice({ inChat: () => registry.current === "chat", get: store.get, set: store.set, now: () => Date.now(), invoke: deps.invoke, master: async () => masterRowOf(await deps.invoke("org_status", { socket: null }).catch(() => undefined), deps.working) });
     const t = setInterval(() => void step().then((done) => done && clearInterval(t)), CHAT_NOTICE_POLL_MS);
   }
   return booted;

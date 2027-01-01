@@ -297,6 +297,7 @@ describe("패널 모델 — 정직한 공백", () => {
     expect(profileTail(".claude-1")).toBe(".claude-1");
     expect(profileTail("")).toBe("");
     expect(profileTail("/Users/runner/.claude-kim@example.com")).toBe(".claude-…");
+    expect(profileTail("D:\\acct\\kim@example.com")).toBe("…");
     expect(profileTail("C:\\Users\\runner\\.cys\\claude-kim@example.com")).toBe(".cys/claude-…");
   });
   it("툴팁은 집계 범위를 정직하게 적는다(0.14.42 RC4-b: 외부 터미널 Claude 세션도 모인다 · 표시용 · 한계)", () => {

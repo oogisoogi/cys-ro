@@ -134,9 +134,9 @@ export function limitTitle(rows: readonly RateRow[], nowSecs: number): string | 
   return `${pct} · ${resetDayTime(top.resetsAt)} 초기화(${d > 0 ? `${d}일 ${h}시간` : `${h}시간 ${m}분`} 남음)${staleNote(top)}`;
 }
 
-/** 이전 로그인 계정의 값은 표에도 한 줄에도 내지 않는다 — 표에서만 빼면 계정이 하나가 되어 바뀐 한 줄이 그 계정의 높은 값을 지금 계정 것처럼 말한다. */
+/** 이전 로그인이 확실한(쓰지 않음까지 확인된) 계정의 값은 표에도 한 줄에도 내지 않는다 — 표에서만 빼면 계정이 하나가 되어 바뀐 한 줄이 그 계정의 높은 값을 지금 계정 것처럼 말한다. */
 const loggedIn = (accounts: readonly AccountLike[] | null | undefined): AccountLike[] =>
-  [...(accounts ?? [])].filter((a) => a && !isPreviousLogin(a as unknown as AcctRow));
+  [...(accounts ?? [])].filter((a) => a && !((a as unknown as AcctRow).in_use === false && isPreviousLogin(a as unknown as AcctRow)));
 
 const WAITING_LINE = "자료 기다리는 중";
 /** (TICKET=cysr-1125-winpriv-1224) 상황판 한도 한 줄 — 값이 있으면 종전 그대로(limitLine · limitTitle · limitPct · limitStale).

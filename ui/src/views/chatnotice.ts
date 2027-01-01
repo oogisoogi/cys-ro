@@ -18,6 +18,8 @@ export interface ChatNoticeDeps {
   /** 본부 마스터 행 — undefined = 조회 실패 · null = 없음 */
   master(): Promise<MasterRow | null | undefined>;
   invoke(cmd: string, args: Record<string, unknown>): Promise<unknown>;
+  /** 지금 대화 화면이 열려 있는가 — 알림을 눌러 잠깐 연 것은 저장된 선택(VIEW_KEY)에 안 남는다 */
+  inChat?(): boolean;
   now(): number;
 }
 
@@ -36,7 +38,7 @@ export function createChatNotice(d: ChatNoticeDeps, on: boolean = CHAT_NOTICE_ON
       // 쉬고 있는가 = 대화 화면이 글을 넣기 앞에 보는 그 문(모르는 값이 있으면 아니다) + 대화가 이어져 있음 · 일하지 않음.
       // 승인 카드가 서 있는 동안 데몬은 question_open 을 거짓으로 보내므로 승인 목록도 함께 본다.
       const asks = m?.question_open === false && m.registered_session_id ? await d.invoke("feed_list", { status: "pending" }).catch(() => null) : null;
-      if (!m || !sendGate({ master: m, approvalSeats: approvalSeatsOf(asks), busyPasteOk: false }).ok) {
+      if (!m || d.inChat?.() || !sendGate({ master: m, approvalSeats: approvalSeatsOf(asks), busyPasteOk: false }).ok) {
         rested = null;
         return false;
       }
@@ -44,8 +46,9 @@ export function createChatNotice(d: ChatNoticeDeps, on: boolean = CHAT_NOTICE_ON
         rested = m.surface_id;
         return false;
       }
-      const r = (await d.invoke("chat_send", { socket: null, surfaceId: m.surface_id, text: CHAT_NOTICE_TEXT, kind: "auto" })) as { outcome?: unknown } | null;
-      if (r?.outcome === "queued") d.set(CHAT_NOTICE_KEY, JSON.stringify({ v: 1, shownAt: d.now() }));
+      const r = (await d.invoke("chat_send", { socket: null, surfaceId: m.surface_id, text: CHAT_NOTICE_TEXT, kind: "auto" })) as { outcome?: unknown; result?: { held?: unknown } } | null;
+      // held = 업데이트 정비 중이라 엔진이 맡아 두었다가 넣는다(접수 번호만 없다)
+      if (r?.outcome === "queued" || r?.result?.held === true) d.set(CHAT_NOTICE_KEY, JSON.stringify({ v: 1, shownAt: d.now() }));
       return r?.outcome !== "failed"; // 확실히 안 들어간 것만 다시 · 모르면 이번 실행에서는 그만(두 번 말하지 않게)
     } catch {
       return true; // 들어갔는지 모름

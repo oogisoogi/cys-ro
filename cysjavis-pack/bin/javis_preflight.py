@@ -2762,7 +2762,7 @@ class Preflight:
                 for ev, s in todo:
                     kept, _have = _prune_stale_hook_entries(hk.get(ev) or [], s, None)
                     hk[ev] = kept
-            if _settings_rmw(t, _mutate) is None:
+            if _settings_rmw(t, _mutate, require_lock=True) is None:   # 잠금을 쥔 쪽의 변경분을 덮지 않는다 · 못 걷은 훅은 다음 점검이
                 dropped += len(todo)
         return note + (" · 기존 우리 훅 %d건 제거" % dropped if dropped else "")
 

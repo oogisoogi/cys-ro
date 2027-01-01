@@ -98,6 +98,29 @@ test("★1.1.33 고를 창 · 승인 카드 · 모르는 값 · 붙여넣는 중
   }
 });
 
+test("★1.1.33 저장된 선택은 작업 화면이어도 지금 대화 화면이 열려 있으면 0건(두 번째 쉼의 조회를 기다리는 사이에 바꿔도)", async () => {
+  const w = rig();
+  let open = true;
+  const step = createChatNotice({ ...w.deps, inChat: () => open });
+  for (let i = 0; i < 4; i++) expect(await step()).toBe(false);
+  open = false;
+  expect(await step()).toBe(false);
+  const ask = w.deps.invoke;
+  const late = createChatNotice({ ...w.deps, inChat: () => open, invoke: async (c, a) => { if (c === "feed_list") open = true; return ask(c, a); } });
+  for (let i = 0; i < 4; i++) { open = false; await late(); }
+  expect([w.log.sent.length, w.log.writes]).toEqual([0, 0]);
+});
+
+test("★1.1.33 업데이트 정비 중에 맡겨 둔 안내는 엔진이 나중에 넣는다 → 표지를 남겨 다음 실행이 또 부탁하지 않는다", async () => {
+  const w = rig();
+  w.deps.invoke = async (cmd, a) => (cmd === "feed_list" ? [] : (w.log.sent.push({ cmd, ...a }), { outcome: "uncertain", code: "no_queue_entry_id", result: { queued: true, held: true, hold_seq: 1 } } as never));
+  for (let run = 0; run < 2; run++) {
+    const step = createChatNotice(w.deps);
+    for (let i = 0; i < 3; i++) await step();
+  }
+  expect(w.log.sent.length).toBe(1);
+});
+
 test("이 판의 깃발은 켜짐(기다리던 신호가 들어왔다) · 타이머는 깃발 안에만", () => {
   expect(CHAT_NOTICE_ON).toBe(true);
   const src = readFileSync(new URL("./index.ts", import.meta.url), "utf8");

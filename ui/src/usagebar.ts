@@ -106,8 +106,8 @@ export function hhmm(epochSec: number): string {
 export function normalizeProfile(p: string): string {
   return p.replace(/\\/g, "/").replace(/\/+$/, "");
 }
-/** 사람이 폴더 이름에 적은 이메일을 접는다(`.claude-kim@example.com` → `.claude-…`) — 이름과 짧은 경로는 화면 공유에 찍힌다. */
-const foldEmail = (name: string): string => name.replace(/claude-[^/]*@[^/]*$/, "claude-…");
+/** 사람이 끝 폴더 이름에 적은 이메일을 접는다(`.claude-kim@example.com` → `.claude-…` · 그 밖의 이름 → `…`) — 이름과 짧은 경로는 화면 공유에 찍힌다. */
+const foldEmail = (path: string): string => path.replace(/[^/]*@[^/]*$/, (last) => (/^\.?claude-/i.exec(last)?.[0] ?? "") + "…");
 /** 🔒 가림용 짧은 표기 — 좌석·부서 폴더는 `.cys/<이름>`, 그 밖은 끝 이름(`.claude-2`). 윈도우에서 프로필이
  *  절대경로(`C:\Users\<OS 사용자명>\…`)로 오면 원문 그대로는 사용자명이 툴팁에 찍힌다(리뷰1 M9). */
 export function profileTail(p: string): string {

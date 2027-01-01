@@ -2469,7 +2469,7 @@ fn cysd_shadow_warning(
             Some(first) if paths_equivalent(first, target_cysd) => None,
             Some(first) => Some(format!(
                 "cysd 확인 결과: 로그인 셸({shell_name}) PATH 앞쪽의 다른 cysd가 우선합니다: {first}. \
-{target_cysd}가 아니라 그쪽이 실행되므로 데몬 버전이 어긋날 수 있습니다."
+{target_cysd}가 아니라 그쪽이 실행되므로 엔진 버전이 어긋날 수 있습니다."
             )),
             // ★G3(2026-08-25 5R) 중복 억제가 `Unmeasured` 분기에만 있고 **가장 흔한 경우**
             // (둘 다 Completed(empty) = PATH 에 /usr/local/bin 이 없다)에는 없었다. 그 경우 cys 축이

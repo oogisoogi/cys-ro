@@ -164,6 +164,15 @@ class Preflight(Scratch):
                 self.assertIn("건너뜀", check._register_appbuild_hook(str(path)) or "")
             self.assertEqual((path.read_bytes(), waits), (before, [limit]))
             self.assertFalse(Path(str(path) + ".bak-preflight").exists())
+        # 셸이 없는 윈도우에서 우리 훅을 걷는 길도 같은 파일을 쓴다.
+        mine = {"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "sh x"}]}]}}
+        path.write_text(json.dumps(mine), encoding="utf-8")
+        with real(str(path), 1.0), patch.object(pf, "_settings_lock", quick), patch.multiple(
+                pf, shell_hooks_supported=Mock(return_value=False), _hook_entry_is_ours=Mock(return_value=True),
+                resolve_registration_targets=Mock(return_value=([str(path)], None))):
+            check._degrade_shell_hooks([("PreToolUse", "appbuild-gate.sh")])
+        self.assertEqual(json.loads(path.read_bytes()), mine)
+        path.write_bytes(before)
         # 풀리면 그 줄만 더하고 남의 것은 그대로.
         self.assertIsNone(check._register_appbuild_hook(str(path)))
         after = json.loads(path.read_bytes())

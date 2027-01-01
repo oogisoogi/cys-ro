@@ -266,6 +266,9 @@ describe("이전 로그인 계정은 상황판 · 한 줄 · 대화 화면 머�
     const unknown = acct("u", 40, { profiles: [".claude-4"] });
     expect(accountLimitRows([busy, unknown, cur], now).map((r) => r.pct)).toEqual([99, 40, 10]);
   });
+  test("쓰는지 모르는 계정은 남는다(신원을 잠깐 못 읽으면 지금 계정도 in_use 모름 · 빈 폴더 목록으로 온다)", () => {
+    for (const in_use of [null, undefined]) expect(accountLimitRows([{ ...old, in_use, rate: cur.rate }], now).map((r) => r.pct)).toEqual([10]);
+  });
   test("이전 로그인뿐이면 값이 없다(남의 99% 를 내 것처럼 보이지 않는다)", () => {
     expect([accountLimitRows([old], now), limitOrWaiting([old], now), chatLimitRows([old], now)]).toEqual([[], null, []]);
   });

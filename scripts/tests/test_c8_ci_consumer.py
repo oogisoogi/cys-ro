@@ -394,7 +394,9 @@ class ReaderFixture(unittest.TestCase):
         cargo = self.bin / "cargo"
         cargo.write_text("#!/bin/sh\necho unexpected-cargo-in-reader >&2\nexit 97\n", encoding="utf-8")
         cargo.chmod(0o755)
-        self.env = os.environ.copy()
+        self.env = dict(os.environ, CYSD_SHARD="rest")
+        self.plan = self.rt / "cysd-filters"
+        self.plan.write_text("--skip handlers:: --skip governance:: --skip direct_agent_tests::\n")
         self.env.update(PATH=str(self.bin) + os.pathsep + self.env.get("PATH", ""), RUNNER_TEMP=str(self.rt), PYTHONDONTWRITEBYTECODE="1")
 
     def log(self, relative, text):
@@ -801,6 +803,176 @@ class CysdWinFailureListTests(ReaderFixture):
         doc = self.produce("test x::y ... \n" + line + "\nboom\nFAILED\n", 101)
         self.assertEqual((doc["panic_headers_seen"], doc["panic_headers_parsed"], doc["panic_headers_unparsed"]), (1, 0, [line]))
         self.assertEqual((doc["panic_detail_complete"], doc["failed_tests_without_panic"]), (False, ["x::y"]))
+
+
+class CysdWinShards(ReaderFixture):
+    workflow = ROOT / ".github/workflows/windows-health.yml"
+    check = "cysd 시험 목록 대조 (세 칸 · 겹침과 빠짐 검사)"
+    run_step = CysdWinFailureListTests.STEP
+    reader = "cysd-win 결과 판독 (비차단 · annotation + STEP_SUMMARY · 절단 표지)"
+
+    def setUp(self):
+        super().setUp()
+        self.env.update(GITHUB_STEP_SUMMARY=str(self.root / "summary"), GITHUB_WORKSPACE=str(self.root),
+                        TMPDIR=str(self.rt), HOME=str(self.root))
+        # libtest의 일반 거르개와 --skip 모두 부분 문자열로 찾는다.
+        fake = self.bin / "cargo"
+        fake.write_text(r'''#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+args = sys.argv[1:]
+assert args[:4] == ["test", "--bin", "cysd", "--"]
+flags = iter(args[4:])
+yes, no = [], []
+for f in flags:
+    if f == "--skip":
+        no.append(next(flags))
+    elif not f.startswith("--"):
+        yes.append(f)
+assert "hwmon::tests::snapshot_has_all_sections" in no
+assert "attach_race_tests::process_and_send_are_atomic_under_parser_lock_no_dup_delivery" in no
+def matches(filters, name):
+    return name in filters if "--exact" in args else any(part in name for part in filters)
+names = ["handlers::a", "governance::b", "direct_agent_tests::c", "x::d", "x::e"]
+case = os.getenv("CASE")
+if case == "large":
+    names += ["x::handlers::a"] + ["handlers::case_" + str(i) + "_" * 60 for i in range(600)]
+    assert len(" ".join(args)) < 32000
+if case == "middle":
+    names += ["x::handlers::a", "other_governance::e", "nested::direct_agent_tests::f"]
+names = [n for n in names if (not yes or matches(yes, n)) and not matches(no, n)]
+if "--list" in args:
+    if "x::d" in names and "handlers::a" not in names:
+        if case == "overlap": names.append("handlers::a")
+        if case == "missing": names.remove("x::d")
+        if case == "swap": names[0] = "handlers::a"
+        if case == "empty": names = []
+    if case == "duplicate": names.append(names[0])
+    for n in names:
+        print(n + ": test")
+    if case == "truncated": sys.exit(0)
+    print(f"\n{len(names)} tests, 0 benchmarks")
+    sys.exit(42 if case == "unreadable" else 0)
+assert "--test-threads=1" in args and "--nocapture" in args
+with Path("ran").open("a") as out:
+    print(" ".join(names), file=out)
+if case == "large" and "handlers::a" in names:
+    print("failures:\n    handlers::a\n")
+    print(f"test result: FAILED. {len(names)-1} passed; 1 failed; 0 ignored;")
+    sys.exit(101)
+print(f"test result: ok. {len(names)} passed; 0 failed; 0 ignored;")
+''', encoding="utf-8")
+        fake.chmod(0o755)
+
+    def step(self, name, **env):
+        body = extract_step(self.workflow, name)["run"]
+        return subprocess.run([BASH, "--noprofile", "--norc", "-eo", "pipefail", "-c", body],
+                              env=dict(self.env, **env), cwd=self.root, capture_output=True, timeout=30)
+
+    # 앞 판은 세 칸도, 실패 목록을 따로 올릴 이름도 없다.
+    def cysr_1131_43_matrix(self):
+        job = self.workflow.read_text(encoding="utf-8").split("\n  win-health-cysd:")[1].split("\n  win-health-verdict:")[0]
+        for line in ["fail-fast: false", "shard: [handlers, governance, rest]", "CYSD_SHARD: ${{ matrix.shard }}",
+                     "name: win-health-cysd-json-${{ matrix.shard }}"]:
+            self.assertIn(line, job, line)
+        step = extract_step(self.workflow, self.run_step)
+        self.assertEqual((step["continue-on-error"], step["timeout-minutes"]), ("true", "30"))
+        check = extract_step(self.workflow, self.check)
+        self.assertNotIn("continue-on-error", check)
+        self.assertNotIn("if", check)
+        reader = extract_step(self.workflow, self.reader)
+        self.assertEqual((reader["if"], reader["continue-on-error"]), ("always()", "true"))
+
+    def partition(self, case, rest):
+        for shard, names in [("handlers", "handlers::a"), ("governance", "governance::b direct_agent_tests::c"), ("rest", rest)]:
+            (self.root / "ran").write_text("")
+            self.env["CYSD_SHARD"] = shard
+            result = self.step(self.check, CASE=case)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            flags = self.plan.read_text()
+            if shard == "rest" and not case:
+                for root in ["handlers", "governance", "direct_agent_tests"]:
+                    self.assertIn("--skip " + root + "::", flags)
+            result = self.step(self.run_step, CASE=case)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertCountEqual((self.root / "ran").read_text().split(), names.split())
+
+    # 앞 판은 한 번에 전부 실행해 칸별 --list와 실행의 일치를 보장하지 않는다.
+    def cysr_1131_43_partition(self):
+        self.partition("", "x::d x::e")
+
+    # 앞 판에는 이름 중간의 같은 모듈을 나머지 칸에 남길 장치가 없다.
+    def cysr_1131_43_middle(self):
+        self.partition("middle", "x::d x::e x::handlers::a other_governance::e nested::direct_agent_tests::f")
+
+    # 앞 판은 대량의 동명이 섞인 목록을 Windows 명령 길이 안에서 정확히 나누지 못한다.
+    def cysr_1131_43_large(self):
+        self.env["CYSD_SHARD"] = "handlers"
+        result = self.step(self.check, CASE="large")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.step(self.run_step, CASE="large")
+        self.assertEqual(result.returncode, 101, result.stderr)
+        doc = json.loads((self.root / "win-cysd-failures.json").read_text())
+        self.assertEqual(doc["failed_tests"], ["handlers::a"])
+        self.assertEqual(doc["failed_in_summary"], 1)
+        self.assertEqual(self.step(self.reader, CYSD_OUTCOME="failure").returncode, 0)
+        self.assertIn("완주·실패", (self.root / "summary").read_text())
+        names = (self.root / "ran").read_text().split()
+        self.assertEqual(len(names), 601)
+        self.assertEqual(len(set(names)), 601)
+        self.assertTrue(all(name.startswith("handlers::") for name in names))
+
+        # 다음 묶음에서 끊기면 첫 묶음의 실패와 진행 중 실패가 모두 남아야 한다.
+        folder = self.rt / "cysd-win"
+        with (folder / "cargo.log").open("a") as log:
+            log.write("test handlers::partial ... FAILED\n")
+        (folder / "rc").unlink()
+        artifact = self.root / "win-cysd-failures.json"
+        artifact.unlink()
+        self.assertEqual(self.step(self.reader, CYSD_OUTCOME="failure").returncode, 0)
+        cut = json.loads(artifact.read_text())
+        self.assertTrue(cut["cut"])
+        self.assertFalse(cut["names_complete"])
+        self.assertEqual(cut["failed_tests"], ["handlers::a", "handlers::partial"])
+
+    # 앞 판은 겹침·빠짐(합이 같은 바꿔치기 포함)·빈 목록·읽기 실패를 막지 못한다.
+    def cysr_1131_43_bad_lists(self):
+        self.assertEqual(self.step(self.check).returncode, 0)
+        self.plan.unlink()
+        for case in ["overlap", "missing", "swap", "empty", "unreadable", "duplicate", "truncated"]:
+            with self.subTest(case=case):
+                self.assertNotEqual(self.step(self.check, CASE=case).returncode, 0)
+                self.assertFalse(self.plan.exists())
+
+    # 앞 판의 C8은 hwmon을 돌리지 않는 칸에서도 두 로그를 요구한다.
+    def cysr_1131_43_c8(self):
+        hwmon = next(name for wf, name in GATED_CYSD_LEGS if wf == self.workflow.name and "hwmon" in name)
+        self.assertEqual(extract_step(self.workflow, hwmon).get("if"), "matrix.shard == 'rest'")
+        gate = next(name for wf, name, _ in MARKER_STEPS if wf == self.workflow.name)
+        for shard in ["handlers", "governance"]:
+            self.env["CYSD_SHARD"] = shard
+            for text, rc in [("clean", 0), (marker(), 3)]:
+                self.log("cysd-win/cargo.log", text)
+                self.assertEqual(self.run_body(self.workflow.name, gate).returncode, rc)
+
+    # 앞 판은 요약에 칸과 시간 초과를 적지 않고 하네스 오류도 완주로 센다.
+    def cysr_1131_43_summary(self):
+        self.log("cysd-win/start", "1")
+        for rc, log, kind in [(None, "test x ...", "시간 초과"), ("101", "error", "판정 불가"),
+                              ("0", "", "판정 불가"), ("101", "test result: FAILED. 0 passed; 1 failed;", "완주·실패"),
+                              ("0", "test result: ok. 1 passed; 0 failed;", "완주·통과")]:
+            if rc:
+                self.log("cysd-win/rc", rc)
+            self.log("cysd-win/cargo.log", log)
+            self.assertEqual(self.step(self.reader, CYSD_OUTCOME="success" if rc == "0" else "failure").returncode, 0)
+            heading = (self.root / "summary").read_text().split("### ")[-1].splitlines()[0]
+            self.assertIn(kind, heading)
+            self.assertIn("rest", heading)
+
+
+def load_tests(loader, tests, pattern):
+    tests.addTests(CysdWinShards(n) for n in dir(CysdWinShards) if n.startswith("cysr_1131_43_"))
+    return tests
 
 
 if __name__ == "__main__":

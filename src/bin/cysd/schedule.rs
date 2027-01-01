@@ -1657,7 +1657,10 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
                 let d = Arc::clone(daemon);
                 let j = job.clone();
                 let p = PendingGuard::new(run_ledger(), now_ts);
-                tokio::spawn(async move { let _p = p; fire(d, j).await });
+                tokio::spawn(async move {
+                    let _p = p;
+                    fire_with_requeue(d, j, true).await
+                });
             }
             continue;
         }
@@ -1756,8 +1759,8 @@ fn remove_job_from_file_at(path: &std::path::Path, job_id: &str) {
     }
 }
 
-/// ★(0.14.42 · R3SH-5 ②) 동결로 끝난 원샷 잡을 파일에 되돌린다(`at + 1`). 같은 id 가 이미 있으면(사람이 다시 넣음) 손대지
-/// 않는다. 원샷이 아니면 무동작. 실패는 이벤트로 드러낸다(침묵 금지).
+/// ★(0.14.42 · R3SH-5 ②) 동결로 끝난 원샷 잡을 파일에 되돌린다(`at + 1`). 같은 id 가 다른 시각에 있으면 손대지 않는다.
+/// 원샷이 아니면 무동작. 실패는 이벤트로 드러낸다(침묵 금지).
 fn requeue_oneshot_after_frozen(daemon: &Arc<Daemon>, job: &Job) {
     requeue_oneshot_after_frozen_at(daemon, &schedule_path(), job)
 }
@@ -1783,14 +1786,30 @@ fn requeue_oneshot_after_frozen_at(daemon: &Arc<Daemon>, path: &std::path::Path,
         // 최상위가 object 가 아니거나 `jobs` 가 배열이 아닌 문서도 덮지 않는다(부재 키만 새로 둔다).
         let obj = root.as_object_mut()?;
         let arr = obj.entry("jobs").or_insert_with(|| json!([])).as_array_mut()?;
-        if arr.iter().any(|j| j["id"].as_str() == Some(back.id.as_str())) {
-            return Some(true);
+        if let Some(j) = arr
+            .iter_mut()
+            .find(|j| j["id"].as_str() == Some(back.id.as_str()))
+        {
+            if j["at"].as_i64() != Some(at) {
+                return Some(true);
+            }
+            // 삭제에 실패해 남은 원본은 다른 칸을 그대로 두고 시각만 옮긴다.
+            j["at"] = json!(back.at);
+        } else {
+            arr.push(serde_json::to_value(&back).ok()?);
         }
-        arr.push(serde_json::to_value(&back).ok()?);
         canonicalize_stored_queue_actions(arr);
         write_schedule_atomic(path, &root).then_some(true)
     })()
     .unwrap_or(false);
+    if !ok {
+        // 상태 저장까지 실패했다면 다음 틱이 원본을 다시 보낸다. 뒤 회차의 기록은 건드리지 않는다.
+        if let Ok(mut m) = mem_last_fired().lock() {
+            if m.get(&job.id) == Some(&at) {
+                m.remove(&job.id);
+            }
+        }
+    }
     daemon.bus.publish(
         "schedule.oneshot_requeued",
         "schedule",
@@ -1824,8 +1843,8 @@ pub fn run_now(daemon: &Arc<Daemon>, job_id: &str) -> Result<(), String> {
 }
 
 /// ★T9(R3-P03-3): base 전용 잡의 부서 데몬 발화 차단 판정(순수 — 회귀 핀 대상).
-/// fire() 진입부가 유일 관문인 이유: scheduler_tick·run_now·핫리로드·파일 복제(부서 팩에
-/// builtin 이 복제 기록되는 기지 소음) 전 경로가 fire 로 수렴한다 — ensure/seed 시점 가드로는
+/// 발화 진입부가 유일 관문인 이유: scheduler_tick·run_now·핫리로드·파일 복제(부서 팩에
+/// builtin 이 복제 기록되는 기지 소음) 전 경로가 fire_with_requeue 로 수렴한다 — ensure/seed 시점 가드로는
 /// cys-dept 미경유 재기동(클라이언트 autostart)을 막지 못한다. 셸 env 가드([ -n "$CYS_SOCKET" ])
 /// 는 판별자로 부적격(GUI ensure_daemon 이 base cysd 를 env_remove 없이 스폰) — 판별은
 /// 데몬 자신의 socket_path(is_dept_socket) 하나다.
@@ -1838,6 +1857,10 @@ fn base_only_blocked(job: &Job, socket_path: &std::path::Path) -> bool {
 }
 
 async fn fire(daemon: Arc<Daemon>, job: Job) {
+    fire_with_requeue(daemon, job, false).await
+}
+
+async fn fire_with_requeue(daemon: Arc<Daemon>, job: Job, consumed_oneshot: bool) {
     // ★T9 단일 관문: base_only 잡이 부서 소켓 데몬에서 발화하려 하면 skip + 사유 이벤트 1줄.
     // (예: 상비편성 심박이 부서 데몬에서 돌면 전 부서 이중 ensure — 단일소유 위반.)
     if base_only_blocked(&job, &daemon.socket_path) {
@@ -1879,7 +1902,7 @@ async fn fire(daemon: Arc<Daemon>, job: Job) {
     //   이미 파일에서 지웠으므로 여기서 끝내면 pause 를 풀어도 되살아나지 않는다(자기 예약 wake 유실). 파일에 되돌려
     //   해제 뒤 다음 틱이 다시 발화하게 한다(at+1 — 틱의 메모리 기록 `last_fired ≥ at` 을 넘기기 위한 1초).
     //   pause 로 덮인 원샷의 종전 규약(해제 뒤 발화 · MISS_WINDOW 넘으면 missed)과 같아진다.
-    if matches!(&result, Err(e) if e == SCHEDULE_FROZEN_ERR) {
+    if consumed_oneshot && matches!(&result, Err(e) if e == SCHEDULE_FROZEN_ERR) {
         requeue_oneshot_after_frozen(&daemon, &job);
     }
     // ★(1.1.21 D5 단순안) rc 95 보류 = 그 회차 missed 로 기록(되살리지 않음 · 위 상수 주석).
@@ -2364,7 +2387,7 @@ fn deliver_push_with(
         //   · pause(틱 확인과 push 사이의 늦은 kill-switch · ⓒ) → Err(delivery_frozen) — 주입도 적재도 없다.
         //   · 모달(종전 U8 P1)·quiescing(사이클 창)·사람 입력 30s·화면 초안 → 좌석 큐로 **우회**한다. 큐 게이트가
         //     같은 술어로 그 축이 풀린 뒤 배달한다(quiescing 창은 H1 이 붙잡는다). 1발화 = 큐 1항목 · 같은 잡
-        //     발신은 반복 잡만 병합 · 보호선 [`SCHEDULE_FALLBACK_HEADROOM`](50) · 주기 잡 TTL ≤ 주기(대기 1회분).
+        //     발신은 반복 잡 또는 글이 같은 원샷만 병합 · 보호선 [`SCHEDULE_FALLBACK_HEADROOM`](50) · 주기 잡 TTL ≤ 주기(대기 1회분).
         //   · 관측 불능(마커 미정의·커서행 미관측·alt 파손·계수 단독)과 판정 패닉은 **종전 직접 주입**이다 — UI 가
         //     깨져도 하트비트·wakeup·자기 예약 wake 의 생명선이 끊기지 않는다(③). 시간 면제(ceiling)는 없다(§8-3).
         //   · busy(작업 중)는 막지 않는다(잔여) — §8 안에서 막는 유일한 방법이 큐 보류이고 그것이 ③ 을 만든다.
@@ -2457,7 +2480,7 @@ fn schedule_hold_axes(fresh: bool) -> crate::governance::MachineHoldAxes {
 fn schedule_divert_ttl_secs(job: &Job) -> Option<u64> {
     // ★(0.14.42 · R3SH-5 ①) 자기 예약 원샷 wake(`at`)는 발화 시점에 파일에서 지워져 **다시 오지 않는다** — 우회 항목이
     //   데몬 기본 TTL(6h)로 만료되면 그 wake 는 조용히 사라진다(오너 밤샘 부재 = 초안 보류 6h 초과). 만료 없음(0)으로
-    //   두고 초안이 풀리면 배달한다. 같은 이름으로 다시 예약한 글도 각자 기다린다.
+    //   두고 초안이 풀리면 배달한다. 같은 이름으로 다시 예약해도 다른 글은 각자 기다린다.
     //   fresh 원샷은 제외한다 — 회수 타이머가 미처분 항목을 기다리므로 만료 없는 항목이면 갓 띄운 좌석이 영영 회수되지 않는다.
     if job.at.is_some() && !job.fresh && job.every_minutes.filter(|m| *m > 0).is_none() {
         return Some(0);
@@ -2484,15 +2507,15 @@ fn enqueue_schedule_divert(
     cap: usize,
     ttl_secs: Option<u64>,
 ) -> Result<bool, String> {
-    // 원샷은 틱에서 (id, at)으로 이미 거른다. 큐의 발신 표시에는 예정 시각이 없어
-    // 같은 이름의 옛 글과 같은 회차인지 알 수 없으므로 다시 합치지 않는다.
-    if job.at.is_none() || job.every_minutes.is_some() {
-        let from = format!("{SCHEDULE_QUEUE_ORIGIN}:{}", job.id);
-        if let Some(s) = daemon.get_surface(sid) {
-            let q = s.pending_queue.lock().unwrap_or_else(|e| e.into_inner());
-            if q.iter().any(|e| e.from.as_deref() == Some(from.as_str())) {
-                return Ok(false);
-            }
+    // 큐에는 예정 시각이 없다. 원샷은 run-now까지 포함해 발신 표시와 본문이 모두 같을 때만 합친다.
+    let oneshot = job.at.is_some() && job.every_minutes.is_none();
+    let from = format!("{SCHEDULE_QUEUE_ORIGIN}:{}", job.id);
+    if let Some(s) = daemon.get_surface(sid) {
+        let q = s.pending_queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.iter()
+            .any(|e| e.from.as_deref() == Some(from.as_str()) && (!oneshot || e.text == text))
+        {
+            return Ok(false);
         }
     }
     enqueue_schedule_push(daemon, job, sid, text, role_guard, cap, ttl_secs).map(|_| true)
@@ -7152,13 +7175,19 @@ mod h2_schedule_hold_tests {
 
     // 단일 스레드에서 틱과 발화 사이를 고정한다. 아래 잡은 셸·타이머 없이 큐에서 끝난다.
     fn tick_and_drain(d: &Arc<Daemon>, pause_before_push: bool) {
-        let _update = cys::pack::EnvGuard::set(cys::update::buildinfo::ENV_STATE_DIR, state_dir(&d.socket_path));
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(async {
+        fire_and_drain(d, || {
             scheduler_tick(d);
             if pause_before_push {
                 d.set_paused(true);
             }
+        });
+    }
+
+    fn fire_and_drain(d: &Arc<Daemon>, start: impl FnOnce()) {
+        let _update = cys::pack::EnvGuard::set(cys::update::buildinfo::ENV_STATE_DIR, state_dir(&d.socket_path));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            start();
             for _ in 0..16 {
                 if rt.metrics().num_alive_tasks() == 0 {
                     return;
@@ -7225,7 +7254,93 @@ mod h2_schedule_hold_tests {
         });
     }
 
-    // 앞 판은 큐의 Frozen을 복구하지 않고, 발화 뒤에 원샷을 지워 복구분까지 지울 수 있다.
+    fn write_wake(id: &str, at: i64, text: &str) {
+        let j = json!({"id": id, "at": at, "action": "push", "to": "master", "text": text});
+        assert!(write_schedule_atomic(
+            &schedule_path(),
+            &json!({"jobs": [j]})
+        ));
+    }
+
+    // 원샷 중복 검사를 건너뛰면 수동 두 번과 정규 틱이 같은 글을 세 번 싣는다.
+    #[test]
+    fn cysr_1131_70_same_occurrence() {
+        fixture(|d, _| {
+            let master = waiting_master(d);
+            let at = Local::now().timestamp() - 5;
+            write_wake("same-70", at, "[wake] A");
+            for _ in 0..2 {
+                fire_and_drain(d, || run_now(d, "same-70").unwrap());
+            }
+            tick_and_drain(d, false);
+            assert!(load_jobs().is_empty());
+            assert_eq!(queue(&master.0).len(), 1);
+            let fired = events(d, "schedule.fired");
+            assert_eq!(fired.len(), 3);
+            for e in &fired[1..] {
+                let detail = e["payload"]["detail"].as_str().unwrap();
+                assert!(detail.starts_with("queued(dedup)"));
+            }
+            // 시각만 달라져도 같은 글은 하나, 글까지 다르면 둘이다.
+            write_wake("same-70", at + 1, "[wake] A");
+            tick_and_drain(d, false);
+            assert!(load_jobs().is_empty());
+            assert_eq!(queue(&master.0).len(), 1);
+            write_wake("same-70", at + 2, "[wake] B");
+            tick_and_drain(d, false);
+            let q = queue(&master.0);
+            assert_eq!(
+                q.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+                ["[wake] A", "[wake] B"]
+            );
+        });
+    }
+
+    // 수동 발화까지 복구하면 읽은 직후 사람이 지운 예약이 동결 때 다시 생긴다.
+    #[test]
+    fn cysr_1131_70_run_now_remove_pause() {
+        fixture(|d, _| {
+            let master = waiting_master(d);
+            let _mask = HKnobGuard::set(&[("CYS_MACHINE_INJECT_HOLD_AXES", "modal")]);
+            let at = Local::now().timestamp() + 60;
+            write_wake("manual-70", at, "[wake] A");
+            fire_and_drain(d, || {
+                run_now(d, "manual-70").unwrap();
+                remove_job_from_file("manual-70");
+                assert!(load_jobs().is_empty());
+                d.set_paused(true);
+            });
+            let errors = events(d, "schedule.error");
+            assert_eq!(errors[0]["payload"]["error"], SCHEDULE_FROZEN_ERR);
+            assert!(events(d, "schedule.oneshot_requeued").is_empty());
+            d.set_paused(false);
+            tick_and_drain(d, false);
+            assert!(load_jobs().is_empty());
+            assert!(queue(&master.0).is_empty());
+        });
+    }
+
+    fn assert_wake_delivered(d: &Arc<Daemon>, master: &Seat) {
+        let s = &master.0;
+        let q = queue(s);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].text, "[wake] A");
+        s.seat_cache.store(
+            crate::governance::SeatState::Occupied.as_u8(),
+            Ordering::Relaxed,
+        );
+        h_paint(s, H_IDLE_SCREEN);
+        *s.last_output.lock().unwrap() = std::time::Instant::now() - Duration::from_secs(10);
+        crate::governance::h_queue_tick(d);
+        crate::governance::h_queue_tick(d);
+        let delivered = events(d, "queue.delivered");
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0]["payload"]["queue_entry_id"], q[0].id);
+        assert_eq!(delivered[0]["payload"]["remaining"], 0);
+        assert!(queue(s).is_empty());
+    }
+
+    // 큐 길이만 보면 승인 창이 닫혀도 배달되지 않는 회귀를 놓친다.
     #[test]
     fn cysr_1131_70_pause() {
         fixture(|d, _| {
@@ -7243,12 +7358,58 @@ mod h2_schedule_hold_tests {
             tick_and_drain(d, false);
             tick_and_drain(d, false);
             assert!(load_jobs().is_empty());
-            let q = queue(&master.0);
-            assert_eq!(q.len(), 1);
-            assert_eq!(q[0].text, "[wake] A");
+            assert_wake_delivered(d, &master);
             let src = include_str!("schedule.rs");
             let once = src.split_once("if let Some(at) = job.at {").unwrap().1.split_once("let mut dates").unwrap().0;
             assert!(once.find("remove_job_from_file(").unwrap() < once.find("tokio::spawn(").unwrap());
+        });
+    }
+
+    // 삭제에 실패한 원본을 새 예약으로 보면 last_fired와 같은 시각에 영영 멈춘다.
+    #[test]
+    fn cysr_1131_70_pause_original() {
+        fixture(|d, _| {
+            let at = Local::now().timestamp() - 5;
+            let mut j = json!({"id": "original-70", "at": at, "action": "push", "to": "master", "text": "[wake] A", "extra": 42});
+            let wake = job(j.clone());
+            let path = schedule_path();
+            for (before, after) in [(at, at + 1), (at + 60, at + 60)] {
+                j["at"] = json!(before);
+                assert!(write_schedule_atomic(&path, &json!({"jobs": [j]})));
+                requeue_oneshot_after_frozen_at(d, &path, &wake);
+                let saved = parse_schedule(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                j["at"] = json!(after);
+                assert_eq!(saved["jobs"], json!([j]));
+            }
+        });
+    }
+
+    // 삭제와 상태 저장, 동결 복구가 함께 실패하면 메모리의 완료 기록이 재개 뒤 발화를 막는다.
+    #[test]
+    fn cysr_1131_70_pause_disk() {
+        fixture(|d, _| {
+            let master = waiting_master(d);
+            let _mask = HKnobGuard::set(&[("CYS_MACHINE_INJECT_HOLD_AXES", "modal")]);
+            let at = Local::now().timestamp() - 5;
+            write_wake("pause-disk-70", at, "[wake] A");
+            let tmp = state_path(d).with_extension("json.tmp");
+            std::fs::create_dir(&tmp).unwrap();
+            // 읽기는 되지만 삭제와 복구 모두 쓰기 잠금을 잡지 못한다.
+            let lock = ScheduleFileLock::acquire(&schedule_path()).unwrap();
+            tick_and_drain(d, true);
+            drop(lock);
+            std::fs::remove_dir(tmp).unwrap();
+            assert!(!state_path(d).exists());
+            assert_eq!(load_jobs()[0].at, Some(at));
+            let requeued = events(d, "schedule.oneshot_requeued");
+            assert_eq!(requeued[0]["payload"]["ok"], false);
+            assert!(queue(&master.0).is_empty());
+            d.set_paused(false);
+            tick_and_drain(d, false);
+            tick_and_drain(d, false);
+            assert!(load_jobs().is_empty());
+            assert_eq!(events(d, "schedule.fired").len(), 1);
+            assert_wake_delivered(d, &master);
         });
     }
 
@@ -7383,14 +7544,14 @@ mod h2_schedule_hold_tests {
         let lv = func("async fn launch_via_cli(");
         assert!(lv.find("if let Some(e) = launch_restore_defer_err(out.status.code()) {\n        return Err(e);").expect("95 구분 없음")
                 < lv.find("if !out.status.success()").unwrap(), "95 를 일반 실패로 접는다");
-        let fire = func("\nasync fn fire(");
+        let fire = func("\nasync fn fire_with_requeue(");
         let at = fire.find("if matches!(&result, Err(e) if e == SCHEDULE_RESTORE_DEFER_ERR) {").expect("fire 가 95 보류를 기록하지 않는다");
         let blk = &fire[at..at + fire[at..].find("\n    }").unwrap()];
         assert!(blk.contains("\"schedule.missed\"") && blk.contains("\"auto_restore_in_progress\""), "missed 기록이 아니다: {blk}");
         assert!(!blk.contains("requeue_oneshot"), "단순안은 되돌리지 않는다");
         assert_eq!(fire.matches("SCHEDULE_RESTORE_DEFER_ERR").count(), 1, "95 보류가 기록 블록 밖(되돌림 등)에서도 쓰인다");
-        assert!(fire.contains("if matches!(&result, Err(e) if e == SCHEDULE_FROZEN_ERR) {\n        requeue_oneshot_after_frozen(&daemon, &job);"),
-                "동결 되돌림 조건이 바뀌었다(단순안은 동결만 되돌린다)");
+        assert!(fire.contains("if consumed_oneshot && matches!(&result, Err(e) if e == SCHEDULE_FROZEN_ERR) {\n        requeue_oneshot_after_frozen(&daemon, &job);"),
+                "정규 틱이 소비한 원샷이 동결됐을 때만 되돌린다");
     }
 
     /// ★1.1.22 A: 데몬 묶음 목록 — 같은 묶음 자식(`Attached` 와 같은 꼴 · 셸이 `&` 로 뗀 손자 포함) = 있음 · 새 묶음(setsid 꼴) = 없음 · 자기 = 없음.

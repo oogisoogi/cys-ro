@@ -260,15 +260,19 @@ def r7(lab):
           '. "${0%/*}/_lib.sh" 2>/dev/null || :\n'
           'command -v cys_lane_redirect >/dev/null 2>&1 && cys_lane_redirect "$@"\n'
           'sh -c \'printf "latch=%s\\n" "${CYS_LANE_REDIRECTED:-unset}"\'\n'
+          'printf "lib=%s\\n" "$T_LIB"\n'
           'sh "$BASE_HOOKS/verify-reminder.sh"\n')
     write(lab.dept / "hooks/verify-reminder.sh", "#!/bin/sh\nprintf 'DEPT-VERIFY-RAN\\n'\n")
     marker = lab.dept / MARKER
     marker.unlink(missing_ok=True)
-    r = lab.run("serena-nudge.sh", extra={"BASE_HOOKS": str(lab.base / "hooks")})
-    check("R-7d 위임된 훅의 자손에 래치 없음·자손의 불일치 훅도 위임·표식 무생성",
-          r.returncode == 0 and "latch=unset" in r.stdout.splitlines()
-          and "DEPT-VERIFY-RAN" in r.stdout.splitlines() and not marker.exists(),
-          result(r) + " marker=%s" % marker.exists())
+    for pack in (lab.base, lab.dept):
+        lib = pack / "hooks/_lib.sh"
+        write(lib, read(lib).replace("\nCYS_LIB_SH_LOADED=1\n", "\nCYS_LIB_SH_LOADED=1\nT_LIB=%s\n" % pack.name, 1))
+    for ostype in ("darwin27", "msys"):  # msys = 같은 bash 안에서 읽는 길(bash 5.0 부터 · 그 앞은 자식)
+        r = lab.run("serena-nudge.sh", extra={"BASE_HOOKS": str(lab.base / "hooks"), "OSTYPE": ostype})
+        check("R-7d OSTYPE=%s 위임된 훅의 자손에 래치 없음·부서의 _lib.sh 를 씀·자손의 불일치 훅도 위임·표식 무생성" % ostype,
+              r.returncode == 0 and {"latch=unset", "lib=dept", "DEPT-VERIFY-RAN"} <= set(r.stdout.splitlines()) and not marker.exists(),
+              result(r) + " marker=%s" % marker.exists())
     evil = lab.root / "evil.sh"
     write(evil, "#!/bin/sh\nprintf EVIL-RAN\n")
     r = lab.run("grill-count.sh", pack=lab.base, extra={"CYS_LANE_REDIRECT": str(evil)})

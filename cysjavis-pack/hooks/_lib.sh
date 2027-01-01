@@ -1286,6 +1286,7 @@ cys_lane_redirect() {
   case "${OSTYPE:-}" in
     msys*|cygwin*)
       BASH_ARGV0="$_cys_lr_t"
+      unset CYS_LIB_SH_LOADED # 같은 bash 라 본부의 함수가 남아 있다 — 부서의 _lib.sh 를 다시 읽어 제 함수를 쓰고 위임 래치를 소비하게 한다
       if [ "$0" = "$_cys_lr_t" ]; then . "$_cys_lr_t" "$@"; else "${BASH:-/bin/sh}" "$_cys_lr_t" "$@"; fi
       exit $? ;;
   esac

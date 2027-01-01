@@ -52,8 +52,9 @@ fn fx(tag: &str) -> Fx {
 
 /// 좌석 1개(역할 · 팀 = 명시 묶음) + 그 좌석으로 해석되는 발신 pid.
 fn pane(fx: &Fx, role: &str, team: Option<&str>, pid: u32) -> Arc<Surface> {
-    let s = fx.daemon.create_surface(None, Some("sleep 30".into()), None, Some(role.into()), 24, 80).expect("create surface");
-    crate::governance::test_wait_seat_runs(&s, "sleep", &["30"]);
+    let (cmd, prog, args) = crate::governance::test_long_child(cfg!(windows));
+    let s = fx.daemon.create_surface(None, Some(cmd.into()), None, Some(role.into()), 24, 80).expect("create surface");
+    crate::governance::test_wait_seat_runs(&s, prog, args);
     fx.daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
     if let Some(t) = team {
         *s.group.lock().unwrap() = Some(Some(t.to_string()));

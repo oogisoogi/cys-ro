@@ -50,11 +50,13 @@ fn fx(tag: &str) -> Fx {
 }
 
 fn seat(fx: &Fx, agent: bool) -> Arc<Surface> {
-    let s = fx.daemon.create_surface(None, Some("sleep 30".into()), None, None, 24, 80).expect("create surface");
+    let (cmd, prog, args) = crate::governance::test_long_child(cfg!(windows));
+    let cmd = if agent { cmd } else { "sleep 30" };
+    let s = fx.daemon.create_surface(None, Some(cmd.into()), None, None, 24, 80).expect("create surface");
     fx.daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
     if agent {
         *s.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
-        crate::governance::test_wait_seat_runs(&s, "sleep", &["30"]);
+        crate::governance::test_wait_seat_runs(&s, prog, args);
         settle_past_vacant_guard(&s);
     }
     s

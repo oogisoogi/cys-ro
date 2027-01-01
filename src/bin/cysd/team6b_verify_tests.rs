@@ -43,8 +43,9 @@ fn fx(tag: &str) -> Fx {
 }
 /// role None 허용 · team None = 명시 묶음 없음(생성 폴더 = cwd).
 fn pane2(fx: &Fx, role: Option<&str>, team: Option<&str>, cwd: Option<String>, pid: u32) -> Arc<Surface> {
-    let s = fx.daemon.create_surface(cwd, Some("sleep 30".into()), None, role.map(str::to_string), 24, 80).expect("create surface");
-    crate::governance::test_wait_seat_runs(&s, "sleep", &["30"]);
+    let (cmd, prog, args) = crate::governance::test_long_child(cfg!(windows));
+    let s = fx.daemon.create_surface(cwd, Some(cmd.into()), None, role.map(str::to_string), 24, 80).expect("create surface");
+    crate::governance::test_wait_seat_runs(&s, prog, args);
     fx.daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
     if let Some(t) = team {
         *s.group.lock().unwrap() = Some(Some(t.to_string()));

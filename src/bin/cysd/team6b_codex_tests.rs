@@ -43,8 +43,9 @@ fn fx(tag: &str) -> Fx {
     Fx { daemon, dir, _g: g }
 }
 fn pane(fx: &Fx, role: &str, team: Option<&str>, pid: u32) -> Arc<Surface> {
-    let s = fx.daemon.create_surface(None, Some("sleep 30".into()), None, Some(role.into()), 24, 80).expect("create surface");
-    crate::governance::test_wait_seat_runs(&s, "sleep", &["30"]);
+    let (cmd, prog, args) = crate::governance::test_long_child(cfg!(windows));
+    let s = fx.daemon.create_surface(None, Some(cmd.into()), None, Some(role.into()), 24, 80).expect("create surface");
+    crate::governance::test_wait_seat_runs(&s, prog, args);
     fx.daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
     if let Some(t) = team {
         *s.group.lock().unwrap() = Some(Some(t.to_string()));

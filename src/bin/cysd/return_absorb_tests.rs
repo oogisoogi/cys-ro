@@ -63,13 +63,14 @@ fn fx(tag: &str) -> Fx {
 
 /// 좌석 1개 + 그 좌석으로 해석되는 synthetic 발신 pid(커널 peer pid 대역).
 fn pane(fx: &Fx, role: &str, pid: u32) -> Arc<Surface> {
+    let (cmd, prog, args) = crate::governance::test_long_child(cfg!(windows));
     let s = fx
         .daemon
-        .create_surface(None, Some("sleep 30".into()), None, Some(role.into()), 24, 80)
+        .create_surface(None, Some(cmd.into()), None, Some(role.into()), 24, 80)
         .expect("create surface");
     // ★w3-ci(1.1.8): 로그인 셸(`-lc`)이 프로파일을 도는 찰나는 뿌리 = 셸 · 자식 0 이라 빈 셸 가드(no_agent)가 먼저 답한다
-    //   (run 37362054744 · 느린 프로파일 격리 재현 = 같은 단언·같은 줄). 이 좌석은 「산 sleep 30」 모형이므로 명령이 뜰 때까지 기다린다.
-    crate::governance::test_wait_seat_runs(&s, "sleep", &["30"]);
+    //   (run 37362054744 · 느린 프로파일 격리 재현 = 같은 단언·같은 줄). 이 좌석은 「실행 중인 명령」 모형이므로 명령이 뜰 때까지 기다린다.
+    crate::governance::test_wait_seat_runs(&s, prog, args);
     fx.daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
     bind(fx, pid, s.id);
     s

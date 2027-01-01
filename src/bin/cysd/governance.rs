@@ -17881,6 +17881,36 @@ impl Drop for ReapEnvGuard {
     }
 }
 
+#[cfg(test)]
+fn test_seat_name_matches(argv0: &str, prog: &str, windows: bool) -> bool {
+    let path = argv0.trim_start_matches('-');
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if !windows {
+        return name == prog;
+    }
+    let stem = match name.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("exe") => stem,
+        _ => name,
+    };
+    stem.eq_ignore_ascii_case(prog)
+}
+
+/// PowerShell의 sleep은 자식이 없다. ping 출력은 시험이 그린 화면과 정적 시각을 건드리지 않게 버린다.
+#[cfg(test)]
+pub(crate) fn test_long_child(windows: bool) -> (&'static str, &'static str, &'static [&'static str]) {
+    if windows {
+        let cmd_shell = cys::env_compat("CYS_SHELL").is_some_and(|s| test_seat_name_matches(&s, "cmd", true));
+        let cmd = if cmd_shell {
+            "ping -n 31 127.0.0.1 > nul"
+        } else {
+            "ping -n 31 127.0.0.1 > $null"
+        };
+        (cmd, "ping", &["-n", "31", "127.0.0.1"])
+    } else {
+        ("sleep 30", "sleep", &["30"])
+    }
+}
+
 /// ★v115-ci-flake(시험 전용): 실 PTY 좌석에서 **명령 자체**(`prog args…`)가 뿌리 또는 자손으로 떠 있을 때까지
 /// 유계 대기한다. 「좌석 점유(자손 ≥1)」로 기다리면 로그인 셸(`-lc`)이 프로파일 단계에서 잠깐 띄우는 자식을
 /// 점유로 보고 일찍 빠져나갈 수 있다(추정 원인 — 로컬 재현 못 함) — 그 자식이 끝나면 좌석은 다시 빈 셸이고,
@@ -17903,10 +17933,8 @@ pub(crate) fn test_wait_seat_runs(s: &crate::state::Surface, prog: &str, args: &
         for pid in std::iter::once(s.pid).chain(descendant_pids(&sys, s.pid)) {
             let Some(p) = sys.process(Pid::from_u32(pid)) else { continue };
             let argv: Vec<String> = p.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect();
-            let hit = argv.first().is_some_and(|a0| {
-                let b = a0.trim_start_matches('-');
-                b.rsplit('/').next().unwrap_or(b) == prog
-            }) && argv.len() == args.len() + 1
+            let hit = argv.first().is_some_and(|a0| test_seat_name_matches(a0, prog, cfg!(windows)))
+                && argv.len() == args.len() + 1
                 && argv[1..].iter().zip(args).all(|(a, b)| a == b);
             if hit {
                 return;
@@ -17925,6 +17953,31 @@ pub(crate) fn test_wait_seat_runs(s: &crate::state::Surface, prog: &str, args: &
 
 #[cfg(test)]
 mod tests {
+    // 종전에는 역슬래시 경로와 대문자 확장자를 그대로 비교해 실제 ping 자식도 놓쳤다.
+    #[test]
+    fn cysr_1131_42_seat_program_names() {
+        use super::test_seat_name_matches as hit;
+        assert!(hit(r"C:\Windows\System32\PING.EXE", "ping", true));
+        assert!(hit("C:/Windows/System32/Ping.Exe", "ping", true));
+        assert!(!hit("ping.exe.bak", "ping", true));
+        assert!(!hit("powershell.exe", "ping", true));
+        assert!(hit("/bin/sleep", "sleep", false));
+        assert!(hit("-sleep", "sleep", false));
+        assert!(!hit("/bin/SLEEP", "sleep", false));
+    }
+
+    // 종전 명령은 PowerShell 안에서 끝나므로 기다리는 argv를 가진 프로세스가 없다.
+    #[test]
+    fn cysr_1131_42_long_child_argv() {
+        let (cmd, prog, args) = super::test_long_child(true);
+        assert_eq!(cmd.split_once(" > ").unwrap().0, "ping -n 31 127.0.0.1");
+        assert_eq!(prog, "ping");
+        assert_eq!(args, ["-n", "31", "127.0.0.1"]);
+        let (cmd, prog, args) = super::test_long_child(false);
+        assert_eq!((cmd, prog), ("sleep 30", "sleep"));
+        assert_eq!(args, ["30"]);
+    }
+
     #[test]
     fn c8pp_old_cleanup_cannot_change_a_new_reservation_or_its_marks() {
         let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -26327,11 +26380,7 @@ mod tests {
         hit
     }
 
-    fn qa_fixture_seat_sized(
-        tag: &str,
-        raw: &[u8],
-        rows: u16,
-    ) -> (Arc<Daemon>, Arc<crate::state::Surface>) {
+    fn qa_queued_seat(tag: &str, rows: u16) -> (Arc<Daemon>, Arc<crate::state::Surface>) {
         let daemon = drill_daemon(tag);
         let s = daemon
             .create_surface(None, Some("sleep 30".into()), None, None, rows, 120)
@@ -26340,6 +26389,17 @@ mod tests {
         *s.agent_meta.lock().unwrap() = Some(("claude".to_string(), "worker".to_string()));
         let e = daemon.next_queue_entry("[보고] 허락 창 배달 핀".into(), None, "test");
         s.pending_queue.lock().unwrap().push_back(e);
+        *s.last_human_input.lock().unwrap() = None;
+        s.pending_input_bytes.store(0, Ordering::Relaxed);
+        (daemon, s)
+    }
+
+    fn qa_fixture_seat_sized(
+        tag: &str,
+        raw: &[u8],
+        rows: u16,
+    ) -> (Arc<Daemon>, Arc<crate::state::Surface>) {
+        let (daemon, s) = qa_queued_seat(tag, rows);
         let alt = {
             let mut p = s.parser.lock().unwrap_or_else(|e| e.into_inner());
             p.process(raw);
@@ -26348,26 +26408,73 @@ mod tests {
         s.alt_screen.store(alt, Ordering::Relaxed);
         *s.last_output.lock().unwrap() =
             std::time::Instant::now() - std::time::Duration::from_secs(10);
-        *s.last_human_input.lock().unwrap() = None;
-        s.pending_input_bytes.store(0, Ordering::Relaxed);
         (daemon, s)
     }
 
-    /// 커서를 같은 행의 `❯ ` 뒤로 옮긴다 — 벤더가 선택 메뉴의 커서 선언 칸을 한 칸 옮기는 판을 흉내 낸다.
-    fn qa_move_cursor_after_marker(s: &Arc<crate::state::Surface>) {
-        let mut p = s.parser.lock().unwrap_or_else(|e| e.into_inner());
-        let (row, col) = p.screen().cursor_position();
-        let at = p.screen().contents_between(row, col, row, col + 1);
-        assert_eq!(
-            at, "❯",
-            "픽스처 전제 붕괴: 커서가 ❯ 칸 위가 아니다(측정값이 바뀌었다)"
-        );
-        p.process(format!("\x1b[{};{}H", row + 1, col + 3).as_bytes());
+    // ConPTY 기동 출력이 끼면 새 파서에 처음부터 그린다. 큐는 한 번만 채워 오배달을 숨기지 않는다.
+    fn qa_quiet_tick<T>(
+        daemon: &Arc<Daemon>,
+        s: &Arc<crate::state::Surface>,
+        raw: &[u8],
+        drift: bool,
+        mut observe: impl FnMut() -> T,
+    ) -> T {
+        let (marker, result) = crate::state::test_until_no_pty_output(s, "qa_tick", || {
+            let marker = {
+                let mut p = s.parser.lock().unwrap_or_else(|e| e.into_inner());
+                let (rows, cols) = p.screen().size();
+                *p = vt100::Parser::new(rows, cols, crate::state::SCROLLBACK_LINES);
+                p.process(raw);
+                s.alt_screen.store(p.screen().alternate_screen(), Ordering::Relaxed);
+                // 벤더가 선택 메뉴 커서를 ❯ 뒤로 옮기는 판을 흉내 낸다.
+                drift.then(|| {
+                    let (row, col) = p.screen().cursor_position();
+                    let at = p.screen().contents_between(row, col, row, col + 1);
+                    p.process(format!("\x1b[{};{}H", row + 1, col + 3).as_bytes());
+                    at
+                })
+            };
+            *s.last_output.lock().unwrap() =
+                std::time::Instant::now() - std::time::Duration::from_secs(10);
+            if !s.pending_queue.lock().unwrap().is_empty() {
+                qa_tick(daemon);
+            }
+            (marker, observe())
+        });
+        if let Some(at) = marker {
+            assert_eq!(at, "❯", "픽스처 전제 붕괴: 커서가 ❯ 칸 위가 아니다(측정값이 바뀌었다)");
+        }
+        result
     }
 
     fn qa_tick(daemon: &Arc<Daemon>) {
         let (mut depth, mut starve, mut stale) = (HashMap::new(), HashMap::new(), HashMap::new());
         deliver_queued(daemon, &mut depth, &mut starve, &mut stale);
+    }
+
+    // 한 번만 그리면 첫 관측에 끼어든 출력 뒤 허락 창과 정적 시각, 보류 사유가 복구되지 않는다.
+    #[test]
+    fn cysr_1131_42_qa_replays_interrupted_tick() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = wq_env("qa-replay");
+        let (daemon, s) = qa_queued_seat("qa-replay", 40);
+        let mut first = true;
+        let (quiet, why) = qa_quiet_tick(&daemon, &s, QA_PERMISSION_CLASSIC, true, || {
+            if first {
+                first = false;
+                s.parser.lock().unwrap().process(b"\x1b[2J\x1b[H");
+                *s.last_output.lock().unwrap() = std::time::Instant::now();
+                *s.queue_blocked.lock().unwrap() = None;
+                s.output_gen.fetch_add(2, Ordering::AcqRel);
+            }
+            let quiet = s.last_output.lock().unwrap().elapsed().as_secs();
+            (quiet, qa_blocked_reason(&s))
+        });
+        let queued = s.pending_queue.lock().unwrap().len();
+        let _ = close_surface(&daemon, s.id, CloseCause::OwnerClose);
+        assert!(quiet >= 10);
+        assert!(why.starts_with("approval_pending"), "{why}");
+        assert_eq!(queued, 1);
     }
 
     // ─────────── ★cysr-1110-winqueue(2026-10-21): fullscreen(`/tui fullscreen`) 좌석 × 큐 배달 핀(wq_*) ───────────
@@ -26716,9 +26823,10 @@ mod tests {
             ("CYS_PACK_DIR", pack.to_str().unwrap()),
             ("CYS_QUEUE_STARVE_ALERT_SECS", "0"),
         ]);
-        let (daemon, s) = qa_fixture_seat("qa-trust", QA_FOLDER_TRUST);
-        qa_move_cursor_after_marker(&s); // 커서 우연(❯ 칸 위)을 빼고 승인 축만 잰다
-        qa_tick(&daemon);
+        let (daemon, s) = qa_queued_seat("qa-trust", 40);
+        let r = qa_quiet_tick(&daemon, &s, QA_FOLDER_TRUST, true, || {
+            super::force_deliver_entry(&daemon, &s, None, false)
+        });
         assert_eq!(
             s.pending_queue.lock().unwrap().len(),
             1,
@@ -26729,7 +26837,6 @@ mod tests {
             "{}",
             qa_blocked_reason(&s)
         );
-        let r = super::force_deliver_entry(&daemon, &s, None, false);
         assert!(matches!(r, Err(super::ForceDeliverDenied::ApprovalPending)));
     }
 
@@ -26750,9 +26857,10 @@ mod tests {
             ("CYS_PACK_DIR", pack.to_str().unwrap()),
             ("CYS_QUEUE_STARVE_ALERT_SECS", "0"),
         ]);
-        let (daemon, s) = qa_fixture_seat("qa-trust-old", QA_FOLDER_TRUST);
-        qa_move_cursor_after_marker(&s); // 커서 우연(❯ 칸 위)을 빼고 승인 축만 잰다
-        qa_tick(&daemon);
+        let (daemon, s) = qa_queued_seat("qa-trust-old", 40);
+        let r = qa_quiet_tick(&daemon, &s, QA_FOLDER_TRUST, true, || {
+            super::force_deliver_entry(&daemon, &s, None, false)
+        });
         assert_eq!(
             s.pending_queue.lock().unwrap().len(),
             1,
@@ -26763,7 +26871,6 @@ mod tests {
             "{}",
             qa_blocked_reason(&s)
         );
-        let r = super::force_deliver_entry(&daemon, &s, None, false);
         assert!(matches!(r, Err(super::ForceDeliverDenied::ApprovalPending)));
     }
 
@@ -26954,10 +27061,11 @@ mod tests {
         );
         assert!(gate_envelope(&disk, &embed, "codex").is_none());
         // ⑵ 차단 축: 2.1.280 신뢰 창을 띄운 claude-fable 좌석 — 큐 보류 · 강제 거부.
-        let (daemon, s) = qa_fixture_seat("qa-fable", QA_FOLDER_TRUST);
+        let (daemon, s) = qa_queued_seat("qa-fable", 40);
         *s.agent_meta.lock().unwrap() = Some(("claude-fable".to_string(), "worker".to_string()));
-        qa_move_cursor_after_marker(&s);
-        qa_tick(&daemon);
+        let r = qa_quiet_tick(&daemon, &s, QA_FOLDER_TRUST, true, || {
+            super::force_deliver_entry(&daemon, &s, None, false)
+        });
         assert_eq!(
             s.pending_queue.lock().unwrap().len(),
             1,
@@ -26968,7 +27076,6 @@ mod tests {
             "{}",
             qa_blocked_reason(&s)
         );
-        let r = super::force_deliver_entry(&daemon, &s, None, false);
         assert!(matches!(r, Err(super::ForceDeliverDenied::ApprovalPending)));
     }
 
@@ -27250,12 +27357,14 @@ mod tests {
             ("CYS_PACK_DIR", pack.to_str().unwrap()),
             ("CYS_QUEUE_STARVE_ALERT_SECS", "0"),
         ]);
-        let (daemon, s) = qa_fixture_seat("qa-classic", QA_PERMISSION_CLASSIC);
+        let (daemon, s) = qa_queued_seat("qa-classic", 40);
+        let alt = qa_quiet_tick(&daemon, &s, QA_PERMISSION_CLASSIC, false, || {
+            s.alt_screen.load(Ordering::Relaxed)
+        });
         assert!(
-            !s.alt_screen.load(Ordering::Relaxed),
+            !alt,
             "classic 픽스처가 대체화면이다"
         );
-        qa_tick(&daemon);
         assert_eq!(
             s.pending_queue.lock().unwrap().len(),
             1,
@@ -27298,12 +27407,14 @@ mod tests {
             ("CYS_PACK_DIR", pack.to_str().unwrap()),
             ("CYS_QUEUE_STARVE_ALERT_SECS", "0"),
         ]);
-        let (daemon, s) = qa_fixture_seat("qa-full", QA_PERMISSION_FULLSCREEN);
+        let (daemon, s) = qa_queued_seat("qa-full", 40);
+        let alt = qa_quiet_tick(&daemon, &s, QA_PERMISSION_FULLSCREEN, false, || {
+            s.alt_screen.load(Ordering::Relaxed)
+        });
         assert!(
-            s.alt_screen.load(Ordering::Relaxed),
+            alt,
             "fullscreen 픽스처가 대체화면이 아니다"
         );
-        qa_tick(&daemon);
         assert_eq!(
             s.pending_queue.lock().unwrap().len(),
             1,
@@ -27327,9 +27438,8 @@ mod tests {
             ("CYS_PACK_DIR", pack.to_str().unwrap()),
             ("CYS_QUEUE_STARVE_ALERT_SECS", "0"),
         ]);
-        let (daemon, s) = qa_fixture_seat("qa-drift", QA_PERMISSION_CLASSIC);
-        qa_move_cursor_after_marker(&s);
-        qa_tick(&daemon);
+        let (daemon, s) = qa_queued_seat("qa-drift", 40);
+        qa_quiet_tick(&daemon, &s, QA_PERMISSION_CLASSIC, true, || ());
         assert_eq!(
             s.pending_queue.lock().unwrap().len(),
             1,
@@ -27348,13 +27458,14 @@ mod tests {
             ("CYS_PACK_DIR", pack.to_str().unwrap()),
             ("CYS_QUEUE_STARVE_ALERT_SECS", "0"),
         ]);
-        let (daemon, s) = qa_fixture_seat_sized("qa-short", QA_PERMISSION_10ROWS, 10);
+        let (daemon, s) = qa_queued_seat("qa-short", 10);
+        let has_rule = qa_quiet_tick(&daemon, &s, QA_PERMISSION_10ROWS, true, || {
+            screen_rows_have_rule(&s)
+        });
         assert!(
-            !screen_rows_have_rule(&s),
+            !has_rule,
             "픽스처 전제 붕괴: 10행 허락 창 화면에 가로줄이 남아 있다"
         );
-        qa_move_cursor_after_marker(&s);
-        qa_tick(&daemon);
         assert_eq!(
             s.pending_queue.lock().unwrap().len(),
             1,
@@ -27393,20 +27504,16 @@ mod tests {
             ("CYS_PACK_DIR", pack.to_str().unwrap()),
             ("CYS_QUEUE_STARVE_ALERT_SECS", "0"),
         ]);
-        let (daemon, s) = qa_fixture_seat("qa-prose", b"");
-        {
-            let rule = "─".repeat(120);
-            let mut p = s.parser.lock().unwrap_or_else(|e| e.into_inner());
-            p.process(
-                format!(
-                    "\x1b[H\x1b[2J{rule}\r\n⏺ 리팩터 계획을 세웠습니다. Do you want to proceed with the refactor?\r\n\r\n\
-                     {rule}\r\n❯ \r\n{rule}\r\n  ⏸ manual mode on · ? for shortcuts\x1b[5;3H"
-                )
-                .as_bytes(),
-            );
-            assert_eq!(p.screen().cursor_position(), (4, 2), "픽스처 커서 위치");
-        }
-        qa_tick(&daemon);
+        let (daemon, s) = qa_queued_seat("qa-prose", 40);
+        let rule = "─".repeat(120);
+        let raw = format!(
+            "\x1b[H\x1b[2J{rule}\r\n⏺ 리팩터 계획을 세웠습니다. Do you want to proceed with the refactor?\r\n\r\n\
+             {rule}\r\n❯ \r\n{rule}\r\n  ⏸ manual mode on · ? for shortcuts\x1b[5;3H"
+        );
+        let cursor = qa_quiet_tick(&daemon, &s, raw.as_bytes(), false, || {
+            s.parser.lock().unwrap_or_else(|e| e.into_inner()).screen().cursor_position()
+        });
+        assert_eq!(cursor, (4, 2), "픽스처 커서 위치");
         assert!(
             s.pending_queue.lock().unwrap().is_empty(),
             "본문 속 질문 문장 때문에 입력창이 열린 좌석이 막혔다(교착): {}",

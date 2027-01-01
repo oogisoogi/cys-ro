@@ -20591,12 +20591,13 @@ mod tests {
     fn d12_machine_never_appends_submits_or_clears_a_human_draft() {
         let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (daemon, dir) = daemon_with_acl("d12-draft", r#"{ "default": "allow", "rules": [] }"#);
+        let (cmd, prog, args) = crate::governance::test_long_child(cfg!(windows));
         let target = daemon
-            .create_surface(None, Some("sleep 30".into()), None, Some("master".into()), 24, 80)
+            .create_surface(None, Some(cmd.into()), None, Some("master".into()), 24, 80)
             .expect("create target");
         daemon.surfaces.lock().unwrap().insert(target.id, target.clone());
         *target.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
-        crate::governance::test_wait_seat_runs(&target, "sleep", &["30"]); // ★실행 전 셸 = 빈 좌석 경합 차단
+        crate::governance::test_wait_seat_runs(&target, prog, args); // ★실행 전 셸 = 빈 좌석 경합 차단
         // GUI(Tauri)는 어떤 pane 의 자손도 아니다 — 호출자 미귀속(적대 R1 F1: 사람 축은 미귀속 호출자만 믿는다).
         let gui_pid = 999_420_u32;
         let worker = daemon
@@ -20688,12 +20689,13 @@ mod tests {
     fn d12_screen_occupied_blocks_text_when_counter_is_zero() {
         let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (daemon, dir) = daemon_with_acl("d12-screen", r#"{ "default": "allow", "rules": [] }"#);
+        let (cmd, prog, args) = crate::governance::test_long_child(cfg!(windows));
         let target = daemon
-            .create_surface(None, Some("sleep 30".into()), None, Some("worker-8".into()), 24, 80)
+            .create_surface(None, Some(cmd.into()), None, Some("worker-8".into()), 24, 80)
             .expect("create target");
         daemon.surfaces.lock().unwrap().insert(target.id, target.clone());
         *target.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
-        crate::governance::test_wait_seat_runs(&target, "sleep", &["30"]); // ★실행 전 셸 = 빈 좌석 경합 차단
+        crate::governance::test_wait_seat_runs(&target, prog, args); // ★실행 전 셸 = 빈 좌석 경합 차단
         let pid = 999_440_u32;
         bind_caller(&daemon, pid, target.id);
         target.parser.lock().unwrap().process("\r\x1b[2K❯ 재기동 전 초안".as_bytes());
@@ -20720,12 +20722,13 @@ mod tests {
         let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (daemon, dir) = daemon_with_acl("u16-refuse", r#"{ "default": "allow", "rules": [] }"#);
         let seat = |raw: &[u8]| {
+            let (cmd, prog, args) = crate::governance::test_long_child(cfg!(windows));
             let s = daemon
-                .create_surface(None, Some("sleep 30".into()), None, Some("master".into()), 40, 120)
+                .create_surface(None, Some(cmd.into()), None, Some("master".into()), 40, 120)
                 .expect("create surface");
             daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
             *s.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
-            crate::governance::test_wait_seat_runs(&s, "sleep", &["30"]); // ★실행 전 셸 = 빈 좌석 경합 차단
+            crate::governance::test_wait_seat_runs(&s, prog, args); // ★실행 전 셸 = 빈 좌석 경합 차단
             let alt = {
                 let mut p = s.parser.lock().unwrap_or_else(|e| e.into_inner());
                 p.process(raw);
@@ -20862,12 +20865,13 @@ mod tests {
     }
 
     fn v7_pane(daemon: &Arc<Daemon>, role: &str, pid: u32) -> Arc<crate::state::Surface> {
+        let (cmd, prog, args) = crate::governance::test_long_child(cfg!(windows));
         let s = daemon
-            .create_surface(None, Some("sleep 30".into()), None, Some(role.into()), 24, 80)
+            .create_surface(None, Some(cmd.into()), None, Some(role.into()), 24, 80)
             .expect("create surface");
         // ★w3-ci(1.1.8): 로그인 셸(`-lc`)이 프로파일을 도는 찰나는 뿌리 = 셸 · 자식 0 이라 빈 셸 가드(no_agent)가 먼저 답한다
-        //   (run 37362054744 · 느린 프로파일 격리 재현 = 같은 단언·같은 줄). 이 좌석은 「산 sleep 30」 모형이므로 명령이 뜰 때까지 기다린다.
-        crate::governance::test_wait_seat_runs(&s, "sleep", &["30"]);
+        //   (run 37362054744 · 느린 프로파일 격리 재현 = 같은 단언·같은 줄). 이 좌석은 「실행 중인 명령」 모형이므로 명령이 뜰 때까지 기다린다.
+        crate::governance::test_wait_seat_runs(&s, prog, args);
         daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
         bind_caller(daemon, pid, s.id);
         s
@@ -26593,8 +26597,9 @@ mod tests {
         let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (daemon, dir) =
             daemon_with_acl("clearfirst-gate", r#"{"default":"allow","rules":[]}"#);
+        let (cmd, prog, args) = crate::governance::test_long_child(cfg!(windows));
         let s = daemon
-            .create_surface(None, Some("sleep 30".into()), None, None, 24, 80)
+            .create_surface(None, Some(cmd.into()), None, None, 24, 80)
             .expect("create surface");
         daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
         let caller = 990_100_u32;
@@ -26619,13 +26624,13 @@ mod tests {
             .agent_meta
             .lock()
             .unwrap() = Some(("claude".into(), "claude".into()));
-        // ★v115-restore(게이트 정리): v114 빈 셸 가드(agent_seat_vacant_now)는 로그인 셸이 `sleep` 을 띄우기 전
+        // ★v115-restore(게이트 정리): v114 빈 셸 가드(agent_seat_vacant_now)는 로그인 셸이 명령을 띄우기 전
         //   찰나를 빈 좌석으로 본다 — 이 시험이 재려는 것은 clear_first 게이트이므로 좌석이 점유될 때까지 기다린다
         //   (종전 = 타이밍 플레이크 · 여기서 난 패닉이 ACL_ENV_LOCK 을 오염시켜 18건 연쇄 적색).
-        //   ★v115-ci-flake: 「점유」가 아니라 `sleep 30` 자체가 뜰 때까지 기다린다 — 셸 프로파일 단계의
+        //   ★v115-ci-flake: 「점유」가 아니라 지정한 명령 자체가 뜰 때까지 기다린다 — 셸 프로파일 단계의
         //   찰나 자식을 점유로 보고 빠져나간 뒤 빈 좌석으로 거부되던 CI 적색(run 35689538512 재실행)의 수리.
-        crate::governance::test_wait_seat_runs(&s, "sleep", &["30"]);
-        assert!(!crate::governance::agent_seat_vacant_now(&s), "`sleep 30` 이 떠 있는데 빈 좌석 판정");
+        crate::governance::test_wait_seat_runs(&s, prog, args);
+        assert!(!crate::governance::agent_seat_vacant_now(&s), "{cmd} 실행 중인데 빈 좌석 판정");
         let req = Request {
             id: json!(2),
             method: "surface.send_text".into(),
@@ -33088,14 +33093,13 @@ mod tests {
     fn s5_1116_human_input_seq_paired_and_restored_on_refusal() {
         let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (daemon, dir) = daemon_with_acl("s5-1116-seq", r#"{"default":"allow","rules":[]}"#);
-        let s = daemon.create_surface(None, Some("sleep 30".into()), None, None, 24, 80).expect("create surface");
+        let (cmd, prog, args) = crate::governance::test_long_child(cfg!(windows));
+        let s = daemon.create_surface(None, Some(cmd.into()), None, None, 24, 80).expect("create surface");
         daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
         // (TICKET=cysr-1116-maccysd2-1121) ⑤a 는 이 좌석이 빈 셸이 **아니어야** 초안 게이트까지 간다 — 로그인 셸(`-lc`)이 프로파일을
-        //   도는 동안은 뿌리 = 셸 · 자손 0 이라 빈 셸(no_agent)로 판정된다(C7 CI 런 44827971946 · 시험 전체 76ms). `sleep 30` 이
-        //   뿌리(zsh exec) 또는 자손(bash fork)으로 뜰 때까지 기다린다(⑤b 와 같은 도우미 · 윈도 = 종전 그대로 — PowerShell 의 sleep 은 프로세스가 아니다).
-        if cfg!(unix) {
-            crate::governance::test_wait_seat_runs(&s, "sleep", &["30"]);
-        }
+        //   도는 동안은 뿌리 = 셸 · 자손 0 이라 빈 셸(no_agent)로 판정된다(C7 CI 런 44827971946 · 시험 전체 76ms).
+        //   명령이 뿌리 또는 자손으로 뜰 때까지 기다린다.
+        crate::governance::test_wait_seat_runs(&s, prog, args);
         let caller = 990_330_u32;
         bind_caller(&daemon, caller, s.id);
         let send = |n: u64, p: Value| {
@@ -33140,11 +33144,16 @@ mod tests {
         assert_eq!(r["error"]["code"], json!("typing_guard"), "전제: 초안 게이트 거부 {r}");
         assert_eq!(s.human_input_seq.load(Ordering::SeqCst), 3, "쓰기 0 초안 게이트 거부가 찍기를 남겼다");
         // ⑤b 새 등록 좌석(입력줄 빈칸)에 원자 제출 성공 → 찍기 유지(가드 commit) · 응답 표지 = 그 좌석 행 표지
-        //   (뿌리 셸 아래 자손이 돌아야 빈 셸 가드에 안 걸린다 — 셸이 sleep 을 기다리는 꼴)
-        let s2 = daemon.create_surface(None, Some("/bin/sh -c 'sleep 31; :'".into()), None, None, 24, 80).expect("create surface 2");
+        //   (뿌리 셸 아래 자손이 돌아야 빈 셸 가드에 안 걸린다 — 셸이 자식을 기다리는 꼴)
+        let (cmd, prog, args) = if cfg!(windows) {
+            (cmd, prog, args)
+        } else {
+            ("/bin/sh -c 'sleep 31; :'", "sleep", &["31"][..])
+        };
+        let s2 = daemon.create_surface(None, Some(cmd.into()), None, None, 24, 80).expect("create surface 2");
         daemon.surfaces.lock().unwrap().insert(s2.id, s2.clone());
         *s2.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
-        crate::governance::test_wait_seat_runs(&s2, "sleep", &["31"]);
+        crate::governance::test_wait_seat_runs(&s2, prog, args);
         let r = send(5, atomic(s2.id));
         assert_eq!(r["result"]["sent"], json!(true), "전제: 원자 제출 성공 {r}");
         assert_eq!(r["result"]["human_input_stamp"], label(1), "{r}");
@@ -36594,14 +36603,15 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         crate::delivery::tests::isolate_state_dir_for_thread("c-ceo");
         let daemon = Daemon::new(dir.join("cysd.sock"));
+        let (cmd, prog, args) = crate::governance::test_long_child(cfg!(windows));
         let ceo = daemon
-            .create_surface(None, Some("sleep 30".into()), None, Some("ceo".into()), 24, 80)
+            .create_surface(None, Some(cmd.into()), None, Some("ceo".into()), 24, 80)
             .expect("ceo surface");
         *ceo.agent_meta.lock().unwrap() = Some(("claude".into(), "/bin/claude".into()));
         ceo.seat_cache.store(1, Ordering::Relaxed);
         // ★w3-ci(1.1.8): 로그인 셸(`-lc`)이 프로파일을 도는 찰나는 뿌리 = 셸 · 자식 0 이라 빈 셸 가드(no_agent)가 먼저 답한다
-        //   (run 37362054744 · 느린 프로파일 격리 재현 = 같은 단언·같은 줄). 이 좌석은 「산 sleep 30」 모형이므로 명령이 뜰 때까지 기다린다.
-        crate::governance::test_wait_seat_runs(&ceo, "sleep", &["30"]);
+        //   (run 37362054744 · 느린 프로파일 격리 재현 = 같은 단언·같은 줄). 이 좌석은 「실행 중인 명령」 모형이므로 명령이 뜰 때까지 기다린다.
+        crate::governance::test_wait_seat_runs(&ceo, prog, args);
         daemon.surfaces.lock().unwrap().insert(ceo.id, ceo.clone());
         daemon.roles.lock().unwrap().insert("ceo".into(), ceo.id);
         let item = crate::state::FeedItem {
@@ -36982,14 +36992,15 @@ mod tests {
         let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (daemon, dir) = daemon_auto("w3-deliver", true);
         // CEO 좌석: 살아있는 에이전트 pane + 점유 좌석.
+        let (cmd, prog, args) = crate::governance::test_long_child(cfg!(windows));
         let ceo = daemon
-            .create_surface(None, Some("sleep 30".into()), None, Some("ceo".into()), 24, 80)
+            .create_surface(None, Some(cmd.into()), None, Some("ceo".into()), 24, 80)
             .expect("ceo surface");
         *ceo.agent_meta.lock().unwrap() = Some(("claude".into(), "/bin/claude".into()));
         ceo.seat_cache.store(1, Ordering::Relaxed); // Occupied
         // ★v115-ci-flake: CEO 경로는 주입 직전 즉시 프로브(agent_seat_vacant_now)를 탄다 — 셸 초기화 찰나면
         //   빈 좌석으로 판정된다. 「점유 좌석」 전제가 참이 되도록 명령 자체가 뜰 때까지 기다린다.
-        crate::governance::test_wait_seat_runs(&ceo, "sleep", &["30"]);
+        crate::governance::test_wait_seat_runs(&ceo, prog, args);
         daemon.surfaces.lock().unwrap().insert(ceo.id, ceo.clone());
         daemon.roles.lock().unwrap().insert("ceo".into(), ceo.id);
 
@@ -37155,14 +37166,15 @@ mod tests {
         let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (daemon, dir) = daemon_auto("w4-cycle", true);
         // CEO 좌석 점유 — auto 로 새면 실제 배달(feed.auto_routed)이 일어나는 환경을 구성한다.
+        let (cmd, prog, args) = crate::governance::test_long_child(cfg!(windows));
         let ceo = daemon
-            .create_surface(None, Some("sleep 30".into()), None, Some("ceo".into()), 24, 80)
+            .create_surface(None, Some(cmd.into()), None, Some("ceo".into()), 24, 80)
             .expect("ceo surface");
         *ceo.agent_meta.lock().unwrap() = Some(("claude".into(), "/bin/claude".into()));
         ceo.seat_cache.store(1, Ordering::Relaxed); // Occupied
         // ★v115-ci-flake: CEO 경로는 주입 직전 즉시 프로브(agent_seat_vacant_now)를 탄다 — 셸 초기화 찰나면
         //   빈 좌석으로 판정된다. 「점유 좌석」 전제가 참이 되도록 명령 자체가 뜰 때까지 기다린다.
-        crate::governance::test_wait_seat_runs(&ceo, "sleep", &["30"]);
+        crate::governance::test_wait_seat_runs(&ceo, prog, args);
         daemon.surfaces.lock().unwrap().insert(ceo.id, ceo.clone());
         daemon.roles.lock().unwrap().insert("ceo".into(), ceo.id);
         // 발행자 pane 귀속 — 무명 제외 게이트(결함7-e)가 아니라 risk 판정이 차단자임을 증명.

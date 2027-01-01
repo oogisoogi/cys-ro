@@ -129,8 +129,9 @@ fn param_f64(params: &Value, key: &str) -> Option<f64> {
 
 /// ★1.1.33 좌석마다 본 대화의 계통 깊이(열쇠 = 좌석 pid · 만든 때). 계통은 `powershell -Command "claude …"` · `cmd /c claude.cmd` 같은
 /// 껍데기도 세므로 본 대화가 늘 2 인 좌석이 있다 — 「2 이상 = 보조」 로 못 가르고, 좌석이 받아들인 깊이와 견준다.
-fn seat_depths() -> &'static std::sync::Mutex<std::collections::HashMap<(u32, u64), usize>> {
-    static DEPTHS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(u32, u64), usize>>> = std::sync::OnceLock::new();
+/// 값 = (깊이 · 0 은 아직 모름, 제 보고에서 못 읽은 횟수).
+fn seat_depths() -> &'static std::sync::Mutex<std::collections::HashMap<(u32, u64), (usize, u8)>> {
+    static DEPTHS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(u32, u64), (usize, u8)>>> = std::sync::OnceLock::new();
     DEPTHS.get_or_init(Default::default)
 }
 
@@ -138,9 +139,11 @@ fn seat_depth_key(s: &crate::state::Surface) -> (u32, u64) {
     (s.pid, s.created_at.to_bits())
 }
 
-/// 좌석의 대화보다 깊은 발신 = 좌석 안에서 띄운 보조 claude. 기준을 아직 모르면 1. 못 읽음 · 0(좌석의 claude 도 못 봄)은 보조가 아니다(앞과 같음).
+/// 좌석의 대화보다 깊은 발신 = 좌석 안에서 띄운 보조 claude. 기준을 모르거나 사슬을 못 읽으면 보조가 아니다(앞과 같음) — 기준을 1 로 어림하면
+/// 데몬만 다시 뜬 껍데기 좌석의 본 대화를 버리고, 그 뒤로 배울 길도 막힌다.
 fn is_seat_helper(s: &crate::state::Surface, lineage: Option<(usize, bool)>) -> bool {
-    lineage.is_some_and(|(d, _)| d > seat_depths().lock().unwrap().get(&seat_depth_key(s)).copied().unwrap_or(1))
+    let base = seat_depths().lock().unwrap().get(&seat_depth_key(s)).map_or(0, |v| v.0);
+    base > 0 && lineage.is_some_and(|(d, _)| d > base)
 }
 
 /// statusline 보고(usage.report)의 rate 배열 파싱 — `[{label, used_pct, resets_at?}]`.
@@ -13360,7 +13363,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             let helper = prev_registered.is_some() && is_seat_helper(&surface, seen);
             if !helper {
                 if let Some((d, _)) = seen.filter(|(d, _)| *d > 0) {
-                    seat_depths().lock().unwrap().insert(seat_depth_key(&surface), d);
+                    seat_depths().lock().unwrap().insert(seat_depth_key(&surface), (d, 0));
                 }
                 hand_over(false);
                 *surface.registered_transcript.lock().unwrap() = Some(path.clone());
@@ -13591,17 +13594,18 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 };
             }
             // ★1.1.33 보조 claude 의 상태줄은 계정 한도(위)까지만 쓰고 좌석의 수치 · 제목 · 60% 임계는 안 바꾼다. 계통 판독은 비싸서
-            //   등록된 대화와 다른 보고에만 한다. 같은 보고인데 기준을 모르면(데몬만 다시 뜬 좌석 등) 한 번 읽어 배운다.
+            //   등록된 대화와 다른 보고에만 한다. 같은 보고인데 기준을 모르면(데몬만 다시 뜬 좌석 등) 읽어 배운다.
             if caller_sid == Some(sid) && cys::is_claude_agent(&agent) && crate::usage::clear_repin_enabled() {
                 let registered = surface.registered_transcript.lock().unwrap().clone();
                 let own = registered.as_deref() == param_str(&params, "session_file").as_deref();
                 let key = seat_depth_key(&surface);
-                if registered.is_some() && (!own || !seat_depths().lock().unwrap().contains_key(&key)) {
-                    let bin = surface.agent_meta.lock().unwrap().as_ref().map(|(_, b)| b.rsplit(['/', '\\']).next().unwrap_or(b).to_string());
-                    let seen = caller_pid.zip(bin).and_then(|(cp, bin)| crate::usage::clear_lineage(surface.pid, cp, &bin));
+                let (base, misses) = seat_depths().lock().unwrap().get(&key).copied().unwrap_or_default();
+                let bin = surface.agent_meta.lock().unwrap().as_ref().map(|(_, b)| b.rsplit(['/', '\\']).next().unwrap_or(b).to_string());
+                // 늘 못 읽는 곳(윈도우의 끊긴 사슬 등)이 보고마다 값을 치르지 않게 다섯 번까지만 배워 본다.
+                if let Some((cp, bin)) = caller_pid.zip(bin).filter(|_| registered.is_some() && (!own || (base == 0 && misses < 5))) {
+                    let seen = crate::usage::clear_lineage(surface.pid, cp, &bin);
                     if own {
-                        // 못 읽는 곳(윈도우의 끊긴 사슬 등)은 보고마다 다시 읽지 않게 「견주지 않음」 으로 적는다.
-                        seat_depths().lock().unwrap().insert(key, seen.map_or(usize::MAX, |(d, _)| d.max(1)));
+                        seat_depths().lock().unwrap().insert(key, seen.filter(|v| v.0 > 0).map_or((0, misses + 1), |v| (v.0, 0)));
                     } else if is_seat_helper(&surface, seen) {
                         return Reply::Single(ok_response(&id, json!({"surface_id": sid, "skipped": "helper"})));
                     }
@@ -29632,6 +29636,7 @@ mod tests {
         let daemon = isolated_daemon();
         let own = r3_1_seat(&daemon, "worker-1", R3_A, 994_341);
         let mut rx = daemon.bus.subscribe();
+        usage_report(&daemon, own, json!({"session_file": r3_1_path(R3_A), "ctx_pct": 10}), Some(994_341)); // 좌석의 깊이를 배우는 자리
         crate::usage::clear_lineage_seam::set(Some(Some(2)));
         let _ = usage_register_src(&daemon, own, &r3_1_path(R3_N), Some("startup"), Some(994_341));
         assert_eq!(
@@ -29730,6 +29735,30 @@ mod tests {
             crate::usage::clear_lineage_seam::set(Some(Some(4)));
             assert!(!register(R3_N) && !report(R3_N), "{first_unread}: 더 깊은 보조를 못 갈랐다");
         }
+    }
+
+    /// 데몬만 다시 떠서 등록은 있는데 깊이를 모르는 껍데기 좌석 — 첫 보고보다 새 대화가 먼저 와도 본 대화를 버리지 않는다.
+    /// 첫 보고에서 사슬을 못 읽었어도 다음 보고에서 배운다.
+    #[test]
+    fn cysr_1133_unknown_base_never_drops_the_seat() {
+        let daemon = isolated_daemon();
+        let sid = r3_1_seat(&daemon, "worker-1", R3_A, 994_366);
+        let s = daemon.get_surface(sid).unwrap();
+        crate::usage::clear_lineage_seam::set(Some(Some(2)));
+        usage_register(&daemon, sid, &r3_1_path(R3_B), Some(994_366));
+        assert_eq!(*s.registered_transcript.lock().unwrap(), Some(r3_1_path(R3_B)), "본 대화의 등록을 보조로 몰았다");
+        usage_report(&daemon, sid, json!({"session_file": r3_1_path(R3_B), "ctx_pct": 35}), Some(994_366));
+        assert_eq!(s.observed_usage.lock().unwrap().as_ref().unwrap().ctx_pct, Some(35));
+
+        let sid = r3_1_seat(&daemon, "worker-2", R3_A, 994_367);
+        let s = daemon.get_surface(sid).unwrap();
+        for seen in [None, Some(1)] {
+            crate::usage::clear_lineage_seam::set(Some(seen));
+            usage_report(&daemon, sid, json!({"session_file": r3_1_path(R3_A), "ctx_pct": 35}), Some(994_367));
+        }
+        crate::usage::clear_lineage_seam::set(Some(Some(2)));
+        usage_register(&daemon, sid, &r3_1_path(R3_N), Some(994_367));
+        assert_eq!(*s.registered_transcript.lock().unwrap(), Some(r3_1_path(R3_A)), "한 번 못 읽은 뒤로 보조를 못 갈랐다");
     }
 
     /// 사슬을 못 읽는 곳 · 끔(`CYS_CLEAR_REPIN=0`)은 앞과 같다.

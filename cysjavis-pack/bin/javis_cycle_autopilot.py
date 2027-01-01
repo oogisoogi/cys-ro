@@ -678,7 +678,7 @@ def held_classify(rc, tail, lines=None):
         if "save-shrank" in reason:
             return {"structural": False, "alive_evidence": "rc84: 저장 글이 줄어 멈춤", "keys_sent": "0건"}
         if "save-nocopy" in reason:
-            return {"structural": False, "alive_evidence": "rc84: 저장 앞 사본을 못 만들어 멈춤", "keys_sent": "0건"}
+            return {"structural": False, "alive_evidence": "rc84: 작업 글의 사본을 못 만들어 멈춤", "keys_sent": "0건"}
     structural = rc == 84 and "[diag=%s]" % QUIET_UNREPORTED_DIAG in (tail or "")
     alive_evidence = None
     keys_sent = "0건"

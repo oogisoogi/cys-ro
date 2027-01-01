@@ -368,7 +368,7 @@ pub fn rc_meaning(rc: Option<i32>) -> &'static str {
 pub fn done_meaning(d: &Done) -> &'static str {
     match d.rc {
         Some(84) if d.summary.contains(SAVE_SHRANK_TAG) => "저장 글이 반 넘게 줄어 비우지 않음(clear 송신 0건 · 다시 저장된 뒤 다시 맡긴다)",
-        Some(84) if d.summary.contains(SAVE_NOCOPY_TAG) => "저장 앞 사본을 못 만들어 비우지 않음(송신 0건 · 디스크 자리나 폴더 권한이 풀린 뒤 다시 맡긴다)",
+        Some(84) if d.summary.contains(SAVE_NOCOPY_TAG) => "작업 글의 사본을 못 만들어 비우지 않음(clear 송신 0건 · 디스크 자리나 폴더 권한이 풀린 뒤 다시 맡긴다)",
         _ => rc_meaning(d.rc),
     }
 }

@@ -510,7 +510,6 @@ const paneKey = (sid: number, socket?: string): string => `${socket ?? ""}#${sid
 const seatLoginAt = new Map<string, number>(); // (BA1 · cysr-1119-s8) 좌석별 마지막 로그인 룰 health.alert 받은 시각(performance.now) — 좌석 줄 꼬리표
 // (v116-num) paneKey → 데몬이 준 보이는 번호(null=「—」). 없으면 옛 데몬/미관측 → 알림은 내부 번호 그대로.
 const displayNoByKey = new Map<string, number | null>();
-let paneShell: string | null = null; // 사용자가 CYS_SHELL 로 바꾼 좌석 셸(데몬 가산 키 `shell` · null = OS 기본 · 1.1.33 N33) — 윈도우에서 경로 인용을 고를 때만 쓴다
 
 /** Tauri accepts only confirmed close or exact not_found. Cleanup stays bound to
  * this socket/SID even if the user switches workspace or focus during the await. */
@@ -2726,6 +2725,7 @@ async function refreshPaneTitles() {
           exited: boolean;
           // (v116-num) 보이는 번호 1~999 · null=「—」 · 필드 없음=옛 데몬(내부 번호로 표시)
           display_no?: number | null;
+          // (1.1.33 N33) CYS_SHELL 로 바꾼 좌석 셸 · null = OS 기본 · 필드 없음 = 옛 데몬(모름) — 윈도우 경로 인용이 이 행에서 읽는다.
           shell?: string | null;
           usage?: ObservedUsage | null;
           // surface.list 가 이미 싣는 단조 줄 커서 — ③ 자리표 무접촉 판정의 「출력」 축.
@@ -2794,7 +2794,6 @@ async function refreshPaneTitles() {
       for (const s of r.surfaces) {
         // (v116-num) 알림 문구의 「N번 창」도 보이는 번호로 — 화면에 없는 창의 알림도 있으므로 창 유무와 무관하게 기억한다.
         if ("display_no" in s) displayNoByKey.set(paneKey(s.surface_id, sk), s.display_no ?? null);
-        paneShell = s.shell ?? null;
         const rt = panes.get(paneKey(s.surface_id, sk));
         if (!rt) continue;
         // 닫기 보호 판정 재료 — 화면에 있는 창만(누적 0). (Fable MINOR-4) 데몬의 지금 말을 거울처럼 따른다 —
@@ -8058,7 +8057,7 @@ function ftContextMenu(e: MouseEvent, full: string, isDir: boolean) {
         //   (ChatGPT 1R #4) 그리고 메뉴를 만든 작업공간(sock)이 지금 작업공간이어야 한다 — 다른 데몬의 같은 번호 좌석에 넣지 않는다.
         const rt = focusedSid != null && cw && (cw.socket ?? undefined) === (sock ?? undefined) && seatVisible(cw, focusedSid) ? panes.get(paneKey(focusedSid, sock)) : undefined;
         if (!rt) return toast("watchdog", "삽입 대상 없음", "포커스된 pane이 없습니다");
-        void injectRawToPane(rt, cdLine(full, /Windows/i.test(navigator.userAgent), paneShell));
+        void injectRawToPane(rt, cdLine(full, /Windows/i.test(navigator.userAgent), seatListBySock.get(rt.socket ?? "")?.get(rt.sid)?.shell));
       },
     });
   }
@@ -8100,7 +8099,7 @@ async function injectPathsToPane(rt: PaneRuntime, paths: string[]) {
     return;
   }
   let r: {
-    surfaces: { surface_id: number; live_cwd: string | null; role?: string | null; agent?: string | null }[];
+    surfaces: { surface_id: number; live_cwd: string | null; role?: string | null; agent?: string | null; shell?: string | null }[];
   } | null;
   try {
     r = (await invoke("list_surfaces", { socket: rt.socket })) as typeof r;
@@ -8111,7 +8110,7 @@ async function injectPathsToPane(rt: PaneRuntime, paths: string[]) {
   const me = r?.surfaces.find((s) => s.surface_id === rt.sid);
   const agent = !!(me?.role || me?.agent);
   const isWin = /Windows/i.test(navigator.userAgent);
-  await injectRawToPane(rt, insertionText(paths, { agent, isWin, cwd: me?.live_cwd ?? null, shell: paneShell }));
+  await injectRawToPane(rt, insertionText(paths, { agent, isWin, cwd: me?.live_cwd ?? null, shell: me?.shell }));
 }
 
 // 주입 공통부 — 성공 피드백(헤더 플래시+토스트)·실패 토스트(무음 삼킴 금지). 자동 Return 없음.

@@ -185,14 +185,18 @@ def say(tag, name, c):
     print("%s %s — %s" % (tag, name, "불리지 않음" if c is None else "%s · %s" % ("이어짐" if c["ok"] else "끊김", " ← ".join(c["chain"]) or "부모 없음")))
 
 
-def record_forms(top):
-    """기록 둘(판정 아님 · 붉히지 않음) — 위 판정은 파이썬이 bash 를 바로 띄워 못 보는 꼴: 제품이 등록하는 글자 그대로(bash -c 가 bash 로 훅을 띄움) ·
-    그 꼴로 떠서 다른 레인의 훅으로 다시 exec 한 뒤(_lib.sh cys_lane_redirect). 윈도우에서 여기가 끊기면 고침이 그 좌석에는 안 닿는다."""
-    for name, lane in (("등록 글자 그대로(bash -c)", False), ("등록 글자 그대로 + 부서 레인으로 넘김", True)):
+def forms(top):
+    """제품이 등록하는 글자 그대로(bash -c 가 bash 로 훅을 띄움)와, 그 꼴로 떠서 다른 레인의 훅으로 넘긴 뒤(_lib.sh cys_lane_redirect). 반환 = 붉은 줄 수.
+    첫 줄은 기록(붉히지 않음) · 부서 레인은 판정(1.1.32) — 윈도우에서 exec 로 넘기면 앞 bash 가 먼저 끝나 사슬이 끊긴다. 맥과 리눅스는 exec 해도
+    안 끊기므로, OSTYPE=msys 로 물려받았을 때 넘긴 bash 가 살아 있는지(바로 앞 줄보다 사슬이 꼭 하나 긴지)로 그 갈래를 본다."""
+    rows = [("등록 글자 그대로(bash -c)", False, None), ("등록 글자 그대로 + 부서 레인으로 넘김", True, None)]
+    rows += [] if NT else [("등록 글자 그대로 · OSTYPE=msys", False, "msys"), ("등록 글자 그대로 + 부서 레인으로 넘김 · OSTYPE=msys", True, "msys")]
+    fails, size = 0, 0
+    for i, (name, lane, ostype) in enumerate(rows):
         try:
-            hooks, env = lab(top, "form-%d" % lane)
+            hooks, env = lab(top, "form-%d" % i, ostype=ostype)
             if lane:
-                there, other = lab(top, "form-lane")
+                there, other = lab(top, "form-lane-%d" % i)
                 env["CYS_PACK_DIR"] = other["CYS_PACK_DIR"]
                 h = os.path.join(there, "session-start.sh")     # 넘겨받은 쪽이 정말 돌았는지 가르는 표시(사본에만)
                 with io.open(h, encoding="utf-8") as f:
@@ -202,9 +206,17 @@ def record_forms(top):
             line = 'bash "%s"' % os.path.join(hooks, "session-start.sh").replace("\\", "/")
             subprocess.run([BASH, "-c", line], input=raw, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=60)
             c = pick(calls(env), "usage-register")
-            say("기록", name + (" · 레인 넘김을 안 지남(못 잼)" if lane and c and not c["lane"] else ""), c)
-        except Exception as e:                              # 기록이 판정을 붉히지 않게
-            print("기록 %s — 못 잼(%s)" % (name, type(e).__name__))
+            if not lane:
+                size = len(c["chain"]) if c else 0
+                say("기록", name, c)
+                continue
+            ok = c is not None and c["ok"] and bool(c["lane"]) and (ostype is None or len(c["chain"]) == size + 1)
+            say("PASS" if ok else "FAIL", name + (" · 레인 넘김을 안 지남" if c and not c["lane"] else ""), c)
+            fails += not ok
+        except Exception as e:
+            print("%s %s — 못 잼(%s)" % ("FAIL" if lane else "기록", name, type(e).__name__))
+            fails += lane
+    return fails
 
 
 def main():
@@ -241,8 +253,7 @@ def main():
                   'CYS_TIMEOUT_KIND_PATH="bash:$BASH:$BASH_VERSION:$PATH"; export CYS_TIMEOUT_KIND CYS_TIMEOUT_KIND_PATH; cys_timeout_run 10 cys kind; :')
             subprocess.run([BASH, "-c", sh, "x", hooks, kind], env=env, timeout=60, capture_output=True)
             say("기록", "실행기 %s" % {"k": "timeout 프로그램", "sh": "셸 감시"}[kind], pick(calls(env), "kind"))
-        record_forms(top)
-        fails = 0
+        fails = forms(top)
         if not NT:                                          # 윈도우 갈래를 흉내: 끊는 timeout 앞에서 윈도우면 이어지고(셸 감시로 감) 아니면 종전 길 그대로 끊긴다
             for name, src, head in (("/clear 뒤 대화 등록", "clear", ("usage-register",)), ("역할 이어받기", "startup", ("reclaim-role", "--auto"))):
                 for ostype, want in (("msys", True), ("darwin27", False), ("linux-gnu", False)):

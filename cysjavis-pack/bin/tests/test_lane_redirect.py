@@ -273,6 +273,11 @@ def r7(lab):
     write(evil, "#!/bin/sh\nprintf EVIL-RAN\n")
     r = lab.run("grill-count.sh", pack=lab.base, extra={"CYS_LANE_REDIRECT": str(evil)})
     check("R-7e 예약 변수 env 무시", "EVIL-RAN" not in r.stdout, result(r))
+    # 윈도우는 exec 대신 자식으로 넘긴다(1.1.32 — exec 하면 cys 의 부모 사슬이 끊김). stdin·stdout·끝 코드는 같고 본문은 한 번만 돈다.
+    write(lab.dept / "hooks/grill-count.sh", "#!/bin/sh\nprintf 'DEPT:'; cat; exit 7\n")
+    for ostype in ("msys", "cygwin", "darwin27", "linux-gnu"):
+        r = lab.run("grill-count.sh", extra={"OSTYPE": ostype})
+        check("R-7f OSTYPE=%s 위임의 입력·출력·끝 코드" % ostype, r.returncode == 7 and r.stdout == "DEPT:" + lab.payload, result(r))
     # 프리루드 파일이 base를 가리켜도 $0의 dept 경로로 끝나야 한다.
     shutil.copy2(lab.base / "hooks/role-capability-gate.sh",
                  lab.dept / "hooks/role-capability-gate.sh")

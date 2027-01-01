@@ -1280,6 +1280,9 @@ cys_lane_redirect() {
   CYS_LANE_REDIRECT=""
   CYS_LANE_REDIRECTED=1
   export CYS_LANE_REDIRECTED
+  # ★(1.1.32 · cysr-1132-lane-register) 윈도우 Git Bash 는 exec 하면 앞 프로세스가 먼저 끝나 cys 의 부모 사슬이 끊긴다(러너 실측) —
+  #   부서 좌석에서 /clear 뒤의 대화 등록과 역할 이어받기가 거절됐다. 자식으로 부르고 끝 코드를 그대로 넘긴다(stdin · 인자 · 출력은 exec 와 같다).
+  case "${OSTYPE:-}" in msys*|cygwin*) "${BASH:-/bin/sh}" "$_cys_lr_t" "$@"; exit $? ;; esac
   exec "${BASH:-/bin/sh}" "$_cys_lr_t" "$@"
 }
 

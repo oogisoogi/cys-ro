@@ -31,6 +31,7 @@ import { isMasterSeatSignal } from "./restorebrief";
 import { starvedNotice, starvedShouldPop, starvedPopAgeMs, surfaceIdOfRef } from "./starvednotice";
 import { queueDropNotice } from "./queuedropnotice"; // 1.1.10 통합(winqueue Q1-A ①): 큐 폐기 알림 판정 실물
 import { eventSock } from "./evsock";
+import { seatPaletteHidden } from "./viewkeys";
 import { notifyAllowed } from "./notifypolicy"; // (cysr-1119-s9 BA3) 보고 있으면 생략 판정 실물 — 이 시험의 대역 좌석은 「보고 있지 않음」(아래 seatViewedNow)
 import { AUTH_RULES, STALL_EVENT_MS } from "./views/judge/revive"; // (1.1.19 S8 · BA1) 좌석 로그인 기억 줄의 실물 상수
 import { bodyPrint, fingerprint, findAnchor, normLine } from "./siteprint";
@@ -112,7 +113,9 @@ function fakeEl(): any {
       el.children.push(...c);
     },
     remove() {},
-    addEventListener() {},
+    addEventListener(type: string, fn: () => void) {
+      if (type === "click") el.click = fn;
+    },
     querySelector: () => fakeEl(),
     querySelectorAll: () => [],
     classList: { add() {}, remove() {} },
@@ -136,6 +139,7 @@ const RENDERERS = ["refreshFeed", "renderBulkConfirm", "renderOtherWorkspacePend
 /** renderers=false 면 그리기 함수 4개는 스파이로 남는다(이벤트 시험이 "refreshFeed 가 불렸는가"를 세려면 실물이 아니라 스파이여야 한다). */
 function build(opts: { quiet: boolean; ccOpen?: boolean; slugs?: Record<string, string>; panes?: Map<string, unknown>; renderers?: boolean; feedAll?: boolean; watch?: MasterWatch; feed?: unknown[]; depts?: unknown[]; allFails?: boolean; deptsRead?: boolean }): Sandbox {
   const names: string[] = FN_NAMES.filter((n) => opts.renderers || !RENDERERS.includes(n));
+  if (opts.renderers) names.push("isDaemonDetectedApproval", "wireFeedDismiss", "buildPaletteItems");
   const toasts = fakeEl();
   const elements = new Map<string, ReturnType<typeof fakeEl>>([["toasts", toasts]]);
   const calls: Record<string, unknown[][]> = {};
@@ -507,6 +511,70 @@ describe("TOAST 축 — 가드 싱크(함수 실행)", () => {
     await q.fn.refreshFeed();
     return { text: seen(box), note: note.textContent, q, box };
   };
+  const login = {
+    kind: "first_run_gate", request_id: "daemon-1798704000-1", status: "pending", decision: null,
+    title: "claude 첫기동 관문 감지 (surface:7)", body: "[관문감지] surface:7 첫기동 관문 보류 (id=login-method · 로그인 방식 선택)",
+    surface_id: 7, daemon_issued: true, waiter: false, publisher_surface: null, publisher_alive: null,
+  };
+  const buttons = (box: any) => box.children.find((c: any) => c.className === "feed-item pending")
+    .children.find((c: any) => c.className === "fi-actions").children;
+
+  // 고침 전에는 본부와 부서 모두 이동 대신 Allow·Deny가 나온다.
+  test("cysr_1131_55_panel_jump", async () => {
+    for (const dept of [false, true]) {
+      const { box, q } = await draw(dept
+        ? { feed: [], depts: [{ socket: "d1", dept: "design", ok: true, replyable: true, items: [login] }] }
+        : { feed: [login], watch: watchOf([]) });
+      const actions = buttons(box);
+      expect(actions.map((b: any) => b.textContent)).toEqual([dept ? "그 화면으로 이동" : "이 pane에서 직접 응답", "알림 치우기"]);
+      q.store.onWorkView = (go: () => void) => go();
+      actions[0].click();
+      if (dept) expect(q.calls.jumpToDeptSurface).toEqual([["d1", 7, "design"]]);
+      else expect(q.calls.jumpToSurface).toEqual([[7]]);
+      expect(q.calls.invoke.filter(([cmd]) => cmd === "feed_reply")).toHaveLength(0);
+    }
+  });
+
+  // 고침 전에는 옛 데몬의 관문도 일반 승인으로 보여 좌석 미상 안내와 수동 정리가 없다.
+  test("cysr_1131_55_legacy_dismiss", async () => {
+    const { box, q } = await draw({ feedAll: true, feed: [{ ...login, daemon_issued: undefined, surface_id: null }] });
+    const [jump, dismiss] = buttons(box);
+    expect(jump.disabled).toBe(true);
+    expect(jump.title).toContain("직접 찾아 응답");
+    const invoke = q.store.invoke;
+    q.store.invoke = async () => { throw new Error("연결 끊김"); };
+    await dismiss.click();
+    expect(dismiss.disabled).toBe(false);
+    expect(buttons(box)[1]).toBe(dismiss);
+    q.store.invoke = invoke;
+    await dismiss.click();
+    expect(q.calls.invoke.filter(([cmd]) => cmd === "feed_reply")).toEqual([
+      ["feed_reply", { requestId: login.request_id, decision: "dismissed", socket: undefined }],
+    ]);
+    expect(classifyPendingFeed({ ...login, daemon_issued: false })).toBe("standard");
+    expect(classifyPendingFeed({ ...login, daemon_issued: undefined, request_id: "client-1" })).toBe("standard");
+  });
+
+  // 고침 전에는 팔레트가 로그인 카드를 가장 오래된 승인 대상으로 잡는다.
+  test("cysr_1131_55_palette", async () => {
+    const q = build({ quiet: false, renderers: true });
+    const pending = [login];
+    const org = { surfaces: [{ surface_id: 7, surface_ref: "surface:7", role: "worker", idle_secs: 0 }] };
+    Object.assign(q.store, {
+      invoke: async (cmd: string) => cmd === "feed_list" ? { items: pending } : cmd === "org_status" ? org : null,
+      pickCtx: () => ({ pct: null }), workRuntimeWanted: () => true,
+      deptsPresent: () => true, ceoPaletteEntries: () => [], seatPaletteHidden,
+    });
+    const palette = await q.fn.buildPaletteItems();
+    expect(palette.find((i: any) => i.id === "act:feed-approve")).toBeUndefined();
+    palette.find((i: any) => i.id === "node:#7").action();
+    expect(q.calls.jumpToSurface).toEqual([[7, undefined]]);
+    pending.push({ ...login, daemon_issued: false, request_id: "client-1", waiter: true });
+    const next = (await q.fn.buildPaletteItems()).find((i: any) => i.id === "act:feed-approve");
+    expect(next.title).toBe("feed 승인 (응답 가능 1)");
+    next.action();
+    expect(q.calls.approveFeedItem).toEqual([["client-1"]]);
+  });
   test("㉮ 마스터가 살아 있으면 비어 있고, 숨긴 대기 건수와 볼 곳을 한 줄로 말한다(끝난 것은 안 셈)", async () => {
     const r = await draw({ watch: watchOf([{ surface_id: 5, role: "master", exited: false, agent_alive: true, idle_secs: 1 }]) });
     expect(r.note).toBe(FEED_NOTE);

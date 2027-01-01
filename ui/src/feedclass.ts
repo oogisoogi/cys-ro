@@ -47,7 +47,7 @@ export function classifyPendingFeed(i: {
   if (i.kind === "cycle-verify") return "cycle-verify";
   if (i.kind === TEAM_CREATE_KIND) return "team-create";
   if (i.kind === MASTER_WINDOW_KIND && (i.daemon_issued ?? i.request_id.startsWith("daemon-"))) return "master-window";
-  if (i.kind === "approval" && (i.daemon_issued ?? i.request_id.startsWith("daemon-")))
+  if ((i.kind === "approval" || i.kind === "first_run_gate") && daemonIssuedOf(i))
     return "daemon-detected";
   return "standard";
 }

@@ -138,6 +138,19 @@ pub fn spawn_watchdog(daemon: Arc<Daemon>) {
         return;
     }
     let report = Arc::clone(&daemon);
+    // ★1.1.33(TICKET=cysr1133-b-0101 P7) 좌석 폴더를 읽는 일은 따로 도는 줄에서 한다 — 답이 없는 폴더(끊긴 네트워크 드라이브)를 큐를 나르는 차례에서
+    //   읽으면 그 좌석 하나 때문에 모든 좌석의 대기 글이 멈춘다. 여기가 멈추면 늦는 것은 할 일 진행률과 폴더 거부 알림뿐이다.
+    let folders = Arc::clone(&daemon);
+    spawn_governance_loop("cys-seat-folders", move || loop {
+        std::thread::sleep(Duration::from_secs(3 * WATCHDOG_INTERVAL_SECS));
+        let pass = std::panic::AssertUnwindSafe(|| {
+            check_todo(&folders);
+            check_seat_folders(&folders);
+        });
+        if std::panic::catch_unwind(pass).is_err() {
+            eprintln!("cysd: 좌석 폴더 살피기가 패닉했다 — 다음 차례에 이어 간다");
+        }
+    });
     let mode = spawn_governance_loop("cys-watchdog", move || {
         let mut sys = System::new();
         let mut last_load_alert: f64 = 0.0;
@@ -257,7 +270,6 @@ pub fn spawn_watchdog(daemon: Arc<Daemon>) {
                     //   않는 역할의 만기분은 그 GC 로는 영영 걷히지 않는다). TTL 600s 라 15초 간격이면
                     //   충분하고, 비어 있을 때는 맵 스캔 하나로 끝난다.
                     sweep_parked_queues(&daemon);
-                    check_todo(&daemon);
                     check_launch_flags(
                         &daemon,
                         &sys,
@@ -382,7 +394,8 @@ fn surface_crashed(
         return false; // 성공 ack가 없으면 "ack 후 후행 실패" 패턴 성립 불가
     };
     recent_health.iter().any(|h| {
-        h["surface_id"].as_u64() == Some(surface_id) && {
+        // 경보를 이야기한 줄(담화)은 실패가 아니다 — 경보를 안 낸 줄로 「멈춤」 을 알리지 않는다.
+        crate::state::is_alert_record(h) && h["surface_id"].as_u64() == Some(surface_id) && {
             let ts = h["ts"].as_f64().unwrap_or(0.0);
             ts > ack_ts && ts <= ack_ts + window
         }
@@ -4015,6 +4028,7 @@ pub fn persist_topology(daemon: &Arc<Daemon>) {
     // ★조각 1: 쓰기 실패도 밀린 저장이다(watchdog 틱·종료 전 저장이 다시 시도한다). 표시는 실제로 써졌을 때만 내린다.
     match write_json_atomic(&dir, "topology.json", &content) {
         Ok(()) => {
+            daemon.topology_write_fails.store(0, Ordering::SeqCst);
             if daemon.topology_dirty.swap(false, Ordering::SeqCst) {
                 eprintln!("[cysd] 미뤘던 topology.json 저장을 반영했다.");
             }
@@ -4022,6 +4036,15 @@ pub fn persist_topology(daemon: &Arc<Daemon>) {
         Err(e) => {
             if !daemon.topology_dirty.swap(true, Ordering::SeqCst) {
                 eprintln!("[cysd] topology.json 쓰기 실패({e}) — 다시 시도한다.");
+            }
+            // 한 번 삐끗한 것(윈도우에서 다른 프로그램이 파일을 잠깐 연 때)은 5초 안에 저절로 낫는다 — 잇단 두 번째에서만 부른다.
+            if daemon.topology_write_fails.fetch_add(1, Ordering::SeqCst) == 1 {
+                daemon.push_feed_notification(
+                    "error",
+                    "좌석 기록을 저장하지 못했어요",
+                    "컴퓨터의 남은 저장 공간을 봐 주세요. 저장될 때까지 스스로 다시 해 봅니다. 그 앞에 컴퓨터를 끄면 지금 창들의 대화가 이어지지 않을 수 있어요.",
+                    None,
+                );
             }
         }
     }
@@ -5214,7 +5237,6 @@ pub fn refresh_seat_cache(daemon: &Arc<Daemon>, sys: &System) {
     for s in surfaces {
         let seat = cache_seat_verdict(sys, &s, &mut root_specs);
         s.seat_cache.store(seat.as_u8(), Ordering::Relaxed);
-        notify_seat_folder_denied(daemon, &s, seat);
         // ★G2(W3-A BLOCK 교정) 좌석 에이전트 엄격 관측: meta 부재 보조축(SeatVacantNoMeta)의
         // armed 경계는 '아무 자손'(원시 Occupied)이 아니라 **기지 에이전트 엄격 매칭**
         // (cmdline_matches_agent_exec — R2 확정 strict 매처·select_observed_agent 재사용)이다.
@@ -5259,6 +5281,14 @@ pub(crate) fn seat_folder_denied_verdict(has_role: bool, seat: SeatState, read: 
 static FOLDER_DENIED_NOTIFIED: std::sync::Mutex<Option<std::collections::HashSet<u32>>> =
     std::sync::Mutex::new(None);
 
+/// 좌석마다 폴더가 읽히는지 본다 — 좌석 판정은 워치독이 적어 둔 것을 쓴다.
+fn check_seat_folders(daemon: &Arc<Daemon>) {
+    let seats: Vec<_> = daemon.surfaces.lock().unwrap().values().cloned().collect();
+    for s in seats {
+        notify_seat_folder_denied(daemon, &s, SeatState::from_u8(s.seat_cache.load(Ordering::Relaxed)));
+    }
+}
+
 fn notify_seat_folder_denied(daemon: &Arc<Daemon>, s: &crate::state::Surface, seat: SeatState) {
     let has_role = s.role.lock().unwrap().is_some();
     if !has_role || seat != SeatState::Empty || s.exited.load(Ordering::Relaxed) {
@@ -5269,6 +5299,7 @@ fn notify_seat_folder_denied(daemon: &Arc<Daemon>, s: &crate::state::Surface, se
         return;
     }
     let read = std::fs::read_dir(&cwd).map(|_| ());
+    let seat = SeatState::from_u8(s.seat_cache.load(Ordering::Relaxed)); // 읽는 동안 claude 가 떴을 수 있다
     if !seat_folder_denied_verdict(has_role, seat, &read) {
         return;
     }
@@ -18224,11 +18255,50 @@ mod tests {
         assert!(!v(true, Empty, &Err(Error::from(ErrorKind::NotFound))), "없는 폴더를 권한 문제로");
         assert!(!v(true, Occupied, &denied), "claude 가 살아 있는데 알림");
         assert!(!v(false, Empty, &denied), "역할 없는 셸까지 알림");
-        // 배선: 좌석 캐시 갱신(단일 writer) 자리에서 부른다.
+        // 배선: 좌석 폴더를 살피는 따로 도는 줄에서 부른다(1.1.33 P7 — 전에는 큐를 나르는 차례의 좌석 캐시 갱신 안이었다).
         let src = include_str!("governance.rs");
-        let a = src.find("pub fn refresh_seat_cache(").unwrap();
-        let body = &src[a..a + src[a..].find("\n}\n").unwrap()];
-        assert!(body.contains("notify_seat_folder_denied(daemon, &s, seat);"), "폴더 거부 감지 미배선");
+        let a = src.find("spawn_governance_loop(\"cys-seat-folders\"").unwrap();
+        let body = &src[a..a + src[a..].find("\n    });\n").unwrap()];
+        assert!(body.contains("check_seat_folders(&folders);"), "폴더 거부 감지 미배선");
+    }
+
+    /// TICKET=cysr1133-b-0101 P7 — 큐를 나르는 차례(좌석 캐시 갱신)는 좌석 폴더를 읽지 않는다. 답이 없는 폴더 하나가 모든 좌석의 글을 세운다.
+    /// 못 읽는 폴더로 「읽었는가」 를 본다(읽으면 거부 알림이 난다).
+    #[cfg(unix)]
+    #[test]
+    fn cysr1133_the_queue_tick_never_reads_a_seat_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let daemon = drill_daemon("seat-folder");
+        let cwd = crate::state::state_dir(&daemon.socket_path).join("nas");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let s = daemon
+            .create_surface(Some(cwd.to_string_lossy().into_owned()), Some("exec sleep 30".into()), None, Some("worker".into()), 24, 80)
+            .expect("surface");
+        daemon.surfaces.lock().unwrap().insert(s.id, s.clone());
+        crate::governance::test_wait_seat_runs(&s, "sleep", &["30"]);
+        std::fs::set_permissions(&cwd, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let seq = daemon.bus.latest_seq();
+        let told = || daemon.bus.replay_after(seq).iter().filter(|e| e["name"] == "seat.folder_denied").count();
+        let mut sys = sysinfo::System::new();
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        super::refresh_seat_cache(&daemon, &sys);
+        let in_tick = told();
+        assert_eq!(s.seat_cache.load(Ordering::Relaxed), SeatState::Empty.as_u8(), "시험 전제: 빈 좌석");
+        super::check_seat_folders(&daemon);
+        super::check_seat_folders(&daemon);
+        let after = told();
+        // 읽는 사이에 claude 가 떴으면 알리지 않는다(다른 좌석 번호로 세지 않게 알림 기억을 비우고 잰다).
+        if let Some(seen) = super::FOLDER_DENIED_NOTIFIED.lock().unwrap().as_mut() {
+            seen.remove(&s.pid);
+        }
+        s.seat_cache.store(SeatState::Occupied.as_u8(), Ordering::Relaxed);
+        super::notify_seat_folder_denied(&daemon, &s, SeatState::Empty);
+        let late = told();
+        std::fs::set_permissions(&cwd, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = s.child.lock().unwrap().kill();
+        assert_eq!(in_tick, 0, "큐를 나르는 차례가 좌석 폴더를 읽었다");
+        assert_eq!(after, 1, "못 읽는 폴더의 알림은 따로 도는 줄에서 좌석마다 한 번");
+        assert_eq!(late, after, "이미 claude 가 뜬 좌석에 「못 뜬다」 고 알렸다");
     }
 
     /// ★R3(Fable R2 F1 · master#84c3982f) 게이트 밖 데몬 내부 주입(seat_inject_guarded)도 제출 뒤 계수를 비운다 —
@@ -22396,6 +22466,17 @@ mod tests {
         let mut rh6 = VecDeque::new();
         rh6.push_back(mk(8, 105.0));
         assert!(!surface_crashed(&rh6, Some(100.0), 7, window), "타 surface 실패 → not crash");
+    }
+
+    /// TICKET=cysr1133-b-0101 P2 — 경보를 **이야기한** 줄(담화 · 경보는 이미 억제됨)만으로는 「멈춤」 이 아니다. 진짜 실패가 섞이면 멈춤이다.
+    #[test]
+    fn cysr1133_talk_about_an_alert_is_not_a_silent_crash() {
+        use super::surface_crashed;
+        let mut rh = VecDeque::new();
+        rh.push_back(serde_json::json!({"surface_id": 7, "ts": 103.0, "rule": "auth_401", "line": "x", "discourse": "narration-prose"}));
+        assert!(!surface_crashed(&rh, Some(100.0), 7, 10.0), "이야기한 줄을 멈춤으로 셌다");
+        rh.push_back(serde_json::json!({"surface_id": 7, "ts": 104.0, "rule": "auth_401", "line": "x", "discourse": null}));
+        assert!(surface_crashed(&rh, Some(100.0), 7, 10.0), "진짜 실패를 놓쳤다");
     }
 
     // ── T4-5B: 좀비 하트비트 — 연속 3회 ping 미스 시 좀비 정리 ──
@@ -34170,6 +34251,42 @@ mod tests {
         assert!(!daemon.topology_dirty.load(AtomicOrdering::SeqCst), "성공한 저장 뒤에도 표시가 남았다");
     }
 
+    /// TICKET=cysr1133-b-0101 P6 — 좌석 기록을 못 쓰면 사람에게 정확히 한 번 알린다(잇단 두 번째 실패에서 한 번 · 낫고 나서 또 실패하면 다시 한 번).
+    #[cfg(unix)]
+    #[test]
+    fn cysr1133_a_failed_topology_write_tells_the_person_once() {
+        let daemon = drill_daemon("topo-write-notice");
+        let dir = crate::state::state_dir(&daemon.socket_path);
+        seed_topology_with_pin(&dir.join("topology.json"));
+        let seq = daemon.bus.latest_seq();
+        let told = || (
+            daemon.feed_items.lock().unwrap().iter().filter(|i| i.title == "좌석 기록을 저장하지 못했어요").count(),
+            daemon.bus.replay_after(seq).iter().filter(|e| e["name"] == "feed.item.created" && e["payload"]["title"] == "좌석 기록을 저장하지 못했어요").count(),
+        );
+        let fail = |times: usize| {
+            set_mode(&dir, 0o500);
+            for _ in 0..times {
+                persist_topology(&daemon);
+            }
+            set_mode(&dir, 0o700);
+        };
+        // 한 번 삐끗하고 다음에 저장되면(윈도우에서 다른 프로그램이 파일을 잠깐 연 때) 사람을 부르지 않는다.
+        for _ in 0..2 {
+            fail(1);
+            persist_topology_if_dirty(&daemon);
+        }
+        assert_eq!(told(), (0, 0), "곧 나은 실패로 사람을 불렀다");
+        for (nth, want) in [(1, 0), (2, 1), (3, 1), (4, 1)] {
+            fail(1);
+            assert_eq!(told(), (want, want), "잇단 {nth}번째 쓰기 실패의 알림(목록 · 화면 사건)");
+        }
+        persist_topology_if_dirty(&daemon);
+        assert!(!daemon.topology_dirty.load(AtomicOrdering::SeqCst), "시험 전제: 다시 저장됨");
+        assert_eq!(told(), (1, 1), "저장된 뒤에 또 알렸다");
+        fail(3);
+        assert_eq!(told(), (2, 2), "나은 뒤의 새 실패를 알리지 않았다");
+    }
+
     /// UTF-8 이 아닌 내용은 읽기 오류가 아니라 손상이다 — 재시도로 낫지 않으므로 지금처럼 격리한다.
     #[cfg(unix)]
     #[test]
@@ -38501,9 +38618,14 @@ mod todo_decl_tests {
         let src = include_str!("governance.rs");
         let prod = &src[..src.find("\n#[cfg(test)]\nmod tests {").expect("테스트 모듈 경계")];
         assert!(
-            prod.contains("sweep_parked_queues(&daemon);\n                    check_todo(&daemon);"),
+            prod.contains("sweep_parked_queues(&daemon);\n                    check_launch_flags("),
             "스윕이 15초 저빈도 틱 분기에 없다 — 만기 고지가 게으른 GC 에만 의존한다"
         );
+        // 1.1.33 P7: 할 일 파일 읽기는 이 차례가 아니라 좌석 폴더를 살피는 따로 도는 줄에 있다.
+        let a = prod.find("spawn_governance_loop(\"cys-seat-folders\"").expect("좌석 폴더 줄");
+        let b = prod.find("spawn_governance_loop(\"cys-watchdog\"").expect("워치독");
+        assert!(a < b && prod[a..b].contains("check_todo(&folders);"), "할 일 파일 읽기 미배선");
+        assert!(!prod.contains("check_todo(&daemon);"), "큐를 나르는 차례가 좌석 폴더의 할 일 파일을 읽는다");
     }
 
     #[test]

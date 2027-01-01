@@ -1483,13 +1483,14 @@ fn poll_secs() -> u64 {
         .unwrap_or(2)
 }
 
+/// ★1.1.33(TICKET=cysr1133-b-0101 P7) 한 차례가 통째로 동기 파일 읽기라 전용 스레드에서 돈다 — 실행기 위에서 읽다 막히면 데몬이 답을 멈춘다.
 pub fn spawn_usage_collector(daemon: Arc<Daemon>) {
-    tokio::spawn(async move {
+    crate::governance::spawn_governance_loop("cys-usage", move || {
         let mut tails: HashMap<u64, TailState> = HashMap::new();
         let mut attempts: HashMap<u64, f64> = HashMap::new();
         let mut ext = ExternalTails::default();
         loop {
-            tokio::time::sleep(Duration::from_secs(poll_secs())).await;
+            std::thread::sleep(Duration::from_secs(poll_secs()));
             // 패닉 격리 — watchdog과 동일: 한 틱의 패닉이 수집기를 영구 침묵시키지 않게
             let tick = std::panic::AssertUnwindSafe(|| {
                 collect_tick(&daemon, &mut tails, &mut attempts, &mut ext)
@@ -2375,8 +2376,8 @@ const LSOF_REST: Duration = Duration::from_secs(20);
 
 /// 명령의 stdout — 성공으로 끝났을 때만. `limit` 을 넘기면 끝내고 None 이다. 끝낸 자식의 뒷정리는 따로 도는 스레드가 한다(커널 안에서 멈춘
 /// lsof 는 종료 신호에도 바로 안 끝난다). 그 자식이 정말 끝날 때까지는 새로 띄우지 않는다 — 안 끝나는 것이 주기마다 쌓이지 않게.
-/// ★1.1.28(TICKET=cysr-1128-z5): 수집기는 데몬의 실행기 위에서 돈다 — 여기서 시한 없이 기다리면 lsof 가 늦는 동안 데몬 전체가 답을 안 한다
-/// (재현: ping · surface.list 0/12).
+/// ★1.1.28(TICKET=cysr-1128-z5): 수집기가 데몬의 실행기 위에서 돌던 때, 시한 없이 기다리면 lsof 가 늦는 동안 데몬 전체가 답을 안 했다
+/// (재현: ping · surface.list 0/12). 1.1.33 부터 전용 스레드지만 시한은 남긴다 — 여기서 멈추면 모든 좌석의 사용량이 멈춘다.
 fn stdout_within(cmd: &mut std::process::Command, limit: Duration) -> Option<Vec<u8>> {
     use std::process::Stdio;
     /// (끝냈는데 아직 안 끝난 자식이 있는가, 마지막으로 시한을 넘긴 때)
@@ -5210,6 +5211,34 @@ mod tests {
         let d = tick_daemon("seat");
         add_agy_seat(&d);
         assert!(tick_finishes_while_accounts_lock_is_held(&d), "agy 좌석 있음: 수집기 틱이 accounts 락에서 멈췄다(런타임 정지)");
+    }
+
+    /// TICKET=cysr1133-b-0101 P7 — 사용량 수집기의 한 차례가 막혀도(답 없는 폴더 · 여기서는 좌석 목록 잠금으로 흉내) 데몬의 실행기는 계속 돈다.
+    /// 일꾼이 하나인 실행기에서 잰다: 수집기가 실행기 위에서 돌면 아래 세기가 멈춘다.
+    #[test]
+    fn cysr1133_a_stuck_usage_tick_does_not_stop_the_runtime() {
+        assert!(poll_secs() <= 2, "시험 전제: 첫 차례가 4초 안에 온다");
+        let d = tick_daemon("stuck");
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let held = d.surfaces.lock().unwrap();
+        {
+            let d = d.clone();
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                rt.block_on(async {
+                    spawn_usage_collector(d);
+                    // 첫 차례(기본 2초)를 지나 4초까지 살아 있어야 끝난다.
+                    for _ in 0..40 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                });
+                let _ = tx.send(());
+            });
+        }
+        let alive = rx.recv_timeout(Duration::from_secs(12)).is_ok();
+        std::mem::forget(held); // 잠근 채 둔다 — 풀면 수집기가 시험이 끝난 뒤에도 돌며 이 컴퓨터의 진짜 대화 기록을 읽는다
+        assert!(Arc::strong_count(&d) >= 2, "수집기가 뜨지 않았다");
+        assert!(alive, "수집기 한 차례가 막히자 데몬 실행기가 함께 멈췄다");
     }
 
     /// ★fatal-fix W5: Windows 에는 agy 언어 서버 포트를 찾을 길(lsof·agy 로그의 포트 줄)이 없다 — RPC 경로가 구조적으로

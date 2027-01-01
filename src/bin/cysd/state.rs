@@ -5205,6 +5205,8 @@ pub struct Daemon {
     /// ★조각 1: topology.json 을 읽지 못해 저장을 건너뛴 변경이 남아 있다. 저장이 성공하면 내려간다.
     /// watchdog 틱과 정상 종료 직전이 이 값을 보고 다시 저장한다(`persist_topology_if_dirty`).
     pub topology_dirty: AtomicBool,
+    /// 좌석 기록 쓰기가 잇달아 실패한 수(성공 = 0) — 두 번째에서 사람에게 한 번 알린다.
+    pub topology_write_fails: std::sync::atomic::AtomicU32,
     /// ★조각 1: `Some` = 시작 때 topology.json 을 읽지 못해 디스크 묘비를 아직 모른다. 안의 집합은 그동안 메모리에서
     /// 해제한 역할이다 — 읽히게 된 첫 저장이 (디스크 − 이 집합) 을 메모리에 합치고 `None` 으로 내린다.
     /// 락 순서: `tombstones` → 이 락(해제 기록과 합치기가 어긋나지 않게 둘을 함께 쥔다).
@@ -7385,10 +7387,15 @@ impl Daemon {
                         }
                     }
                 }
+                // ★1.1.33(TICKET=cysr1133-b-0101 P6) 바꾸기 앞에 내용을 디스크에 확정한다 — 아니면 켜는 순간의 정전이 승인 기록을 빈 파일로 남긴다.
+                //   쓰던 손잡이로 한다(읽기로 다시 연 손잡이는 윈도우가 거절한다).
+                ok = ok && f.sync_all().is_ok();
                 if !ok {
                     eprintln!("[cysd] feed.jsonl 압축 건너뜀 — 임시 파일 쓰기 실패(원본 그대로)");
                 } else if let Err(e) = std::fs::rename(&tmp, &feed_path) {
                     eprintln!("[cysd] feed.jsonl 압축 건너뜀 — 교체(rename) 실패(원본 그대로): {e}");
+                } else {
+                    let _ = cys::update::journal::sync_dir(&dir); // 이름이 바뀐 것까지(최선 노력) — 이 뒤의 새 줄은 새 파일에 붙는다
                 }
             }
         }
@@ -7614,6 +7621,7 @@ impl Daemon {
             last_persisted_tombstones: Mutex::new(start_tombstones.last_persisted),
             topology_write: Mutex::new(()),
             topology_dirty: AtomicBool::new(false),
+            topology_write_fails: std::sync::atomic::AtomicU32::new(0),
             // 벡터-9 방어심화: 기동 시 master 미승계 → None (첫 claim_role("master")에서 기록).
             master_claimed_at: Mutex::new(None),
             feed_items: Mutex::new(restored),
@@ -10566,6 +10574,7 @@ const ALERT_MACHINERY_MARKERS: &[&str] = &[
     "health.alert",
     "health.action",
     "health.storm",
+    "alert.rate_limit",
     "watchdog.",
     "add-health-rule",
     "health-rules",
@@ -14315,6 +14324,10 @@ mod tests {
             judge("health.alert rule=rate_limited line=\"rate limit\"", "rate_limited"),
             Some("alert-machinery-token")
         );
+        // TICKET=cysr1133-b-0101 P2 — 우리 한도 경보의 사건 이름은 진짜 한도 걸림이 아니다(뒤의 말이 짧아도).
+        for line in ["alert.rate_limit 3건", "{\"name\":\"alert.rate_limit\",\"surface_id\":4}"] {
+            assert_eq!(judge(line, "rate_limited"), Some("alert-machinery-token"), "{line}");
+        }
         // ② 룰 이름 언급(식별자 꼴)
         assert_eq!(
             judge("token_expired 룰 확인 요망 — token expired", "token_expired"),
@@ -18467,6 +18480,30 @@ mod u10_feed_restart_tests {
         use std::io::Write as _;
         let mut f = std::fs::OpenOptions::new().append(true).create(true).open(feed).unwrap();
         f.write_all(raw).unwrap();
+    }
+
+    /// TICKET=cysr1133-b-0101 P6 — 켤 때의 압축은 임시 파일이 디스크에 **확정된 뒤에만** 원본과 바꾼다. `/dev/null` 은 쓰기는 되고
+    /// 확정(fsync)은 거절하는 파일이라, 확정을 안 보면 승인 기록이 통째로 빈 것으로 바뀐다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr1133_feed_compaction_keeps_the_original_when_it_cannot_be_flushed() {
+        let (td, sock) = scratch_sock("cysr1133flush");
+        let dir = state_dir(&sock);
+        let feed = dir.join("feed.jsonl");
+        // 같은 항목 두 줄 — 압축이 정말 돌면 한 줄이 된다.
+        let body = serde_json::to_string(&item("keep-me", "permission", "pending", now_epoch())).unwrap() + "\n";
+        std::fs::write(&feed, body.repeat(2)).unwrap();
+        std::os::unix::fs::symlink("/dev/null", dir.join("feed.jsonl.tmp")).unwrap();
+        let d = Daemon::new(sock.clone());
+        assert!(d.feed_items.lock().unwrap().iter().any(|i| i.request_id == "keep-me"));
+        drop(d);
+        assert_eq!(std::fs::read_to_string(&feed).unwrap(), body.repeat(2), "확정되지 않은 임시 파일이 승인 기록을 덮었다");
+        // 걸림이 없어지면 다음 시작에 평소처럼 압축된다.
+        std::fs::remove_file(dir.join("feed.jsonl.tmp")).unwrap();
+        drop(Daemon::new(sock.clone()));
+        assert_eq!(std::fs::read_to_string(&feed).unwrap().lines().count(), 1, "걸림이 없어졌는데 압축되지 않았다");
+        assert!(!dir.join("feed.jsonl.tmp").exists(), "압축이 끝나지 않았다");
+        cleanup(&td, &sock);
     }
 
     /// N7 ① 끝 줄이 줄바꿈 없이 끊긴 뒤 다음 append — 다음 항목이 끊긴 조각에 붙어 재시작 때 사라지면 안 된다.

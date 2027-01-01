@@ -44,7 +44,7 @@
 | 1 | 자기 예약 wake (`cys schedule add --text "[wakeup] 다음 액션 착수" --to master`) | 예약 문장이 stdin으로 돌아와 '오너 프롬프트'로 기록 | 배달 원장 기록 `schedule.rs::inject` + 발화 시 라벨 강제 `schedule.rs::ensure_machine_label` |
 | 2 | 워커·CEO 완료 push (`cys send --to master "…"`) | 첫 위임 사이클 직후 게이트가 항구 개방 | 배달 원장 기록 `handlers.rs::surface.send_text`(Data/Inject 양 분기) |
 | 3 | 큐 배달(watchdog `--queued`) | 조용해진 pane에 자동 배달된 문장이 오너 입력과 구별 불가 | `governance.rs` 큐 배달자 (Origin::Queue) |
-| 4 | 승인 Feed의 CEO 자동 라우팅 주입 | 동상 | `handlers.rs` Feed 라우팅 (Origin::Feed) |
+| 4 | 승인 Feed의 CEO 자동 라우팅 주입 | 동상 | (1.1.33 에서 길 자체를 걷음 — 주입 0) |
 | 5 | 외부 채널(inbox) 봉투 주입 | 동상 | `channels.rs` 봉투 주입 (Origin::Channel) |
 | 6 | 빈 좌석 승계 고지 주입 | 동상 | `handlers.rs` 좌석 승계 (Origin::SeatTakeover) |
 | 7 | **라벨 누락·변형** (라벨 없는 push, 중첩 대괄호·라벨 내 개행·80자 초과·전각 대괄호) | 판별 근거가 문자열 라벨 정규식 **하나**뿐이었다 | 층1이 라벨과 무관하게 해시로 판정 + 층2 규칙 교체(`javis_mission.py::has_machine_label`/`_label_head`) |

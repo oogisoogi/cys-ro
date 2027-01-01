@@ -9689,12 +9689,11 @@ pub(crate) fn queue_quiesce_hold_secs() -> u64 {
         .unwrap_or(QUEUE_QUIESCE_HOLD_DEFAULT_SECS)
 }
 
-/// 설계 H 가 판정을 거는 생산자 다섯(노브 `CYS_MACHINE_INJECT_HOLD` 의 토큰).
+/// 설계 H 가 판정을 거는 생산자 넷(노브 `CYS_MACHINE_INJECT_HOLD` 의 토큰).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MachineInjector {
     Schedule,
     Channel,
-    Ceo,
     Supervisor,
     /// ★(0.14.52 · S-a C6d) no producer any more (the takeover notice is event-only); the knob token `takeover` stays accepted so
     /// existing `CYS_MACHINE_INJECT_HOLD` values keep their meaning.
@@ -9707,7 +9706,6 @@ impl MachineInjector {
         match self {
             Self::Schedule => "schedule",
             Self::Channel => "channel",
-            Self::Ceo => "ceo",
             Self::Supervisor => "supervisor",
             Self::Takeover => "takeover",
         }
@@ -18432,12 +18430,6 @@ mod tests {
             let w = body.find("write_tx").expect("schedule inject_on 주입 지점");
             assert!(g < h && h < w, "schedule inject_on 빈 좌석 보류가 주입보다 뒤");
         }
-        let h = include_str!("handlers.rs");
-        let a = h.find(") -> CeoDelivery {").expect("CEO 배달 함수");
-        let body = &h[a..a + h[a..].find("\n}\n").unwrap()];
-        let g = body.find("agent_seat_vacant_now(&surface)").expect("CEO 경로 즉시 프로브 미배선");
-        let w = body.find("write_tx").expect("CEO 주입 지점");
-        assert!(g < w, "CEO 경로 프로브가 주입보다 뒤");
     }
 
     /// 배선 핀: 직접 주입 경로(비-human)가 즉시 프로브를 거쳐 보류·큐 적재·이벤트를 낸다.
@@ -40846,7 +40838,7 @@ mod h_machine_hold_tests {
             "목록 = 그 축만 · 미지 토큰 무시"
         );
         use MachineInjector::*;
-        const ALL: [MachineInjector; 5] = [Schedule, Channel, Ceo, Supervisor, Takeover];
+        const ALL: [MachineInjector; 4] = [Schedule, Channel, Supervisor, Takeover];
         for p in ALL {
             for on in [None, Some(""), Some("1"), Some("all"), Some("ALL"), Some("on")] {
                 assert!(machine_hold_enabled_from(on, p), "{on:?} → {} 켜짐", p.name());
@@ -40855,15 +40847,14 @@ mod h_machine_hold_tests {
                 assert!(!machine_hold_enabled_from(off, p), "{off:?} → {} 꺼짐", p.name());
             }
         }
-        let list = Some("schedule, ceo");
+        let list = Some("schedule, ceo"); // 걷은 생산자의 이름이 남은 설정도 나머지 뜻은 그대로다
         assert!(machine_hold_enabled_from(list, Schedule));
-        assert!(machine_hold_enabled_from(list, Ceo));
         assert!(!machine_hold_enabled_from(list, Channel), "목록 밖 = HEAD 동작");
         assert!(!machine_hold_enabled_from(list, Supervisor));
         assert!(!machine_hold_enabled_from(list, Takeover));
         assert!(!machine_hold_enabled_from(Some("bogus"), Channel), "미지 토큰만 = 전부 HEAD");
         let names: Vec<&str> = ALL.iter().map(|p| p.name()).collect();
-        assert_eq!(names, ["schedule", "channel", "ceo", "supervisor", "takeover"]);
+        assert_eq!(names, ["schedule", "channel", "supervisor", "takeover"]);
         // 노브 경유(덮개) — 실제 읽기 함수가 해석기와 같은 값을 낸다.
         let _k = HKnobGuard::set(&[("CYS_MACHINE_INJECT_HOLD", "channel")]);
         assert!(machine_hold_enabled(Channel));
@@ -41268,7 +41259,6 @@ mod h_machine_hold_tests {
             //   스스로 `guard: None` 을 싣지 않는다 — 생산자 집합에서 빠지고 그 입구가 대신 든다(시험 삭제 아님 · 판정 →
             //   입구 순서는 아래 순서 핀이 그대로 본다).
             "schedule::inject_on",
-            "handlers::deliver_to_ceo",
             // ★(R3SH-3) 통보 줄 쓰기가 즉시·미룬 재시도 공용 `pane_notice_line` 으로 모였다 — 두 호출자가 모두 그 앞에서
             //   `pane_notice_hold`(H0) 를 판정한다(아래 순서 핀).
             "boot_supervisor::pane_notice_line",
@@ -41321,10 +41311,6 @@ mod h_machine_hold_tests {
             ("channels", include_str!("channels.rs"), "deliver_new_inbox_with", "SET state='injected'", "inject_master_confirmed("),
             ("channels", include_str!("channels.rs"), "redeliver_unacked", "master_hold(", "redelivered=redelivered+1"),
             ("channels", include_str!("channels.rs"), "redeliver_unacked", "redelivered=redelivered+1", "inject_master_confirmed("),
-            // H4 — CEO 자동결재: 하드축 판정이 원장 선기록·주입보다 앞.
-            ("handlers", include_str!("handlers.rs"), "deliver_to_ceo", "machine_direct_hold(", "record_audited("),
-            //   ★(0.14.52 · S-a C6c) the CEO route hands ONE checked agent request (`WriteReq::Agent`).
-            ("handlers", include_str!("handlers.rs"), "deliver_to_ceo", "machine_direct_hold(", "WriteReq::Agent"),
             // H5 — 부트 감독자 무스폰 통보: 하드축 판정이 원장 선기록·주입보다 앞(feed 는 그보다 앞 · 무조건).
             //   ★(R3SH-3) 판정은 `pane_notice_hold`(H0) · 쓰기는 `pane_notice_line`(원장 선기록 → 주입) — 즉시 경로와 미룬
             //   재시도 경로 모두 판정이 쓰기보다 앞이다.
@@ -41369,8 +41355,9 @@ mod h_machine_hold_tests {
     /// 윈도우에서도 돈다(R1·R2 의 좌석 동작 자체는 윈도우 검체 없음 — HANDOFF §11 📌). Renamed `_of_56`.
     /// ★(1.1.25 · TICKET=cysr-1125-merge-1223) 56 → **57**: class A +1(자동 모드 확인 창 위에서 제출 Return 을 보류하는 검체 · cysr-1125-modal-tail-1223). 새 검체라 윈도우 검증력을
     /// 줄이지 않는다(그 창의 판독과 알림 검체는 윈도우에서도 돈다). Renamed `_of_57`.
+    /// ★(1.1.33 · TICKET=codex-burn54-0101 · P13) 62 → **59**: class B −3(CEO 자동 결재 배달의 h4 셋 — 그 길을 걷어 검체도 함께 사라짐). Renamed `_of_59`.
     #[test]
-    fn r2f_dm_windows_ignore_attributes_are_exactly_the_decided_set_of_62() {
+    fn r2f_dm_windows_ignore_attributes_are_exactly_the_decided_set_of_59() {
         const REASON_A: &str = "S21 제출 정착·창 위 CR 보류는 유닉스 한정(send_settle_applies)";
         const REASON_B: &str = "윈도우 기본 H 마스크는 draft 축을 끈다(hold_axes_default(true)) — 이 검체는 유닉스 기본(draft 축) 동작을 본다";
         const REASON_C: &str = "좌석 명령이 POSIX 셸 문법";
@@ -41404,9 +41391,6 @@ mod h_machine_hold_tests {
             ("governance", "h0_machine_residue_is_not_a_draft", 'B'),
             ("governance", "h0_own_inject_in_flight_is_not_a_draft", 'B'),
             ("governance", "h0_stale_pending_alone_never_holds", 'B'),
-            ("handlers", "h4_burst_second_approval_not_held_by_own_paste", 'B'),
-            ("handlers", "h4_ceo_hard_axes_escalate", 'B'),
-            ("handlers", "h4_cross_socket_residue_routes_to_ceo", 'B'),
             ("schedule", "h2_cross_socket_residue_stays_direct", 'B'),
             ("schedule", "h2_diverted_item_survives_daemon_restart", 'B'),
             ("schedule", "h2_long_draft_hold_is_visible_as_starved", 'B'),
@@ -41447,7 +41431,7 @@ mod h_machine_hold_tests {
             ("order_note_1126_tests", "order_note_goes_on_the_last_line_only", 'C'),
             ("order_note_1126_tests", "order_note_is_absent_when_it_would_be_wrong", 'C'),
         ];
-        assert_eq!(want.len(), 62, "결정한 집합은 62건(25 + 18 + 16 + 3)");
+        assert_eq!(want.len(), 59, "결정한 집합은 59건(25 + 15 + 16 + 3)");
         let needle = concat!("#[cfg_attr(not(unix), ", "ignore = \"");
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bin/cysd");
         let mut got: Vec<(String, String, char)> = Vec::new();
@@ -41474,7 +41458,7 @@ mod h_machine_hold_tests {
         got.sort();
         let mut want_sorted: Vec<(String, String, char)> = want.iter().map(|(a, b, c)| (a.to_string(), b.to_string(), *c)).collect();
         want_sorted.sort();
-        assert_eq!(got.len(), 62, "윈도우 `ignore` 가 {}건이다(결정 62건) — 새로 더했거나 뺐다: {got:?}", got.len());
+        assert_eq!(got.len(), 59, "윈도우 `ignore` 가 {}건이다(결정 59건) — 새로 더했거나 뺐다: {got:?}", got.len());
         assert_eq!(got, want_sorted, "윈도우 `ignore` 집합이 결정한 57건과 다르다 — 목록과 `ignore` 사유를 함께 고쳐라");
     }
 }

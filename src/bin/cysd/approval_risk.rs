@@ -10,7 +10,7 @@
 /// 승인 요청 위험 클래스. cysd가 title·body에서 파생한다(자기신고 무관).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RiskClass {
-    /// 저위험·가역(검증·학습추천 등) — flag ON일 때만 CEO 자동결재 대상.
+    /// 저위험·가역(검증·학습추천 등) — 표시용 등급이다(사람 결재 · CEO 좌석 자동 배달은 1.1.33 에서 걷음).
     AutoEligible,
     /// 파괴·외부발행·크레딧·미지 패턴 — v1 사람 결재 유지(fail-closed).
     HighRisk,

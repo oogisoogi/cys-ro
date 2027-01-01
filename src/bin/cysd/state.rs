@@ -3977,8 +3977,8 @@ pub struct Config {
     /// (E-a) 동시 살아있는 worker-* 한도. 0=무제한 = **기본값**(오너 정책 2026-10-20 「워커 수 제한 없음」).
     /// `CYS_MAX_ACTIVE_WORKERS=<N>` 을 주면 그 숫자를 상한으로 존중한다 — [`max_active_workers_from`].
     pub max_active_workers: usize,
-    /// W3 CEO 자동결재 라우팅 게이트. 기본 OFF(미설정) — 현행 동작 100% 보존(C-4 부트스트랩
-    /// 안전). ON일 때만 risk=auto 항목을 CEO 좌석으로 즉시 배달한다. `CYS_APPROVE_AUTO_ROUTE=1`.
+    /// W3 결재 집계·감사·사람 전용 요청의 즉시 소환 게이트. 기본 OFF(미설정). `CYS_APPROVE_AUTO_ROUTE=1`.
+    /// (이름은 옛 것이다 — CEO 좌석으로 자동 배달하던 길은 1.1.33 에서 걷었다.)
     pub approve_auto_route: bool,
 }
 

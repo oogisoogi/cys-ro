@@ -248,8 +248,6 @@ pub enum Origin {
     Queue,
     /// schedule 잡 발화(schedule::inject)
     Schedule,
-    /// 승인 Feed 의 CEO 자동 라우팅 주입
-    Feed,
     /// 외부 채널(inbox) 봉투 주입
     Channel,
     /// 빈 좌석 승계 고지(`# [cys] …` 주석 주입)
@@ -300,7 +298,6 @@ impl Origin {
             Origin::Send => "send",
             Origin::Queue => "queue",
             Origin::Schedule => "schedule",
-            Origin::Feed => "feed",
             Origin::Channel => "channel",
             Origin::SeatTakeover => "seat_takeover",
             Origin::Boot => "boot",

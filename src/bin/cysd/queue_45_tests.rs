@@ -476,3 +476,15 @@ fn cysr_1131_47_takeover_leaves_a_reassigned_seat() {
         }
     });
 }
+
+/// 앞 판은 Bearer 다음 낱말을 값으로 보고 먹어, 그것이 다음 비밀값의 이름이면 이름만 지우고 값을 남긴다.
+#[test]
+fn cysr_1131_49_bearer_keeps_the_next_name() {
+    for text in ["token_type: Bearer access_token: EXAMPLEEXAMPLE01 뒤의 글", "token: Bearer 비밀번호: EXAMPLE01 뒤의 글", "token_type: Bearer  api_key = EXAMPLE01 뒤의 글"] {
+        let out = crate::dropped_text::scrub(text);
+        assert!(!out.contains("EXAMPL") && out.contains("뒤의 글"), "{text} → {out}");
+    }
+    // 짝: Bearer 의 값은 그대로 가린다.
+    let out = crate::dropped_text::scrub("token: Bearer EXAMPLEEXAMPLE01 뒤의 글");
+    assert!(!out.contains("EXAMPL") && out.contains("뒤의 글"), "{out}");
+}

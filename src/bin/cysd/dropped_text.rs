@@ -102,7 +102,7 @@ fn mask_named(text: &str, masked: &mut bool) -> String {
     let (mut out, mut from) = (String::with_capacity(text.len()), 0);
     while let Some(m) = name.captures_at(text, from) {
         let (all, gap) = (m.get(0).expect("0번"), m.get(1).expect("1번"));
-        let end = all.end() + secret_len(&text[all.end()..], !gap.as_str().contains('\n'));
+        let end = all.end() + secret_len(&text[all.end()..], !gap.as_str().contains('\n'), name);
         out.push_str(&text[from..all.start()]);
         if end == all.end() {
             out.push_str(all.as_str());
@@ -119,12 +119,15 @@ fn mask_named(text: &str, masked: &mut bool) -> String {
 /// 값의 길이. 이름과 **같은 줄**에서 따옴표로 묶이고 **닫힌** 값만 닫는 따옴표까지 — 빈칸이 든 비밀번호의 뒤쪽이 남지 않게. 그 밖(다음 줄 · 안 닫힘 · 맨 글)은 첫
 /// 낱말뿐이다(멀쩡한 문장까지 지우지 않게). 글 속에 옮겨 적은 JSON 은 따옴표 앞에 역빗금이 붙는다: 여는 쪽이 `k` 개면 닫는 쪽은 `k` 개이거나 거기에 값 끝의
 /// 역빗금(`2(k+1)` 개씩)이 더 붙은 것이고, 그 밖의 수는 값 안의 따옴표다.
-fn secret_len(value: &str, same_line: bool) -> usize {
+fn secret_len(value: &str, same_line: bool, name: &regex::Regex) -> usize {
     let mut word = value.find(char::is_whitespace).unwrap_or(value.len());
     if same_line && value[..word].eq_ignore_ascii_case("bearer") {
         // `token: Bearer 값` — Bearer 만 지우면 뒤의 Bearer 규칙이 못 알아보고 값이 남는다.
         let rest = value[word..].trim_start_matches([' ', '\t']);
-        word = value.len() - rest.len() + rest.find(char::is_whitespace).unwrap_or(rest.len());
+        // 다음 낱말이 또 다른 비밀값의 이름이면(`token_type: Bearer access_token: 값`) 먹지 않는다 — 이름만 지우면 그 값이 남는다.
+        if !name.find(rest).is_some_and(|m| m.start() == 0) {
+            word = value.len() - rest.len() + rest.find(char::is_whitespace).unwrap_or(rest.len());
+        }
     }
     let k = value.len() - value.trim_start_matches('\\').len();
     let Some(open) = value[k..].chars().next().filter(|_| same_line) else { return word };

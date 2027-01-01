@@ -4027,6 +4027,7 @@ pub fn persist_topology(daemon: &Arc<Daemon>) {
     // ★조각 1: 쓰기 실패도 밀린 저장이다(watchdog 틱·종료 전 저장이 다시 시도한다). 표시는 실제로 써졌을 때만 내린다.
     match write_json_atomic(&dir, "topology.json", &content) {
         Ok(()) => {
+            daemon.topology_write_fails.store(0, Ordering::SeqCst);
             if daemon.topology_dirty.swap(false, Ordering::SeqCst) {
                 eprintln!("[cysd] 미뤘던 topology.json 저장을 반영했다.");
             }
@@ -4034,6 +4035,15 @@ pub fn persist_topology(daemon: &Arc<Daemon>) {
         Err(e) => {
             if !daemon.topology_dirty.swap(true, Ordering::SeqCst) {
                 eprintln!("[cysd] topology.json 쓰기 실패({e}) — 다시 시도한다.");
+            }
+            // 한 번 삐끗한 것(윈도우에서 다른 프로그램이 파일을 잠깐 연 때)은 5초 안에 저절로 낫는다 — 잇단 두 번째에서만 부른다.
+            if daemon.topology_write_fails.fetch_add(1, Ordering::SeqCst) == 1 {
+                daemon.push_feed_notification(
+                    "error",
+                    "좌석 기록을 저장하지 못했어요",
+                    "컴퓨터의 남은 저장 공간을 봐 주세요. 저장될 때까지 스스로 다시 해 봅니다. 그 앞에 컴퓨터를 끄면 지금 창들의 대화가 이어지지 않을 수 있어요.",
+                    None,
+                );
             }
         }
     }
@@ -34227,6 +34237,42 @@ mod tests {
         assert_eq!(v["tombstones"], json!(["closed-r"]), "다시 시도가 변경을 반영하지 않았다: {v}");
         assert!(v["entries"].as_array().unwrap().iter().any(|e| e["role"] == "probe-a"), "다시 시도가 저장 핀을 잃었다: {v}");
         assert!(!daemon.topology_dirty.load(AtomicOrdering::SeqCst), "성공한 저장 뒤에도 표시가 남았다");
+    }
+
+    /// TICKET=cysr1133-b-0101 P6 — 좌석 기록을 못 쓰면 사람에게 정확히 한 번 알린다(잇단 두 번째 실패에서 한 번 · 낫고 나서 또 실패하면 다시 한 번).
+    #[cfg(unix)]
+    #[test]
+    fn cysr1133_a_failed_topology_write_tells_the_person_once() {
+        let daemon = drill_daemon("topo-write-notice");
+        let dir = crate::state::state_dir(&daemon.socket_path);
+        seed_topology_with_pin(&dir.join("topology.json"));
+        let seq = daemon.bus.latest_seq();
+        let told = || (
+            daemon.feed_items.lock().unwrap().iter().filter(|i| i.title == "좌석 기록을 저장하지 못했어요").count(),
+            daemon.bus.replay_after(seq).iter().filter(|e| e["name"] == "feed.item.created" && e["payload"]["title"] == "좌석 기록을 저장하지 못했어요").count(),
+        );
+        let fail = |times: usize| {
+            set_mode(&dir, 0o500);
+            for _ in 0..times {
+                persist_topology(&daemon);
+            }
+            set_mode(&dir, 0o700);
+        };
+        // 한 번 삐끗하고 다음에 저장되면(윈도우에서 다른 프로그램이 파일을 잠깐 연 때) 사람을 부르지 않는다.
+        for _ in 0..2 {
+            fail(1);
+            persist_topology_if_dirty(&daemon);
+        }
+        assert_eq!(told(), (0, 0), "곧 나은 실패로 사람을 불렀다");
+        for (nth, want) in [(1, 0), (2, 1), (3, 1), (4, 1)] {
+            fail(1);
+            assert_eq!(told(), (want, want), "잇단 {nth}번째 쓰기 실패의 알림(목록 · 화면 사건)");
+        }
+        persist_topology_if_dirty(&daemon);
+        assert!(!daemon.topology_dirty.load(AtomicOrdering::SeqCst), "시험 전제: 다시 저장됨");
+        assert_eq!(told(), (1, 1), "저장된 뒤에 또 알렸다");
+        fail(3);
+        assert_eq!(told(), (2, 2), "나은 뒤의 새 실패를 알리지 않았다");
     }
 
     /// UTF-8 이 아닌 내용은 읽기 오류가 아니라 손상이다 — 재시도로 낫지 않으므로 지금처럼 격리한다.

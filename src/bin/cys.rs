@@ -51115,15 +51115,19 @@ Check the spelling of the name, or if a path was included, verify that the path 
             short.was.extend(before);
         }
         let mut next = CycleShort::default();
-        std::fs::write(&b[0], "b").unwrap();
+        std::fs::write(&b[0], "처음 글").unwrap();
         cycle_keep_before(&state, role, &b, &mut next);
         assert_eq!(std::fs::read_to_string(kept(&a[0])).unwrap(), long);
         next.was = cycle_sizes_before(&b, &next).unwrap();
         next.refusals = 1;
-        std::fs::write(&b[0], "바뀜").unwrap();
+        std::fs::write(&b[0], "짧음").unwrap();
         cycle_keep_before(&state, role, &[a[0].clone(), b[0].clone()], &mut next);
         assert_eq!(std::fs::read_to_string(kept(&a[0])).unwrap(), "끝");
-        assert_eq!(std::fs::read_to_string(kept(&b[0])).unwrap(), "b");
+        assert_eq!(std::fs::read_to_string(kept(&b[0])).unwrap(), "처음 글", "잘린 글이 처음 사본을 덮었다");
+        // ★1.1.32(w20-cysr-65): 거절된 뒤 사람이 더 쓴 글은 사본에도 담긴다.
+        std::fs::write(&b[0], "처음 글에 더 쓴 글").unwrap();
+        cycle_keep_before(&state, role, &b, &mut next);
+        assert_eq!(std::fs::read_to_string(kept(&b[0])).unwrap(), "처음 글에 더 쓴 글");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -64780,8 +64784,11 @@ mod b360_tests {
         let file = pack.dir.join("_round").join(name);
         std::fs::create_dir(pack.dir.join("_round/REVIEWER_TODO.md")).unwrap();
         let state = pack.dir.join("pack/state");
-        let copy = cycle_before_copy(&state, name, file.to_str().unwrap());
-        let marker = state.join(format!("cycle-short.{name}.json"));
+        // 기록과 사본의 이름에는 레인(소켓)의 지문이 든다 — 진짜 좌석처럼 회차마다 같은 소켓을 쓴다.
+        let seat = std::path::PathBuf::from(format!("/tmp/.b360c65-{}", std::process::id()));
+        let key = cycle_record_role(&pack.dir.join("pack"), &seat.join("d.sock"), name);
+        let copy = cycle_before_copy(&state, &key, file.to_str().unwrap());
+        let marker = state.join(format!("cycle-short.{key}.json"));
         std::fs::create_dir_all(&state).unwrap();
         std::fs::write(&marker, "{").unwrap(); // 깨진 기록 하나로 저장 지시가 막혔다.
         let mut original = vec![b'a'; 12_000];
@@ -64798,7 +64805,8 @@ mod b360_tests {
             let cwd = pack.dir.clone();
             let save = file.clone();
             let mut draft = false;
-            let daemon = R2cDaemon::start(move |method, p| match method {
+            let _ = std::fs::remove_dir_all(&seat);
+            let daemon = R2cDaemon::start_in(seat.clone(), move |method, p| match method {
                 "surface.list" => r2c_ok(json!({"surfaces": [{
                     "surface_id":7, "surface_ref":"surface:7", "role":"worker", "agent":"claude",
                     "exited":false, "awakened_at":1.0, "cwd":cwd, "pending_input_bytes":u8::from(draft),

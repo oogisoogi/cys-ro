@@ -1311,7 +1311,8 @@ const ANSWER_MARKS: [char; 3] = ['⏺', '●', '⎿'];
 ///   ⓐ 서명 갈래가 [`SENT_ECHO_KINDS`] 안이고 커서가 종료 선택지 위가 아니다.
 ///   ⓑ 맨 아래에 **닫힌 빈 입력 상자**가 있다: 마지막 마커 행이 비었고, 바로 위가 윗선(이름표 윗선 포함), 바로 아래가 아랫선이다.
 ///      확인 창은 입력 상자 자리에 그려지므로 둘은 함께 있지 않다. 서명은 모두 그 상자보다 위다.
-///   ⓒ 서명을 만든 마커 행마다, 그 아래 첫 본문 행이 답이다([`ANSWER_MARKS`]). 답이 없는 행은 그리는 중인 창과 가를 수 없다.
+///   ⓒ 서명을 만든 마커 행마다, 글이 그 행에 있고(다음 줄로 접힌 선택지가 아님) 그 아래 첫 본문 행이 답이다([`answered_below`]). 답이
+///      없는 행은 그리는 중인 창과 가를 수 없다. 서명은 그 행부터 다음 마커 행까지를 놓고 본다 — 한 행만 보면 접힌 라벨을 놓친다.
 /// 재주입 판([`modal_left_behind`])보다 엄하다 — 부트의 미탐은 「확인 창에 지시를 붙여 넣음」 이라서다.
 pub fn modal_is_sent_message_echo(sig: &ModalSignature, screen: &str, marker: &str) -> bool {
     if marker.is_empty() || sig.cursor_on_exit || !sig.kinds.iter().all(|k| SENT_ECHO_KINDS.contains(k)) {
@@ -1332,25 +1333,42 @@ pub fn modal_is_sent_message_echo(sig: &ModalSignature, screen: &str, marker: &s
         let l = lines[li - 1];
         (!l.starts_with(char::is_whitespace) && is_rule_line(l)) || is_labelled_top_border(l, marker, width)
     };
-    top && (0..li).all(|k| {
-        let l = lines[k];
-        if !l.contains('❯') && !l.contains(marker) {
-            return true;
-        }
-        // 그 행 하나만 놓고도 서명이 서는 행 = 창으로 읽힌 행이다(접힌 라벨의 첫 행도 여기 걸린다).
-        modal_signature_with_marker(l, Some(marker)).is_none() || (l.starts_with(marker) && answered_below(&lines[k + 1..li]))
+    let led = |l: &str| l.contains('❯') || l.contains(marker);
+    top && (0..li).filter(|k| led(lines[*k])).all(|k| {
+        let end = (k + 1..li).find(|j| led(lines[*j])).unwrap_or(li);
+        modal_signature_with_marker(&lines[k..end].join("\n"), Some(marker)).is_none()
+            || lines[k].strip_prefix(marker).is_some_and(|said| !said.trim().is_empty() && answered_below(said, &lines[k + 1..end]))
     })
 }
 
-/// 보낸 말의 행 아래 첫 본문 행이 답인가 — 빈 줄과 들여쓴 이어짐 행(여러 줄로 보낸 말)은 건너뛴다.
-fn answered_below(rows: &[&str]) -> bool {
+/// 보낸 말(`said` = 마커 뒤의 글) 아래 첫 본문 행이 답인가 — 빈 줄과 들여쓴 이어짐 행(여러 줄로 보낸 말)은 건너뛴다.
+///
+/// 번호 항목은 확인 창의 선택지와 꼴이 같으므로 더 본다: 항목 글이 `Yes` · `No` 로 시작하면 선택지로 보고, 번호 항목이 이어지면 **빈 줄
+/// 뒤 첫 칸**의 답만 인정한다(창 아래에 남은 옛 결과 줄 `⎿` 을 답으로 읽지 않게).
+fn answered_below(said: &str, rows: &[&str]) -> bool {
+    let choice = |l: &str| {
+        let t = l.trim_start();
+        is_numbered_item_row(t) && t.split_once('.').is_some_and(|(_, x)| ["Yes", "No"].iter().any(|w| {
+            x.trim_start().strip_prefix(w).is_some_and(|r| !r.starts_with(char::is_alphanumeric)) // 「Notes …」 는 선택지가 아니다
+        }))
+    };
+    if choice(said) {
+        return false;
+    }
+    let (mut items, mut blank) = (false, false);
     for l in rows {
-        if l.trim_start().starts_with(ANSWER_MARKS) {
-            return true;
+        if l.trim().is_empty() {
+            blank = true;
+            continue;
         }
-        if !l.trim().is_empty() && !l.starts_with(char::is_whitespace) {
+        if l.trim_start().starts_with(ANSWER_MARKS) {
+            return !items || (blank && l.starts_with(ANSWER_MARKS));
+        }
+        if choice(l) || !l.starts_with(char::is_whitespace) {
             return false;
         }
+        items |= is_numbered_item_row(l);
+        blank = false;
     }
     false
 }
@@ -3859,7 +3877,7 @@ mod tests {
         let rule = "─".repeat(60);
         let label = format!("{} 작업 ─", "─".repeat(53));
         let mut fails: Vec<String> = Vec::new();
-        for said in ["1. 설교 원고 다듬어 줘", "12. 마지막 항목만 다시", "2", "Yes", "No", "1. 첫째\n  2. 둘째\n  3. 셋째", "2.", "Not now"] {
+        for said in ["1. Notes 정리해 줘" ,"1. 설교 원고 다듬어 줘", "12. 마지막 항목만 다시", "2", "Yes", "No", "1. 첫째\n  2. 둘째\n  3. 셋째", "2.", "Not now"] {
             for answer in ["⏺ 네, 다 했습니다.", "● 네, 다 했습니다.", "  ⎿  Interrupted · What should Claude do instead?"] {
                 for top in [&rule, &label] {
                     let screen = n25_screen(said, answer, top);
@@ -3867,6 +3885,10 @@ mod tests {
                         // 전제: 서명 자체는 선다(이 검체가 재는 것은 그 뒤의 「지나간 말」 판정이다).
                         assert!(modal_signature(&s).is_some(), "전제 붕괴: 서명이 없다\n{s}");
                         for g in [&gates[..], &[][..]] {
+                            // 번호 목록으로 보낸 말은 첫 칸의 답만 인정한다(아래 반대쪽 시험의 「선택지 둘 + 끊김 줄」 과 가를 수 없다).
+                            if said.contains("\n  2. ") && answer.contains('⎿') {
+                                continue;
+                            }
                             if !judge(&boot_all_open(&s, g)).is_ready() {
                                 fails.push(format!("부트 보류: ❯ {said} / {answer}"));
                             }
@@ -3909,6 +3931,12 @@ mod tests {
             ("입력 상자에 글이 있음".into(), format!("{echo}{rule}\n❯ 1. Yes\n{below}")),
             ("지나간 말 아래 진짜 창".into(), format!("{echo}{rule}\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel · Tab to amend\n")),
             ("들여쓴 커서 행은 에코가 아님".into(), n25_screen("x", " ❯ 1. Yes\n⏺ 네.", &rule)),
+            // ↓ codex RV1: 라벨이 다음 줄로 접힌 커서 · 번호 항목 아래에 남은 옛 결과 줄.
+            ("접힌 종료 선택지".into(), format!("❯\n  No, exi\n{rule}\n❯ \n{below}")),
+            ("접힌 종료 선택지 + 답".into(), format!("❯\n  No, exi\n\n⏺ 네.\n\n{rule}\n❯ \n{below}")),
+            ("선택지 둘 + 끊김 줄".into(), format!("❯ 1. Yes\n  2. No\n  ⎿  Interrupted\n{rule}\n❯ \n{below}")),
+            ("선택지 둘 + 옛 답".into(), format!("❯ 1. Yes\n  2. No\n\n⏺ 네.\n\n{rule}\n❯ \n{below}")),
+            ("번호 항목에 바로 붙은 결과 줄".into(), format!("❯ 1. Dark mode\n  2. Light mode\n  ⎿  done\n{rule}\n❯ \n{below}")),
             ("종료 선택지".into(), n25_screen("No, exit", "⏺ 네.", &rule)),
             ("번호 붙은 종료 선택지".into(), n25_screen("1. No, exit", "⏺ 네.", &rule)),
             ("코퍼스 선택지 행".into(), n25_screen("1. Yes, I accept", "⏺ 네.", &rule)),

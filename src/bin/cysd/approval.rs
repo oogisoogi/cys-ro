@@ -723,8 +723,7 @@ fn random_32() -> Option<Vec<u8>> {
 ///   · 파괴 불가 — 구 writer 는 이 파일을 열지 않는다.
 ///   · 그리고 **구 데몬이 TTL 승인을 통과시키지도 못한다**(그 데몬은 `expires_at` 을 무시하므로
 ///     종전 배치에서는 만료된 승인을 무기한으로 오독했다). 못 보는 것이 오독보다 안전하다.
-/// 병합은 읽을 때 한 번(`load_records`), 분리는 쓸 때 한 번(`save_records`) 일어나므로 호출부는
-/// 종전 그대로다.
+/// 읽을 때 병합하고 저장할 때 만료 유무로 나누므로 호출부는 종전 그대로다.
 fn ttl_records_path() -> PathBuf {
     store_root().join(".cys").join("approvals-ttl.json")
 }
@@ -780,7 +779,7 @@ pub(crate) fn decode_records_text(content: &str) -> Result<Vec<ApprovalRecord>, 
 /// 공용을 쓰기 전에 죽음)에서만 생기고, 그때 살아 있는 사실은 만료를 포함한 TTL 판이다.
 pub fn load_records() -> Vec<ApprovalRecord> {
     // 읽기·파싱 실패는 **승인 없음**으로 답한다(fail-closed). 저장은 하지 않는다 —
-    // 그 결정은 `try_load_records` 를 직접 쓰는 `mutate_records` 가 한다.
+    // 그 결정은 읽기 실패를 구별하는 `mutate_records` 가 한다.
     try_load_records().unwrap_or_default()
 }
 
@@ -814,17 +813,26 @@ fn load_records_at(path: &std::path::Path) -> Result<Vec<ApprovalRecord>, String
 }
 
 /// [`load_records`] 의 **실패를 숨기지 않는** 판 — 두 저장소 중 하나라도 읽거나 파싱하지
-/// 못하면 `Err`. 되쓰기 여부를 결정하는 트랜잭션(`mutate_records`)만 이 판을 쓴다.
+/// 못하면 `Err`.
 pub fn try_load_records() -> Result<Vec<ApprovalRecord>, String> {
+    load_merged_records().map(|(records, _)| records)
+}
+
+/// 병합하면 보이지 않는 옛 공용 TTL과 이주 중단으로 겹친 ID도 다음 변경 때 정리한다.
+fn load_merged_records() -> Result<(Vec<ApprovalRecord>, bool), String> {
     let ttl = load_records_from(&ttl_records_path())?;
     let main = load_records_from(&records_path())?;
     let ttl_ids: std::collections::HashSet<&str> = ttl.iter().map(|r| r.id.as_str()).collect();
+    let needs_migration = main
+        .iter()
+        .any(|r| r.expires_at.is_some() || ttl_ids.contains(r.id.as_str()))
+        || ttl.iter().any(|r| r.expires_at.is_none());
     let mut out: Vec<ApprovalRecord> = main
         .into_iter()
         .filter(|r| !ttl_ids.contains(r.id.as_str()))
         .collect();
     out.extend(ttl);
-    Ok(out)
+    Ok((out, needs_migration))
 }
 
 /// atomic write: tmp 작성·0600 부여 후 rename. 디렉토리 자동 생성.
@@ -845,7 +853,11 @@ fn save_records_to(path: &PathBuf, records: &[&ApprovalRecord]) -> Result<(), St
     //   들어간 뒤로는 다음 실행이 같은 이름을 재사용하지 않으므로, 지우지 않으면 승인 전체를
     //   담은 0600 사본이 pid 하나당 하나씩 `~/.cys` 에 쌓인다(디스크 가득참·AV 잠금으로 rename
     //   이 반복 실패하는 기계). 삭제 실패는 무시한다 — 보고할 사실은 rename 실패 쪽이다.
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    let renamed = match fail_point(path, "records_rename") {
+        Some(e) => Err(e),
+        None => std::fs::rename(&tmp, path),
+    };
+    if let Err(e) = renamed {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.to_string());
     }
@@ -860,10 +872,13 @@ fn save_records_to(path: &PathBuf, records: &[&ApprovalRecord]) -> Result<(), St
 /// 손실 없이 복구한다(반대 순서면 만료 필드가 없는 판이 살아남아 서명이 깨진다).
 /// 공용 파일에 `expires_at` 을 가진 레코드가 있으면 이 쓰기가 **자동 이주**시킨다.
 pub fn save_records(records: &[ApprovalRecord]) -> Result<(), String> {
-    let (ttl, plain): (Vec<&ApprovalRecord>, Vec<&ApprovalRecord>) =
-        records.iter().partition(|r| r.expires_at.is_some());
+    let (ttl, plain) = split_records(records);
     save_records_to(&ttl_records_path(), &ttl)?;
     save_records_to(&records_path(), &plain)
+}
+
+fn split_records(records: &[ApprovalRecord]) -> (Vec<&ApprovalRecord>, Vec<&ApprovalRecord>) {
+    records.iter().partition(|r| r.expires_at.is_some())
 }
 
 /// ★1.1.8 병합: 운영 경로는 원작자 두 저장소 판(`try_load_records`·`save_records_to` · `mutate_records`)이다. 이 경로 판은
@@ -905,7 +920,7 @@ fn save_records_at(path: &std::path::Path, records: &[ApprovalRecord]) -> Result
 /// 저장소가 처음부터 안고 있던 성질이고(파일 락 없음), 이 커밋의 범위 밖이다.
 ///
 /// ★(0.14.31 · 독립 재유도) 이 트랜잭션이 파일을 **쓰는 조건**은 둘 다 참일 때뿐이다:
-///   ① 두 저장소를 **읽어냈다**(`try_load_records` 가 `Ok`) — 읽지 못한 파일을 빈 목록으로
+///   ① 두 저장소를 **읽어냈다**(`load_merged_records` 가 `Ok`) — 읽지 못한 파일을 빈 목록으로
 ///      되쓰면 사람이 서명한 승인이 영구 소멸한다(codex blocking #4).
 ///   ② 클로저가 목록을 **실제로 바꿨다** — 무매칭 `approval.check` 하나까지 두 파일을
 ///      tmp→rename 으로 갈아끼우면, 그 사이 다른 부서 데몬이 서명한 승인이 이 스냅샷에
@@ -921,7 +936,7 @@ pub fn mutate_records<R>(
     static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     // poison 되어도 승인 저장은 계속돼야 한다(잠금 목적은 순서 직렬화뿐 — 불변식 보호가 아니다).
     let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut records = match try_load_records() {
+    let (mut records, needs_migration) = match load_merged_records() {
         Ok(r) => r,
         Err(e) => {
             // ★읽지 못한 저장소는 **건드리지 않고, 클로저도 돌리지 않는다**(codex 설계비평 #9):
@@ -931,19 +946,42 @@ pub fn mutate_records<R>(
             return (None, Err(format!("승인 저장소를 읽지 못해 트랜잭션을 중단했다 — {e}")));
         }
     };
-    let before = fingerprint(&records);
+    let before = records.clone();
     let out = f(&mut records);
-    if before.is_some() && fingerprint(&records) == before {
-        return (Some(out), Ok(())); // 변경 없음 = 쓸 이유 없음(경합 반경 0).
-    }
-    let saved = save_records(&records);
+    let saved = save_record_changes(&before, &records, needs_migration);
     (Some(out), saved)
 }
 
-/// 변경 판정용 지문 — 직렬화 실패(사실상 불가)는 `None` 으로 두고 "변경됐다"로 접는다
-/// (모르면 쓰는 쪽이 데이터 보존 방향이다).
-fn fingerprint(records: &[ApprovalRecord]) -> Option<Vec<u8>> {
-    serde_json::to_vec(records).ok()
+fn save_record_changes(
+    before: &[ApprovalRecord],
+    records: &[ApprovalRecord],
+    needs_migration: bool,
+) -> Result<(), String> {
+    let (old_ttl, old_plain) = split_records(before);
+    let (ttl, plain) = split_records(records);
+    // 어느 쪽이 바뀌었는지 판정하지 못하면 두 파일 모두 그대로 둔다.
+    let fingerprint =
+        |rows: &[&ApprovalRecord]| serde_json::to_vec(rows).map_err(|e| e.to_string());
+    let ttl_changed = fingerprint(&old_ttl)? != fingerprint(&ttl)?;
+    let plain_changed = fingerprint(&old_plain)? != fingerprint(&plain)?;
+    if !ttl_changed && !plain_changed {
+        return Ok(());
+    }
+    // 일반 승인 변경은 이주의 마지막 공용 교체에 함께 담을 수 있다.
+    if needs_migration && !ttl_changed {
+        return save_records(records);
+    }
+    // 새 TTL은 이주가 끝난 뒤에만 쓴다. 공용 교체가 실패해도 새 발급은 남지 않는다.
+    if needs_migration {
+        save_records(before)?;
+    }
+    if ttl_changed {
+        save_records_to(&ttl_records_path(), &ttl)?;
+    }
+    if plain_changed {
+        save_records_to(&records_path(), &plain)?;
+    }
+    Ok(())
 }
 
 /// ★(R2F-DM · 성찰 2회차) 승인 레코드가 서명하는 시각의 **해상도 = 마이크로초**.
@@ -2211,6 +2249,106 @@ pub(crate) mod tests {
         let mut r = rec(prefix, cwd, &[]);
         r.expires_at = Some(expires_at);
         r
+    }
+
+    // 가짜 발신 좌석만 등록한다. 셸·외부 데몬 없이 실제 approval.sign 응답을 본다.
+    fn store_test_signer(root: &std::path::Path) -> impl Fn(Option<u64>) -> serde_json::Value {
+        use crate::state::{now_epoch, CallerCacheEntry, Daemon};
+        let daemon = Daemon::new(root.join("cysd.sock"));
+        let pid = 980_056;
+        let caller = CallerCacheEntry::new(Some(1), now_epoch(), None, 0);
+        daemon.caller_cache.lock().unwrap().insert(pid, caller);
+        daemon.roles.lock().unwrap().insert("master".into(), 1);
+        *daemon.master_claimed_at.lock().unwrap() = Some(now_epoch() - 120.0);
+        move |ttl| {
+            crate::approval_a_tests::rpc(
+                &daemon,
+                Some(pid),
+                "approval.sign",
+                serde_json::json!({"command_prefix":["fake","run"], "cwd":"work", "ttl_secs":ttl}),
+            )
+        }
+    }
+
+    fn fail_records_rename(path: &std::path::Path) {
+        let failure = (path.to_path_buf(), "records_rename");
+        FAILS.lock().unwrap().push(failure);
+    }
+
+    /// 종전에는 안 바뀐 공용 파일 교체 실패로 새 TTL이 남고도 실패했고, 반대쪽 잠금도 일반 발급을 막았다.
+    #[test]
+    fn cysr_1131_56_sign_only_replaces_changed_store() {
+        let dir = tdir("sign-one");
+        let _store = with_store_root(&dir);
+        let sign = store_test_signer(&dir);
+        let main = records_path();
+        let ttl = ttl_records_path();
+        std::fs::create_dir_all(dir.join(".cys")).unwrap();
+        for path in [&main, &ttl] {
+            std::fs::write(path, b"[]").unwrap();
+        }
+        for (secs, untouched, changed) in [(Some(300), &main, &ttl), (None, &ttl, &main)] {
+            let original = std::fs::read(untouched).unwrap();
+            fail_records_rename(changed);
+            let failed = sign(secs);
+            clear_hooks(changed);
+            assert_eq!(failed["error"]["code"], "persist_failed", "{failed}");
+            assert!(load_records_from(changed).unwrap().is_empty());
+
+            fail_records_rename(untouched);
+            let reply = sign(secs);
+            clear_hooks(untouched);
+            let saved = load_records_from(changed).unwrap();
+            assert_eq!(reply["ok"], true, "{reply}, 저장 건수 {}", saved.len());
+            assert_eq!(saved.len(), 1);
+            assert_eq!(reply["result"]["id"], saved[0].id);
+            assert_eq!(saved[0].expires_at.is_some(), secs.is_some());
+            assert_eq!(std::fs::read(untouched).unwrap(), original);
+        }
+        assert_eq!(try_load_records().unwrap().len(), 2);
+        drop(sign);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 종전에는 옛 TTL을 옮기다 공용 교체가 막히면 실패한 새 발급까지 남아 재시도 때 중복됐다.
+    #[test]
+    fn cysr_1131_56_migration_failure_then_retry() {
+        let dir = tdir("sign-migrate");
+        let _store = with_store_root(&dir);
+        let sign = store_test_signer(&dir);
+        let main = records_path();
+        let ttl = ttl_records_path();
+        let mut old = rec_ttl(&["fake", "old"], Some("work"), 1300.0);
+        old.sign(SECRET);
+        save_records_to(&main, &[&old]).unwrap();
+        let original = std::fs::read(&main).unwrap();
+        fail_records_rename(&main);
+        let reply = sign(Some(300));
+        clear_hooks(&main);
+        assert_eq!(reply["error"]["code"], "persist_failed", "{reply}");
+        assert_eq!(std::fs::read(&main).unwrap(), original);
+        let loaded = try_load_records().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].has_valid_signature(SECRET));
+
+        let migrated = std::fs::read(&ttl).unwrap();
+        std::fs::write(&main, b"{").unwrap();
+        let denied = sign(Some(300));
+        assert_eq!(denied["error"]["code"], "persist_failed", "{denied}");
+        assert!(load_records().is_empty());
+        assert_eq!(std::fs::read(&main).unwrap(), b"{");
+        assert_eq!(std::fs::read(&ttl).unwrap(), migrated);
+
+        std::fs::write(&main, original).unwrap();
+        let retry = sign(Some(300));
+        assert_eq!(retry["ok"], true, "{retry}");
+        assert!(load_records_from(&main).unwrap().is_empty());
+        let saved = load_records_from(&ttl).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert!(saved[0].has_valid_signature(SECRET));
+        assert_eq!(retry["result"]["id"], saved[1].id);
+        drop(sign);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

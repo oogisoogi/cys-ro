@@ -1,14 +1,14 @@
 //! 자동 갱신 결과 알림 — 앱은 **읽고 보여 주기만** 한다(1.1.8 U4 · 설계 AUTO-UPDATE-118 §3-12 · 📌18).
 //!
 //! 갱신을 결정·집행하는 것은 데몬 러너(U2)이고, 그 결과는 상태 폴더의 `state.json` 에 남는다(쓰는 이 = 러너 하나).
-//! 앱은 그 파일을 **읽기만** 하고, 「몇 번 보여 줬나」 장부는 같은 폴더의 앱 전용 파일 `app-notify.json` 에만 쓴다
+//! 앱은 그 파일을 **읽기만** 하고, 같은 폴더의 앱 전용 장부 `app-notify.json` 과 본 번호 사본 `hold-seq.json` 만 쓴다
 //! (파일당 쓰는 이 하나 — 러너와 앱이 서로의 기록을 덮지 않는다 · master#971bdf3c 결정 A).
 //!
 //! 접점 칸(앱이 읽는 것 · master#971bdf3c 로 U2 에 같은 정의 전달):
 //!   `state.json.last_result = {result_id, kind ∈ ok|rollback_ok|rollback_failed|installed_revoked, release_seq, version?, notes_ko?}`
 //!   `state.json.seats_blocked = {reason: "journal_unrecoverable"}`
 //! 앱 장부(`app-notify.json` · 칸 이름은 설계 그대로): `{pending_notification: {result_id, shown_count}?, last_notified_result_id?,
-//!   rollback_failed_last_shown_at?}`.
+//!   rollback_failed_last_shown_at?, last_hold_seq?}`.
 //!
 //! 알림 순서(§3-12 · 표시와 기록 사이에 앱이 죽어도 끝없이 반복되지 않게):
 //!   ① `last_result` 를 읽고 `last_notified_result_id ≠ result_id` 이면
@@ -31,6 +31,8 @@ use std::path::Path;
 pub const STATE_FILE: &str = "state.json";
 /// 앱 전용 장부(앱만 쓴다).
 pub const ACK_FILE: &str = "app-notify.json";
+/// 1.1.29 가 장부를 다시 쓰면 빠지는 본 번호(1.1.30 부터)를 JSON 정수 하나로도 남긴다.
+const HOLD_SEQ_FILE: &str = "hold-seq.json";
 /// 결과당 최대 표시 횟수(첫 표시 + ③~④ 사이 충돌 뒤 1회 = 2 · 설계 「중복 최대 1회」).
 pub const MAX_SHOWS: u32 = 2;
 /// 롤백 실패 재안내 간격(초) — 하루 1회.
@@ -225,7 +227,7 @@ fn plan_with_hold(state: &Value, ack: &Ack, now: i64, current: u64) -> Plan {
     match plan_for_release(state, ack, now, current) {
         Plan::Nothing => plan_hold(state, ack, current),
         Plan::Show { mut ack, mut toast } if toast.body == TEXT_ROLLBACK_OK && held.is_some() => {
-            ack.last_hold_seq = held;
+            ack.last_hold_seq = ack.last_hold_seq.max(held);
             toast.body = format!("{TEXT_ROLLBACK_OK} {TEXT_PACK_HOLD}");
             Plan::Show { ack, toast }
         }
@@ -313,26 +315,47 @@ pub fn read_state(dir: &Path) -> Result<Option<Value>, String> {
     }
 }
 
-/// 앱 장부 읽기 — 없음·깨짐 = 빈 장부(다음 쓰기가 통째로 바꾼다 · 깨진 장부로 멈추지 않는다).
+fn read_hold_seq(dir: &Path) -> Option<u64> {
+    std::fs::read(dir.join(HOLD_SEQ_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+/// 앱 장부 읽기 — 없음·깨짐 = 빈 장부. 본 번호만 두 곳에서 읽힌 값 중 큰 쪽을 쓴다.
 pub fn read_ack(dir: &Path) -> Ack {
-    std::fs::read(dir.join(ACK_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let mut ack: Ack = std::fs::read(dir.join(ACK_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    ack.last_hold_seq = ack.last_hold_seq.max(read_hold_seq(dir));
+    ack
+}
+
+/// 장부 잠금 안에서만 보충한다. 사본 쓰기 실패로 안내를 막지 않는다.
+fn backup_hold_seq(dir: &Path, ack: &Ack) {
+    if let Some(seq) = ack.last_hold_seq {
+        if read_hold_seq(dir).is_none_or(|saved| saved < seq) {
+            let _ = write_atomic(dir, HOLD_SEQ_FILE, &seq);
+        }
+    }
+}
+
+pub fn write_ack(dir: &Path, ack: &Ack) -> std::io::Result<()> {
+    write_atomic(dir, ACK_FILE, ack)?;
+    backup_hold_seq(dir, ack);
+    Ok(())
 }
 
 /// 원자 쓰기 — 같은 폴더 임시 파일 → fsync → rename → (유닉스) 폴더 fsync.
-pub fn write_ack(dir: &Path, ack: &Ack) -> std::io::Result<()> {
+fn write_atomic(dir: &Path, name: &str, value: &impl Serialize) -> std::io::Result<()> {
     use std::io::Write;
-    let bytes = serde_json::to_vec(ack).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    let bytes = serde_json::to_vec(value).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     // 호출마다 새 이름(pid · 단조 일련 · 나노초) + create_new — 남의 임시 파일을 열어 truncate 하지 않는다.
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-    let tmp = dir.join(format!(".{ACK_FILE}.tmp-{}-{seq}-{nanos}", std::process::id()));
+    let tmp = dir.join(format!(".{name}.tmp-{}-{seq}-{nanos}", std::process::id()));
     let res = (|| {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, dir.join(ACK_FILE))?;
+        std::fs::rename(&tmp, dir.join(name))?;
         #[cfg(unix)]
         std::fs::File::open(dir)?.sync_all()?;
         Ok(())
@@ -371,7 +394,10 @@ fn take_with(dir: &Path, now: i64, decide: impl FnOnce(&Value, &Ack, i64) -> Pla
         #[cfg(test)]
         let _cs = cs_probe::enter(dir);
         match decide(&state, &ack, now) {
-            Plan::Nothing => None,
+            Plan::Nothing => {
+                backup_hold_seq(dir, &ack); // 1.1.30·31 에서 이미 본 판은 새 알림이 없어도 옮겨 둔다.
+                None
+            }
             Plan::Close { result_id } => {
                 let _ = write_ack(dir, &close(&ack, &result_id));
                 None
@@ -864,6 +890,90 @@ mod tests {
             let Plan::Show { ack, toast } = plan_with_hold(&win, &seen, 0, 8) else { panic!("되돌림 알림이 없다") };
             assert_eq!((toast.body.as_str(), ack.last_hold_seq), (TEXT_ROLLBACK_OK, seen.last_hold_seq), "딴 판의 까닭을 붙였다");
         }
+    }
+
+    fn take_hold(d: &Path, seq: u64) -> Option<Toast> {
+        put_state(d, &json!({"failures": {(format!("cysr/stable/mac-arm64/{seq}")): {"class": "human_wait"}}}));
+        take_with(d, 1, |state, ack, now| plan_with_hold(state, ack, now, 8))
+    }
+
+    /// 앞 판은 1.1.29 가 다른 결과를 닫으며 본 번호를 빼면 같은 판을 다시 알린다.
+    #[test]
+    fn cysr_1131_38_old_rewrite() {
+        let d = tmpdir("hold-old");
+        let t = take_hold(&d, 9).unwrap();
+        assert_eq!(t.result_id, "hold-9");
+        assert_eq!(ledger(&d).last_hold_seq, Some(9));
+        assert!(done_at(&d, &t.result_id));
+        std::fs::write(d.join(ACK_FILE), br#"{"last_notified_result_id":"other"}"#).unwrap();
+        assert_eq!(take_hold(&d, 9), None);
+        assert_eq!(take_hold(&d, 10).unwrap().result_id, "hold-10");
+        assert_eq!(ledger(&d).last_notified_result_id.as_deref(), Some("other"));
+        // 표시 뒤 닫기 전에 끊겨도 본 번호는 두 곳에 남는다.
+        std::fs::write(d.join(ACK_FILE), b"{").unwrap();
+        assert_eq!(take_hold(&d, 10), None);
+        assert_no_overlap_no_temp(&d, "옛 판 재기록");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// 앞 판은 더 큰 별도 번호를 못 읽고, 장부에만 있던 번호도 다음 되돌림에 잃는다.
+    #[test]
+    fn cysr_1131_38_merge_and_migrate() {
+        let d = tmpdir("hold-merge");
+        let saved = d.join("hold-seq.json");
+        std::fs::write(d.join(ACK_FILE), br#"{"last_hold_seq":10}"#).unwrap();
+        for raw in ["9", "{", "-1", "11.5", "\"11\"", "18446744073709551616"] {
+            std::fs::write(&saved, raw).unwrap();
+            assert_eq!(read_ack(&d).last_hold_seq, Some(10));
+            assert_eq!(take_hold(&d, 10), None);
+            assert_eq!(std::fs::read_to_string(&saved).unwrap(), "10");
+        }
+        std::fs::write(&saved, "11").unwrap();
+        assert_eq!(take_hold(&d, 11), None);
+        std::fs::write(&saved, "{").unwrap();
+        assert_eq!(take_hold(&d, 11).unwrap().result_id, "hold-11");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// 앞 판은 별도 파일을 못 쓴 뒤 자리가 풀려도 본 번호를 거기 남기지 않는다.
+    #[test]
+    fn cysr_1131_38_write_failure() {
+        let d = tmpdir("hold-write");
+        let saved = d.join("hold-seq.json");
+        std::fs::create_dir(&saved).unwrap();
+        assert_eq!(take_hold(&d, 9).unwrap().body, TEXT_PACK_HOLD);
+        assert_no_overlap_no_temp(&d, "별도 파일 쓰기 실패");
+        std::fs::remove_dir(&saved).unwrap();
+        assert_eq!(take_hold(&d, 9), None);
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "9");
+        std::fs::remove_file(d.join(ACK_FILE)).unwrap();
+        std::fs::create_dir(d.join(ACK_FILE)).unwrap();
+        assert_eq!(take_hold(&d, 10), None, "주 장부 쓰기 실패");
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "9", "못 보여 준 번호를 남기지 않는다");
+        std::fs::remove_dir(d.join(ACK_FILE)).unwrap();
+        assert_eq!(take_hold(&d, 10).unwrap().result_id, "hold-10");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// 앞 판은 되돌림 안내를 다시 보여 줄 때 더 높은 본 번호를 낮춘다.
+    #[test]
+    fn cysr_1131_38_pending_rollback() {
+        let d = tmpdir("hold-win");
+        let state = json!({
+            "failures": {"cysr/stable/win-x64/9": {"class": "permanent", "detail": "S9b: pack_plan_human"}},
+            "last_result": {"result_id": "r9", "kind": "rollback_ok", "release_seq": 9}
+        });
+        put_state(&d, &state);
+        let take = || take_with(&d, 1, |s, a, now| plan_with_hold(s, a, now, 8)).unwrap();
+        let first = take();
+        assert!(first.body.ends_with(TEXT_PACK_HOLD));
+        assert_eq!(std::fs::read_to_string(d.join("hold-seq.json")).unwrap(), "9");
+        std::fs::write(d.join("hold-seq.json"), "10").unwrap();
+        assert_eq!(take(), first);
+        assert_eq!(ledger(&d).last_hold_seq, Some(10));
+        assert!(done_at(&d, "r9"));
+        assert_eq!(take_hold(&d, 10), None);
+        let _ = std::fs::remove_dir_all(d);
     }
 
     /// 문구 표 — 위협·공포 낱말 0 · 한 문장(줄바꿈 0) · 설계 §3-12 표와 글자 그대로.

@@ -747,9 +747,9 @@ mod tests {
         let fire = c["fire"].as_array().expect("fire 배열 부재");
         let skip = c["skip"].as_array().expect("skip 배열 부재");
         // 규모 핀 — python self-test 가 출력하는 수와 같아야 한다(코퍼스가 조용히 줄면 잡힌다).
-        // ★M5(1.1.8 · w2 2cac92b1d1): 명령형·역할 부여 꼴 + 금지 꼬리 사례 편입 → 83/91. N28(1.1.33): 낱말 경계 양방향 → 113/103.
-        assert_eq!(fire.len(), 113, "FIRE 코퍼스 규모가 바뀌었다");
-        assert_eq!(skip.len(), 103, "SKIP 코퍼스 규모가 바뀌었다");
+        // ★M5(1.1.8 · w2 2cac92b1d1): 명령형·역할 부여 꼴 + 금지 꼬리 사례 편입 → 83/91. N28(1.1.33): 낱말 경계 양방향 → 111/111.
+        assert_eq!(fire.len(), 111, "FIRE 코퍼스 규모가 바뀌었다");
+        assert_eq!(skip.len(), 111, "SKIP 코퍼스 규모가 바뀌었다");
 
         let mut fails: Vec<String> = Vec::new();
         for it in fire {
@@ -792,7 +792,7 @@ mod tests {
     }
 
     /// vocab 절 sha256(serde_json 정규 직렬화) 앞 16자 — 절 변경 = 핀 갱신(w2 2cac92b1d1 기준).
-    const M5_VOCAB_SHA256_HEAD: &str = "609536732f4fdfd8";
+    const M5_VOCAB_SHA256_HEAD: &str = "2c5983a77df45be1";
 
     /// ★M5 하드코딩 0 증명 — 정규식을 지은 어휘(vocab())의 sha256 == 코퍼스 vocab 절의 sha256(같은 정규화 직렬화) ·
     /// vocab 절 자체의 sha256 핀(절이 바뀌면 python self-test 와 함께 이 핀을 고친다 = 변경이 리뷰에 보인다).

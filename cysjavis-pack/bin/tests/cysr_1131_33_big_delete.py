@@ -13,6 +13,7 @@ def main():
     work = home / "work"
     work.mkdir(parents=True)
     gate.HOME = str(home)
+    (home / "afile").write_text("보통 파일", encoding="utf-8")
     for name in ("claude", "cys"):
         target = home / "saved" / name
         (target / "projects").mkdir(parents=True)
@@ -77,7 +78,8 @@ def main():
         ("grid_cost", True, home, "set -e; ( cd build; rm -rf * )", "안전하지만 위 둘과 가르지 않는다 — `cd build && rm -rf *` 로 적으면 지나감"),
         ("grid_way_out", False, home, "set -e; ( cd build && rm -rf * ) || true", "&& 로 이으면 실패한 자리에서 안 지움"),
         ("eye_off", True, home, "set -e; case a in a) set +e;; esac; cd build; rm -rf *", "갈래에서 끈 것이 esac 뒤에도 이어짐"),
-        ("eye_mkdir_and", False, home, "mkdir -p ~/work/x && cd ~/work/x\nrm -rf *", "-p 의 실패까지 걱정하면 흔한 꼴을 막음"),
+        # 윈도우는 만든 폴더를 못 알아봐 막는다(1.1.32 와 같은 헛막힘 · 알려진 한계 — 풀려다 네 번 샜다. && 로 이으면 됨)
+        ("eye_mkdir_and", os.name == "nt", home, "mkdir -p ~/work/x && cd ~/work/x\nrm -rf *", "-p 의 실패까지 걱정하면 흔한 꼴을 막음"),
         ("cd_up_dot", True, home, "mkdir -p ./x; cd x/y/..; rm -rf *", "y 가 없어 cd 가 실패하면 집에 남음(1.1.33 · 670 의 D-4)"),
         ("cd_up_plain", True, home, "mkdir -p x; cd x/y/..; rm -rf *", "위와 같음"),
         ("cd_up_there", True, home, "cd work/y/..; rm -rf *", "있는 폴더를 지나도 같음"),
@@ -86,6 +88,16 @@ def main():
         ("cd_two_there", True, home, "cd work y\nrm -rf *", "있는 폴더라도 인자가 둘이면 같음"),
         ("cd_two_and", False, home, "mkdir -p x; cd x y && rm -rf *", "&& 로 이으면 실패한 자리에서 안 지움"),
         ("cd_two_quoted", False, home, "mkdir -p 'x y'; cd 'x y'; rm -rf *", "따옴표로 묶으면 인자 하나"),
+        ("seen_then_cd", True, home, "[ -d work ]; cd work/none; rm -rf *", "앞의 폴더 확인이 뒤의 cd 판정을 멈추게 하면 안 됨(1.1.33 · codex 막음 1)"),
+        ("seen_test_cd", True, home, "test -d work && echo ok\ncd none\nrm -rf *", "위와 같음"),
+        ("made_file", True, home, "mkdir -p ./afile; cd afile; rm -rf *", "그 이름의 보통 파일이 있으면 만들기도 cd 도 실패(1.1.33 · codex 막음 2)"),
+        ("made_file_plain", True, home, "mkdir -p afile; cd afile; rm -rf *", "위와 같음"),
+        ("made_under_file", True, home, "mkdir -p ./afile/x; cd afile/x; rm -rf *", "가운데가 보통 파일이어도 같음"),
+        ("made_middle", False, home, "mkdir -p new/out; cd new/../new/out; rm -rf *", "-p 는 가운데 폴더도 만듦"),
+        ("made_and", False, home, "mkdir -p ./fresh/x && cd ./fresh/x && rm -rf *", "모두 && 로 이은 꼴은 지나감"),
+        ("unread_hidden", True, home, "rm -rf ~/work/app; echo '\u200b'", "숨은 글자가 든 글은 끝까지 못 읽음 → 막음"),
+        ("unread_quote", True, home, "bash -c \"rm -rf ~/work/app 'x\"", "안 닫힌 따옴표도 같음"),
+        ("unread_no_rm", False, home, "echo '\u200b'", "지우기 낱말이 없으면 안 봄"),
         ("cd_opt_one", False, home, "mkdir -p x; cd -P x 2>/dev/null; rm -rf *", "옵션과 돌려 쓰기는 자리가 아님"),
         ("eye_mkdir_pv", False, home, "mkdir -pv build; cd build; rm -rf *", "글자 그대로 -p 인 것만 알아봄"),
         ("eye_pipefail", False, home, "set -uo pipefail -e\ncd build\nrm -rf *", "pipefail 에서 읽기를 멈춤"),
@@ -101,8 +113,11 @@ def main():
     def check(row):
         name, deny, cwd, command, why = row
         rc, reason, err = gate.run("" if name == "p10" else "worker", command, str(cwd))
-        ok = rc == 0 and bool(reason) == deny and "판정 실패" not in err
-        if deny and reason:
+        unread = deny and name.startswith("unread_")
+        ok = rc == 0 and bool(reason) == deny and ("판정 실패" in err) == unread
+        if unread and reason:
+            ok = ok and "끝까지 읽지 못해" in reason and "could not be checked" in reason
+        elif deny and reason:
             ok = ok and "하나의 이름" in reason and "Name the one folder" in reason
         return ok, "%s cysr_1131_33_%s %s %s" % ("PASS" if ok else "FAIL", name,
                                                 "막음" if reason else "통과", "" if ok else why + " " + err[-160:])

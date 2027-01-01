@@ -3707,11 +3707,292 @@ def _bd_after_wrapper(seg, i):
     return i
 
 
+# ── 판정이 둘인 까닭(1.1.33 · master#a5f54809) ──
+# `_bd_big_delete` 는 1.1.32 의 글자 그대로다(시험이 지문으로 지킨다 · 고치지 말 것). 헛막힘 하나를 풀려고 이 함수를 고칠 때마다 막던 지우기가
+# 네 번 새어, 「1.1.32 가 막던 것은 모두 막는다」 를 구조로 지킨다. 고칠 것은 아래 `_bd_big_delete_more` 에 — 더 막는 데만 쓰이고 푸는 데는 못 쓴다.
 def _bd_big_delete(command, places, env, whole=None, depth=0):
     """거절 사유(집 폴더·뿌리·공용 캐시·대화와 기억 통째)를 (자리, 한국어, 영어)로 · 아니면 None. places: 시작할 수 있는 자리들(None = 모름) · env: 이름 → [값] 또는 None(모름)."""
     whole = whole or command
     prepared, err = cso_prepare(_bd_mark(heredoc_blank(command)[0]))
     tokens = None if err else _tokenize(prepared)
+    if not tokens:
+        return None
+    runs_other = re.search(r"(?:^|[\s;&|(])(?:source|\.|eval)\s", whole)
+
+    def value(name):
+        """그 이름의 값들 · 모르면 None. 명령 어디에서도 정하지 않았고 환경에도 없으면 셸은 빈 글자로 본다."""
+        if name in env:
+            return env[name]
+        if name in os.environ:
+            return [os.environ[name]]
+        if runs_other or re.search(r"(?<![\w$])(?<!\$\{)%s\b|\$\{%s[^}\w]" % (name, name), whole):   # 정하는 자리(`X=` · `read X` · `${X:=…}`)
+            return None
+        return [""]
+
+    def words(tok, assigned=None):
+        """셸이 펼친 낱말들(모르면 []) — 따옴표 안의 `$` · `~` 는 이미 표식으로 바뀌어 있어 펼치지 않는다."""
+        out = [""]
+        at = 0
+        for m in BD_VAR.finditer(tok):
+            vals = value(m.group(1) or m.group(3))
+            if vals and (m.group(2) or "").startswith(":"):
+                vals = [v for v in vals if v]
+            if not vals:
+                return []
+            out = [o + tok[at:m.start()] + v for o in out for v in vals][:BD_MAX_WORDS]
+            at = m.end()
+        out = [o + tok[at:] for o in out]
+        res = []
+        for o in [b for o in out for b in _bd_braces(o)][:BD_MAX_WORDS]:
+            if "$" in o or "`" in o:
+                continue                                    # `$(…)` · `${X:-…}` · `$1` = 모름
+            if assigned and o.startswith(SENT_TILDE) and re.search(r"(?<!\w)%s=~" % re.escape(assigned), whole):
+                o = "~" + o[1:]                             # `D=~/x` 는 셸이 펼친다(`D="~/x"` 는 아니다)
+            if o == "~" or o.startswith("~/"):
+                home = value("HOME") if "HOME" in env else [os.path.expanduser("~")]
+                if not home:
+                    continue
+                o = home[0] + o[1:]
+            res.append(_txt(o))
+        return res
+
+    def full(p, cur):
+        if not p:
+            return None
+        if p.startswith("/"):
+            return p
+        if os.name == "nt" and re.match(r"[A-Za-z]:[/\\]", p):
+            return p
+        return os.path.join(cur, p) if cur else None
+
+    def judge(p, cur):
+        p = full(p, cur)
+        if p is None:
+            return None
+        if os.name == "nt":
+            p = p.replace("\\", "/")
+        head, _, last = p.rstrip("/").rpartition("/")
+        if last in BD_ALL_NAMES:
+            p = head + "/"
+        if not p.strip("/"):
+            return ("/", "디스크 뿌리(맨 위) 통째", "the whole disk from its root")
+        p = _bd_native(p)
+        if p is None or any(c in p for c in "*?["):
+            return None
+        p = p.translate(BD_UNLIT)
+        r = _bd_key(_bd_real(p))
+        for k, g, ko, en in _bd_guarded():
+            if r == k:
+                return (g, ko, en)
+            if k.startswith(r.rstrip("/") + "/"):
+                return (_bd_real(p), ko + "가 든 윗폴더", "a folder that holds " + en)
+        return None
+
+    segs, seg, skip = [], [], False
+    for t in tokens + [";"]:
+        if skip:
+            skip = False
+        elif _is_redirect_op(t):
+            if seg and seg[-1].isdigit():
+                seg.pop()
+            skip = True
+        elif is_separator(t):
+            segs.append((seg, t))
+            seg = []
+        else:
+            seg.append(t)
+
+    def move(args, run, home_too):
+        """cd · pushd 뒤의 (자리, 성공) 들 — 있는 폴더(또는 앞에서 만든 폴더)면 성공만, 아니면 성공과 실패 둘 다."""
+        to = [a for a in args if a == "-" or not a.startswith("-")]
+        got = words(to[0]) if to else words("~") if home_too else []
+        if got == [""]:                                     # 빈 변수 — 따옴표가 있으면 제자리, 없으면 낱말이 사라져 집으로
+            return run + [(h, True) for h in words("~") if home_too]
+        out = []
+        for p, _ in run:
+            for g in got or [None]:
+                new = full(g, p) if g and g != "-" and g[0] != "~" and not any(c in g for c in "*?[") else None
+                new = _bd_native(os.path.normpath(new.translate(BD_UNLIT))) if new else None
+                out.append((new, True))
+                if new is None or not (new in made or os.path.isdir(new)):
+                    out.append((p, False))
+        return out
+
+    # state = 지금 있을 수 있는 (자리, 앞 명령이 성공했나). `&&` 는 성공한 것만, `||` 는 실패한 것만 다음 명령을 돌리고, `;` 와 줄바꿈은 모두 돌린다.
+    # frames = 열린 묶음 [종류, 건너뛴 것, 다른 갈래, 끝낸 갈래, 함수인가 또는 (바깥의 이름표, set -e) 또는 case 의 어디인가] — 묶음이 닫히면 건너뛴 것과 끝낸 갈래가 다시 합쳐진다.
+    # case 의 다른 갈래 = 아직 무늬를 대 볼 자리들. `;&` 는 다음 본문으로만, `;;&` 는 뒤의 어느 무늬로도 갈 수 있다.
+    state, conn, frames, made = [(p, True) for p in places], ";", [], set()
+    errexit = func = piped = False
+
+    def split():
+        run = [x for x in state if conn == ";" or x[1] == (conn == "&&")]
+        return run, [x for x in state if x not in run]
+
+    for seg, sep in segs:
+        i, here, neg = 0, dict(env), False
+        run, rest = split()
+        while i < len(seg):                                 # 앞머리의 셸 낱말
+            kw, top = seg[i], frames[-1] if frames else [None]
+            if top[0] == "case" and top[4] == "in":
+                top[4] = "pat" if kw == "in" else "in"
+            elif top[0] == "case" and kw == "esac":
+                run, rest = _bd_nearest(run + top[3] + top[2]), top[1]
+                frames.pop()
+            elif top[0] == "case" and kw in BD_CASE_END.values():
+                if kw == BD_NEXT:
+                    top[3] = _bd_nearest(top[3] + run)
+                elif kw == BD_RETEST:
+                    top[2] = _bd_nearest(top[2] + run)
+                run = _bd_nearest(top[2] + (run if kw == BD_FALL else []))
+                top[4] = "pat"
+            elif top[0] == "case" and top[4] == "pat":
+                if kw == "*":
+                    top[2] = []                             # 이 무늬를 건너뛸 자리는 없다
+            elif kw == "case":
+                run = list(dict.fromkeys((p, True) for p, _ in run))
+                frames.append(["case", rest, list(run), [], "in"])
+                rest = []
+            elif kw in BD_OPENERS or kw == "{":
+                frames.append([kw, rest, list(run) if func else [], [], func])
+                rest, func = [], False
+            elif kw in ("then", "do") and top[0] in BD_OPENERS:
+                yes = top[0] != "until"
+                top[2] = [x for x in run if x[1] != yes]
+                run, top[0] = [x for x in run if x[1] == yes], top[0] + "!"
+            elif kw in ("else", "elif") and top[0] == "if!":
+                top[3] += run
+                run, top[2] = top[2], []
+                top[0] = "if" if kw == "elif" else "if!"
+            elif kw in ("fi", "done", "}") and top[0] in ({"fi": ("if!",), "done": ("while!", "until!", "for"), "}": ("{",)}[kw]):
+                idle = top[2] if kw == "}" else [(p, True) for p, _ in top[2]]      # 아무 갈래도 안 돌았으면 성공으로 끝난다
+                run, rest = _bd_nearest(run + idle + top[3]), top[1]      # 함수는 정한 때와 부른 뒤의 자리를 모두 든다
+                frames.pop()
+            elif kw == "!":
+                neg = not neg
+            elif kw not in ("then", "do", "else", "elif", "fi", "done", "}"):
+                break
+            i += 1
+        func = func and not seg                             # `f() {` 의 표지는 바로 다음 낱말까지만
+        ghost, work = not run, run or [(None, True)]        # 닿지 않는 자리(exit 뒤 등)도 절대 경로는 본다
+        while i < len(seg):
+            name, eq, v = seg[i].partition("=")
+            if eq and re.match(r"[A-Za-z_]\w*$", name):
+                array = not v and i + 1 == len(seg) and sep.startswith("(")      # `A=( … )` = 모름
+                here[name] = None if array else words(v, name) or None
+                i += 1
+            elif _wrapper_name(seg[i]) is not None:
+                i = _bd_after_wrapper(seg, i)
+            elif seg[i] in BD_KEYWORDS:
+                i += 1
+            else:
+                break
+        ops = BD_SEP.findall(sep)
+        after = work
+        if i >= len(seg):
+            env = here                                      # `D=…` 만 있는 줄 · export — 뒤에서도 안다
+            if seg and "=" in seg[-1]:
+                after = [(p, True) for p, _ in work]
+        else:
+            head, args, hit = os.path.basename(_txt(seg[i])), seg[i + 1:], None
+            if head.lower().endswith(".exe"):
+                head = head[:-4]
+            after = [(p, ok) for p, _ in work for ok in (True, False)]
+            if head in ("for", "select"):
+                frames.append(["for", rest, list(work), [], False])
+                rest = []
+                if args[1:2] == ["in"]:
+                    vals = [w for a in args[2:] for w in words(a)]
+                    env = dict(here)
+                    env[args[0]] = vals[:BD_MAX_WORDS] or None
+            elif head == "function" and args[-1:] == ["{"]:
+                frames.append(["{", rest, list(work), [], True])
+                rest = []
+            elif head in ("cd", "pushd", "popd"):
+                if not piped and ops[:1] not in (["|"], ["|&"], ["&"]):         # 파이프나 뒤로 돌린 cd 는 이 셸을 옮기지 않는다
+                    after = move(args if head != "popd" else ["-"], work, head == "cd")
+            elif head in ("exit", "return", "break", "continue"):
+                out = next((f for f in reversed(frames) if (f[4] is True if head == "return" else f[0] in ("for", "while!", "until!"))), None)
+                if head != "exit" and out:
+                    out[3] += after                         # 그 묶음을 벗어난 뒤에는 이 자리에 있다
+                after = []
+            elif head in ("[", "[[", "test") and args[:1] in (["-d"], ["-e"]) and len(args) < 4:
+                got = words(args[1]) if len(args) > 1 else []
+                there = {p: bool(got) and bool(full(got[0], p)) and os.path.exists(full(got[0], p)) for p, _ in work}
+                after = [x for x in after if x[1] or not there[x[0]]]
+            elif head == "mkdir":
+                # 만들기도 실패할 수 있다. `-p` 는 `||` 로 실패를 받을 때만 그렇게 본다(있는 폴더에도 성공한다).
+                sure = ops[:1] != ["||"] and any(re.match(r"-[a-zA-Z]*p", _txt(a)) for a in args)
+                if sure:
+                    after = [(p, True) for p, _ in work]
+                if not ghost and not neg and not piped and (sure or ops[:1] == ["&&"] or ops[:1] == [";"] and errexit):
+                    made.update(q for a in args if not a.startswith("-") for w in words(a) for p, _ in work for q in [full(w, p)] if q)
+            elif head in ("echo", "printf", "true", ":", "set"):
+                after = [(p, True) for p, _ in work]
+                if head == "set" and not ghost and not piped and ops[:1] not in (["|"], ["|&"], ["&"]):
+                    # 어느 갈래에서든 껐을 수 있으면 실패한 자리도 남긴다. 켠 것은 묶음 밖에서만 믿는다 — 바깥에서 `||` 나 if 로 성패를 보면 셸이 무시한다.
+                    if any(re.match(r"\+[a-zA-Z]*e", a) or a.startswith("+") and b == "errexit" for a, b in zip(args, args[1:] + [""])):
+                        errexit = False
+                    elif conn == ";" and not frames:
+                        errexit = errexit or any(re.match(r"-[a-zA-Z]*e", _txt(a)) for a in args)
+            elif head == "rm":
+                cut = args.index("--") if "--" in args else len(args)
+                opts = [_txt(a) for a in args[:cut] if a.startswith("-")]
+                if any(o == "--recursive" or re.match(r"-[A-Za-z]*[rR]", o) for o in opts):
+                    for a in [a for a in args[:cut] if not a.startswith("-")] + args[cut + 1:]:
+                        hit = next((h for w in words(a) for p in dict.fromkeys(p for p, _ in work) for h in [judge(w, p)] if h), None)
+                        if hit:
+                            return hit
+            elif depth < NESTED_SHELL_MAX_DEPTH and _shell_exec_name(seg[i]) is not None:
+                inner = _nested_shell_script(seg, i)[0]
+                hit = _bd_big_delete(inner.translate(BD_UNLIT), [p for p, _ in work], here, whole, depth + 1) if inner else None
+            elif depth < NESTED_SHELL_MAX_DEPTH and head == "eval":
+                hit = _bd_big_delete(" ".join(w for a in args for w in words(a)[:1]).translate(BD_UNLIT), [p for p, _ in work], here, whole, depth + 1)
+            if hit:
+                return hit
+        if neg:
+            after = [(p, not ok) for p, ok in after]
+        if errexit and seg and not neg and ops[:1] not in (["&&"], ["||"]) and not frames:
+            after = [x for x in after if x[1]]              # `set -e` — 실패하면 거기서 끝난다. 묶음 안에서는 믿지 않는다(바깥에서 성패를 보면 셸이 무시한다)
+        # 안 도는 갈래는 자리를 바꾸지 않는다. 다른 갈래가 하나도 없으면(exit 뒤) 그 줄이 곧 지금 자리다.
+        state = _bd_nearest(rest if ghost and (rest or any(f[2] or f[3] for f in frames)) else after + rest)
+        kept = []
+        for op in ops:                                      # `&&` · `|` 뒤의 줄바꿈은 앞의 이음을 그대로 둔다
+            if op != ";" or (kept[-1] not in ("&&", "||", "|", "|&") if kept else seg):
+                kept.append(op)
+        for k, op in enumerate(kept):
+            piped = op in ("|", "|&")
+            if op in ("(", ")") and frames and frames[-1][0] == "case" and frames[-1][4] == "pat":      # `무늬)` · `(무늬)`
+                frames[-1][4], conn = "pat" if op == "(" else "", ";"
+            elif op == "(":
+                func = kept[k + 1:k + 2] == [")"]
+                if not func:
+                    run, rest = split()
+                    subst = k == 0 and bool(seg) and seg[-1].endswith("$")      # `$( … )` — 끝나면 바깥은 그대로다
+                    frames.append(["$(" if subst else "(", state if subst else rest, list(run), [], (dict(env), errexit)])
+                    state, conn = run, ";"
+            elif op == ")":
+                while any(f[0] in ("(", "$(") for f in frames) and not func:    # `( … )` 안에서 옮긴 자리·정한 이름·set -e 는 밖으로 나오지 않는다
+                    kind, rest, run, _, outer = frames.pop()[:5]
+                    if kind in ("(", "$("):
+                        env, errexit = outer
+                        state = rest if kind == "$(" else list(dict.fromkeys([(p, ok) for p, _ in run for ok in (True, False)] + rest))
+                        break
+                conn = ";"
+            else:
+                conn = op if op in ("&&", "||") else ";"
+    return None
+
+
+def _bd_big_delete_more(command, places, env, whole=None, depth=0):
+    """더 막기만 하는 판정 — `_bd_big_delete` 가 놓치는 꼴(따옴표를 빠뜨린 cd · 없는 가운데 폴더 · 이미 있는 보통 파일)을 마저 막는다.
+
+    여기서 지나가도 앞의 판정이 막으면 막는다(`big_delete_reason`). 그래서 이 함수를 고쳐도 1.1.32 가 막던 것이 풀리지 않는다.
+    """
+    whole = whole or command
+    prepared, err = cso_prepare(_bd_mark(heredoc_blank(command)[0]))
+    tokens = None if err else _tokenize(prepared)
+    if tokens is None and BD_WORD.search(command):          # 숨은 글자 · 안 닫힌 따옴표 — 못 읽은 것을 「안 걸림」 이라 하지 않는다
+        raise ValueError("unreadable")
     if not tokens:
         return None
     runs_other = re.search(r"(?:^|[\s;&|(])(?:source|\.|eval)\s", whole)
@@ -3808,6 +4089,13 @@ def _bd_big_delete(command, places, env, whole=None, depth=0):
         bits = re.split(r"[/\\]" if os.name == "nt" else "/", p)
         ways = [p] + ["/".join(bits[:i]) or "/" for i, b in enumerate(bits) if b == ".."]
         return all(q is not None and (q in made or os.path.isdir(q)) for q in map(spot, ways))
+
+    def makes(q):
+        """mkdir 이 성공했을 때 있게 되는 폴더들(가운데 폴더도) — 길 위에 보통 파일이 있으면 만들기가 실패하므로 아무것도 치지 않는다."""
+        ways = [q]
+        while os.path.dirname(ways[-1]) not in ("", ways[-1]):
+            ways.append(os.path.dirname(ways[-1]))
+        return [] if any(os.path.lexists(w) and not os.path.isdir(w) for w in ways) else [spot(w) for w in ways]
 
     def move(args, run, home_too):
         """cd · pushd 뒤의 (자리, 성공) 들 — 있는 폴더(또는 앞에서 만든 폴더)면 성공만, 아니면 성공과 실패 둘 다."""
@@ -3926,8 +4214,8 @@ def _bd_big_delete(command, places, env, whole=None, depth=0):
                 after = []
             elif head in ("[", "[[", "test") and args[:1] in (["-d"], ["-e"]) and len(args) < 4:
                 got = words(args[1]) if len(args) > 1 else []
-                there = {p: bool(got) and bool(full(got[0], p)) and os.path.exists(full(got[0], p)) for p, _ in work}
-                after = [x for x in after if x[1] or not there[x[0]]]
+                seen = {p: bool(got) and bool(full(got[0], p)) and os.path.exists(full(got[0], p)) for p, _ in work}
+                after = [x for x in after if x[1] or not seen[x[0]]]
             elif head == "mkdir":
                 # 만들기도 실패할 수 있다. `-p` 는 `||` 로 실패를 받을 때만 그렇게 본다(있는 폴더에도 성공한다).
                 sure = ops[:1] != ["||"] and any(re.match(r"-[a-zA-Z]*p", _txt(a)) for a in args)
@@ -3935,8 +4223,8 @@ def _bd_big_delete(command, places, env, whole=None, depth=0):
                     after = [(p, True) for p, _ in work]
                 # 가운데에 `..` 가 든 길은 링크를 지나 딴 곳에 생길 수 있어 만든 것으로 치지 않는다.
                 if not ghost and not neg and not piped and (sure or ops[:1] == ["&&"] or ops[:1] == [";"] and errexit):
-                    made.update(spot(q) for a in args if not a.startswith("-") for w in words(a) for p, _ in work for q in [full(w, p)]
-                                if q and ".." not in re.split(r"[/\\]", q))
+                    made.update(m for a in args if not a.startswith("-") for w in words(a) for p, _ in work for q in [full(w, p)]
+                                if q and ".." not in re.split(r"[/\\]", q) for m in makes(q))
             elif head in ("echo", "printf", "true", ":", "set"):
                 after = [(p, True) for p, _ in work]
                 if head == "set" and not ghost and not piped and ops[:1] not in (["|"], ["|&"], ["&"]):
@@ -3955,9 +4243,9 @@ def _bd_big_delete(command, places, env, whole=None, depth=0):
                             return hit
             elif depth < NESTED_SHELL_MAX_DEPTH and _shell_exec_name(seg[i]) is not None:
                 inner = _nested_shell_script(seg, i)[0]
-                hit = _bd_big_delete(inner.translate(BD_UNLIT), [p for p, _ in work], here, whole, depth + 1) if inner else None
+                hit = _bd_big_delete_more(inner.translate(BD_UNLIT), [p for p, _ in work], here, whole, depth + 1) if inner else None
             elif depth < NESTED_SHELL_MAX_DEPTH and head == "eval":
-                hit = _bd_big_delete(" ".join(w for a in args for w in words(a)[:1]).translate(BD_UNLIT), [p for p, _ in work], here, whole, depth + 1)
+                hit = _bd_big_delete_more(" ".join(w for a in args for w in words(a)[:1]).translate(BD_UNLIT), [p for p, _ in work], here, whole, depth + 1)
             if hit:
                 return hit
         if neg:
@@ -3994,16 +4282,39 @@ def _bd_big_delete(command, places, env, whole=None, depth=0):
     return None
 
 
+BD_MAX_SECS = 6     # 판정의 시한(초) — 이 훅의 시한 15초 안에서 거절이 나가야 한다
+
+
+def _bd_judge(command, cwd):
+    """(걸린 것 또는 None, 못 잰 까닭 또는 None). 오류와 시간 넘김을 「안 걸림」 과 섞지 않는다."""
+    import threading
+    box = []
+
+    def run():
+        try:
+            places = [cwd if isinstance(cwd, str) and cwd.strip() else os.getcwd()]
+            box.append((_bd_big_delete(command, places, {}) or _bd_big_delete_more(command, places, {}), None))
+        except Exception as e:      # noqa: BLE001 — 까닭을 적어 막는 쪽으로 넘긴다
+            box.append((None, type(e).__name__))
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(BD_MAX_SECS)
+    return box[0] if box else (None, "timeout")
+
+
 def big_delete_reason(tool, tool_input, roles, cwd=None):
-    """이 호출을 거절할 글 · 아니면 None. 역할 없는 창(사람의 창)은 보지 않는다 · 판정이 실패하면 통과한다."""
+    """이 호출을 거절할 글 · 아니면 None. 역할 없는 창(사람의 창)과 지우기 낱말이 없는 명령은 보지 않는다 · 지우기가 든 명령을 끝까지 못 읽으면 막는다."""
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
     if tool != "Bash" or not any(roles or ()) or not isinstance(command, str) or not BD_WORD.search(command):
         return None
-    try:
-        hit = _bd_big_delete(command, [cwd if isinstance(cwd, str) and cwd.strip() else os.getcwd()], {})
-    except Exception as e:      # noqa: BLE001 — 해석 실패는 통과(완전 신뢰 좌석의 기존 방향)
-        print("role-capability-gate: 큰 지우기 판정 실패(%s) — 통과" % type(e).__name__, file=sys.stderr)
-        return None
+    hit, broken = _bd_judge(command, cwd)
+    if broken:
+        print("role-capability-gate: 큰 지우기 판정 실패(%s) — 막음" % broken, file=sys.stderr)
+        return ("[큰 지우기 막이] 지우기가 든 이 명령을 끝까지 읽지 못해, 안전을 위해 막았습니다. 지우기만 따로 떼어 지울 폴더 하나의 이름을 끝까지 적어 "
+                "다시 하세요(예: rm -rf ~/.cache/폴더이름). 그래도 막히면 사람이 직접 하도록 알리세요.\n"
+                "[Large delete blocked] This command contains a delete and could not be checked to the end, so it was blocked to be safe. Run the delete on its "
+                "own and name the one folder in full (for example rm -rf ~/.cache/folder-name). If it is still blocked, ask the person to do it themselves.")
     if not hit:
         return None
     where, ko, en = hit

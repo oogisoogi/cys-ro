@@ -144,11 +144,11 @@ pub fn spawn_watchdog(daemon: Arc<Daemon>) {
         let mut last_dup_alert: HashMap<String, f64> = HashMap::new();
         let mut last_proc_alert: HashMap<u64, f64> = HashMap::new();
         let mut restart_counts: HashMap<u64, u32> = HashMap::new();
-        // ★P3-6 좌석별 '엄격 관측 증명' 래치 (sid → (증명된 bin_base, 연속 엄격 관측 틱)).
+        // ★P3-6 좌석별 '엄격 관측 증명' 래치와 생존 확인 당시의 입력.
         // watchdog 태스크 로컬 = 단일 writer. 아래 누수 차단 블록이 살아있는 surface 로 솎는다.
         // 데몬 재시작 후에는 비어 있고, 에이전트가 살아 있으면 몇 틱 안에 다시 증명된다
         // (미증명 구간의 거동 = 종전과 동일이므로 재시작이 회귀를 만들지 않는다).
-        let mut agent_strict_proof: HashMap<u64, Option<(String, u32)>> = HashMap::new();
+        let mut agent_watch = HashMap::new();
         let mut feed_reminded: HashMap<String, f64> = HashMap::new();
         let mut approval_debounce: HashMap<(u64, String), f64> = HashMap::new();
         // ★(U-16) 스캔 캐시 — 정규식 선컴파일 · 관문 코퍼스 · 관문 디바운스 · 격상 천장.
@@ -189,6 +189,7 @@ pub fn spawn_watchdog(daemon: Arc<Daemon>) {
             let tick = std::panic::AssertUnwindSafe(|| {
                 // ★조각 1: 읽기 오류로 건너뛴 topology 저장을 틱마다 다시 시도한다(밀린 것이 없으면 아무것도 안 한다).
                 persist_topology_if_dirty(&daemon);
+                snapshot_agent_inputs(&daemon, &mut agent_watch);
                 sys.refresh_processes(ProcessesToUpdate::All, true);
                 // ★watchdog 틱 순서 불변식 — 유일 명문화 지점(앵커는 라인번호가 아니라 함수명):
                 //   refresh_seat_cache → deliver_queued → check_agent_death → check_role_deadman
@@ -236,7 +237,7 @@ pub fn spawn_watchdog(daemon: Arc<Daemon>) {
                 reap_orphan_ledger(&daemon, &sys);
                 reap_exited_surfaces(&daemon);
                 reap_zombie_surfaces(&daemon, &sys, &mut zombie_miss);
-                check_agent_death(&daemon, &sys, &mut restart_counts, &mut agent_strict_proof);
+                check_agent_death(&daemon, &sys, &mut restart_counts, &mut agent_watch);
                 check_surface_crash(&daemon);
                 // ★(S2) 라벨만 보는 상한 초과 판독 통지 — 읽기 전용이라 위 4단 순서
                 //   (refresh_seat_cache → deliver_queued → check_agent_death → check_role_deadman)의
@@ -290,7 +291,7 @@ pub fn spawn_watchdog(daemon: Arc<Daemon>) {
                 scan_caches.prune_surfaces(&live_surface_ids);
                 learn_stuck_debounce.retain(|sid, _| live_surface_ids.contains(sid));
                 zombie_miss.retain(|sid, _| live_surface_ids.contains(sid));
-                agent_strict_proof.retain(|sid, _| live_surface_ids.contains(sid));
+                agent_watch.retain(|sid, _| live_surface_ids.contains(sid));
                 launch_flag_warned.retain(|sid| live_surface_ids.contains(sid));
                 launch_flag_blind.retain(|sid, _| live_surface_ids.contains(sid));
                 // role 데드맨 트래커도 현재 감시 role 집합으로 솎는다(24/365 누수 차단 관례).
@@ -905,6 +906,25 @@ fn recount_exempted_esc_at_tick(daemon: &Arc<Daemon>, s: &crate::state::Surface)
     }
 }
 
+#[derive(Default)]
+struct AgentWatch {
+    strict_proof: Option<(String, u32)>,
+    before_probe: (u64, u64),
+    last_alive: (u64, u64), // 첫 확인 전 (0, 0) = 실제 입력이 한 번이라도 있었으면 보존
+}
+
+// 사람 번호는 쓰기 전에 찍는다. 그때 이미 찍혔지만 뒤늦게 입력줄에 반영된 글은 세대로 가른다.
+fn agent_input_stamp(s: &crate::state::Surface) -> (u64, u64) {
+    (s.human_input_seq.load(Ordering::SeqCst), s.input_gen.load(Ordering::Acquire))
+}
+
+// 프로세스 표를 읽은 뒤에는 이미 셸로 돌아왔을 수 있다. 표를 읽기 전 값만 생존 근거와 짝짓는다.
+fn snapshot_agent_inputs(daemon: &Daemon, watches: &mut HashMap<u64, AgentWatch>) {
+    for s in daemon.surfaces.lock().unwrap().values() {
+        watches.entry(s.id).or_default().before_probe = agent_input_stamp(s);
+    }
+}
+
 /// T2-5 에이전트 사망 감지: 셸은 살았는데 그 위의 에이전트 프로세스만 죽은 상태를
 /// 즉시 잡는다 (기존엔 pane.idle 300초가 최초 신호 — '생각 중'과 구분 불가).
 /// 판정: 자식 트리에서 agents.json 등록 바이너리가 '한 번 보였다가 사라짐' 전이.
@@ -916,9 +936,9 @@ fn check_agent_death(
     daemon: &Arc<Daemon>,
     sys: &System,
     restart_counts: &mut HashMap<u64, u32>,
-    strict_proof: &mut HashMap<u64, Option<(String, u32)>>,
+    watches: &mut HashMap<u64, AgentWatch>,
 ) {
-    check_agent_death_with_model(daemon, sys, restart_counts, strict_proof, PendingInputModel::current());
+    check_agent_death_with_model(daemon, sys, restart_counts, watches, PendingInputModel::current());
 }
 
 
@@ -927,7 +947,7 @@ fn check_agent_death_with_model(
     daemon: &Arc<Daemon>,
     sys: &System,
     restart_counts: &mut HashMap<u64, u32>,
-    strict_proof: &mut HashMap<u64, Option<(String, u32)>>,
+    watches: &mut HashMap<u64, AgentWatch>,
     model: PendingInputModel,
 ) {
     // ★(0.14.43 · RQFIX B-1) 어댑터 정의 — 표식 판정이 필요할 때(V3 ∧ 살아 있는 meta 좌석) 한 번만 읽는다([`sync_lone_key_exempt`]).
@@ -1047,8 +1067,9 @@ fn check_agent_death_with_model(
             cmdlines.push(root);
         }
         let liveness = decide_agent_liveness(&cmdlines, &bin_base);
+        let watch = watches.entry(s.id).or_default();
         let strict_proven = update_strict_proof(
-            strict_proof.entry(s.id).or_default(),
+            &mut watch.strict_proof,
             &bin_base,
             liveness == AgentLiveness::AliveStrict,
             strict_arm_ticks,
@@ -1080,6 +1101,10 @@ fn check_agent_death_with_model(
             observe_account_dir(daemon, &s, pid, |p| process_env_value(p, "CLAUDE_CONFIG_DIR"));
         }
         if alive {
+            // 경로 조각만 일치한 자손은 셸에서 새로 띄운 것일 수도 있다.
+            if strict_now {
+                watch.last_alive = watch.before_probe;
+            }
             s.agent_seen.store(true, Ordering::Relaxed);
             // ★(⑶ 재확인) 되살아났으면 사망 타이머를 0으로 되돌린다 — 자가 업데이트류
             // 「잠깐 죽음」이 유예를 누적해 role 회수로 번지지 못하게 하는 유일한 지점이다.
@@ -1134,10 +1159,20 @@ fn check_agent_death_with_model(
         //   비운다. 계수 0 이면 지울 초안이 없고, `clear_pending_input` 이 잠정 Esc 면제 표식까지 내려 원작자 틱 되돌리기(전경 그룹
         //   대조)의 재료를 지운다 — 프로세스 표가 한 틱 비는 관측 결손에서도 표식은 유지돼야 한다(원작자 단언).
         // (master#26ff3e1f ②) 열린 채 남은 붙여넣기 봉투(OPEN 만 · 바이트 0)도 죽은 입력줄의 잔재다 — 함께 비운다.
+        // 빈 줄은 Esc 면제 되돌리기가 바쁜 게이트를 건너뛸 수 있게 그대로 둔다.
         let paste_left = s.pending_input.lock().unwrap_or_else(|e| e.into_inner()).in_paste;
         if s.pending_input_bytes.load(Ordering::Relaxed) > 0 || paste_left {
             let _gate = s.input_gate.lock().unwrap();
-            s.clear_pending_input();
+            // 마지막 생존 확인 뒤 바뀐 초안·붙여넣기는 셸의 것일 수 있다. 비교부터 초기화까지 쓰기와 직렬화한다.
+            let (human, paste_left) = {
+                let p = s.pending_input.lock().unwrap_or_else(|e| e.into_inner());
+                (p.human, p.in_paste)
+            };
+            if ((human == 0 && !paste_left) || agent_input_stamp(&s) == watch.last_alive)
+                && (s.pending_input_bytes.load(Ordering::Relaxed) > 0 || paste_left)
+            {
+                s.clear_pending_input();
+            }
         }
         s.bump_agent_epoch(); // ★(0.14.52 · S-a C5b) bodies held for the dead agent never bind to its successor
         // ★(R3SH-4) 에이전트가 죽었다 — 그 에이전트의 사이클 창 표지는 더 붙잡을 것이 없다(다음에 앉는 에이전트의 각성 지시를
@@ -21954,7 +21989,7 @@ mod tests {
         let sys = sysinfo::System::new(); // 빈 프로세스 표 = 재관측 None(모호/무관측 대역)
         let mut rc: HashMap<u64, u32> = HashMap::new();
         // (P3-6) 엄격 관측 증명 래치 — 이 드릴들은 pending 확정·소거 경로만 보므로 빈 채로 둔다.
-        let mut sp: HashMap<u64, Option<(String, u32)>> = HashMap::new();
+        let mut sp = HashMap::new();
         super::check_agent_death(&daemon, &sys, &mut rc, &mut sp);
         assert!(
             s.pending_agent_obs.lock().unwrap().is_none(),
@@ -21976,6 +22011,126 @@ mod tests {
         assert_eq!(dropped[0]["payload"]["role"].as_str(), Some("worker"));
     }
 
+    /// 고침 전에는 종료를 처음 본 틱이 셸에 새로 쓴 글까지 비워 60초 뒤 옛 창 닫기가 성공한다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1131_49_master_draft_survives_exit_and_role_release() {
+        use super::{CloseCause, CloseIfQuiet, InputOrigin};
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (pack, _env) = wp5_env("49-master");
+        let _settings = QueueEnvGuard::set(&[
+            ("CYS_AGENT_AUTORESTART", "0"),
+            ("CYS_ROLE_RELEASE_GRACE_SECS", "60"),
+            ("CYS_QUEUE_HUMAN_QUIET_SECS", "30"),
+        ]);
+        for (new_draft, lost_snapshot) in [(true, false), (false, false), (false, true)] {
+            let daemon = drill_daemon("49-master");
+            let s = daemon.create_surface(Some(pack.to_string_lossy().into_owned()), Some("exec cat -".into()),
+                None, Some("master".into()), 24, 80).unwrap();
+            super::test_wait_seat_runs(&s, "cat", &["-"]);
+            *s.agent_meta.lock().unwrap() = Some(("codex".into(), "cat".into()));
+            let mut watch = HashMap::new();
+            let mut rc = HashMap::new();
+            let input = |chunk: &[u8]| {
+                crate::handlers::stamp_human_input(&s);
+                let _gate = s.input_gate.lock().unwrap();
+                s.apply_pending_input(chunk, InputOrigin::Human).human
+            };
+            let bytes = input("옛글 초안".as_bytes());
+            assert!(bytes > 0);
+            super::snapshot_agent_inputs(&daemon, &mut watch);
+            let mut live = sysinfo::System::new();
+            live.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+            super::check_agent_death(&daemon, &live, &mut rc, &mut watch);
+            assert!(s.agent_seen.load(Ordering::Relaxed));
+            // 빈 프로세스 표로 종료를 모사한다. 같은 길이의 옛 글과 새 글을 바이트 수로는 구별할 수 없다.
+            let gone = sysinfo::System::new();
+            if new_draft {
+                assert_eq!(input(b"\x15"), 0);
+                assert_eq!(input("메모 초안".as_bytes()), bytes);
+            }
+            if lost_snapshot {
+                watch.clear(); // 생존 표본을 잃으면 지금 글의 주인을 모른다.
+            }
+            super::snapshot_agent_inputs(&daemon, &mut watch);
+            super::check_agent_death(&daemon, &gone, &mut rc, &mut watch);
+            assert!(s.agent_exit_notified.load(Ordering::Relaxed));
+            assert!(s.role.lock().unwrap().is_some());
+            *s.agent_dead_since.lock().unwrap() = Some(now_epoch() - 60.0);
+            *s.last_human_input.lock().unwrap() = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+            super::check_agent_death(&daemon, &gone, &mut rc, &mut watch);
+            assert!(s.role.lock().unwrap().is_none());
+            let close = || super::close_surface_if_quiet(&daemon, s.id, CloseCause::OwnerClose, s.created_at, None);
+            if new_draft || lost_snapshot {
+                assert_eq!(close(), Err(CloseIfQuiet::Refused("input_line_has_human_draft")));
+                assert!(daemon.get_surface(s.id).is_some());
+                assert_eq!(s.pending_input.lock().unwrap().human, bytes);
+                assert_eq!(input(b"\x15"), 0);
+                *s.last_human_input.lock().unwrap() = Some(std::time::Instant::now() - std::time::Duration::from_secs(35));
+            }
+            assert_eq!(s.pending_input_bytes.load(Ordering::Relaxed), 0);
+            assert_eq!(close(), Ok(()));
+        }
+    }
+
+    /// 고침 전에는 35초 전에 입력한 초안과 열린 붙여넣기를 검사하지 않고 worker를 회수한다.
+    #[test]
+    fn cysr_1131_49_restore_keeps_draft_until_cleared() {
+        use super::InputOrigin;
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (pack, _env) = wp5_env("49-worker");
+        let _settings = QueueEnvGuard::set(&[("CYS_QUEUE_HUMAN_QUIET_SECS", "30")]);
+        let daemon = drill_daemon("49-worker");
+        let cmd = if cfg!(windows) { "Read-Host" } else { "exec cat -" };
+        let s = daemon.create_surface(Some(pack.to_string_lossy().into_owned()), Some(cmd.into()),
+            None, Some("worker".into()), 24, 80).unwrap();
+        #[cfg(unix)]
+        super::test_wait_seat_runs(&s, "cat", &["-"]);
+        *s.agent_meta.lock().unwrap() = Some(("codex".into(), "codex".into()));
+        s.agent_seen.store(true, Ordering::Relaxed);
+        s.agent_exit_notified.store(true, Ordering::Relaxed);
+        s.seat_cache.store(super::SeatState::Empty.as_u8(), Ordering::Relaxed);
+        let close = || {
+            let req = cys::Request {
+                id: serde_json::json!(1),
+                method: "surface.close".into(),
+                params: serde_json::json!({"surface_id": s.id, "cause": "reap", "only_if_empty": true}),
+            };
+            let crate::handlers::Reply::Single(r) = crate::handlers::dispatch(&daemon, req, None) else { panic!("single") };
+            r
+        };
+        let input = |chunk: &[u8]| {
+            crate::handlers::stamp_human_input(&s);
+            let _gate = s.input_gate.lock().unwrap();
+            s.apply_pending_input(chunk, InputOrigin::Human);
+        };
+        let idle = || {
+            *s.last_human_input.lock().unwrap() = Some(std::time::Instant::now() - std::time::Duration::from_secs(35));
+        };
+        input(b"draft");
+        idle();
+        let r = close();
+        assert_eq!(r["error"]["code"], "empty_seat_busy", "{r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains("input_line_has_human_draft"));
+        assert_eq!(s.pending_input.lock().unwrap().human, 5);
+        assert!(daemon.get_surface(s.id).is_some());
+        assert!(!s.close_decided.load(Ordering::SeqCst));
+        let events = daemon.bus.tail(50);
+        assert!(!events.iter().any(|e| e["name"] == "surface.close_if_empty"));
+        assert!(events.iter().any(|e| e["name"] == "surface.close_if_empty_denied"
+            && e["payload"]["reason"] == "input_line_has_human_draft"));
+        input(b"\x15");
+        input(b"\x1b[200~");
+        idle();
+        assert!(close()["error"]["message"].as_str().unwrap().contains("paste_open"));
+        input(b"\x1b[201~");
+        idle();
+        let r = close();
+        assert_eq!(r["result"]["closed"], true, "{r}");
+        assert!(daemon.get_surface(s.id).is_none());
+        assert!(!daemon.tombstones.lock().unwrap().contains("worker"));
+    }
+
     /// ★적대 R2(Fable F2) 에이전트 사망 확정 = 그 입력줄의 초안도 소멸 — 미제출 계수(사람 몫 포함)를 비운다.
     #[test]
     fn r2_agent_death_clears_pending_input_counters() {
@@ -21989,7 +22144,7 @@ mod tests {
         let gen0 = s.input_gen.load(Ordering::Acquire);
         let sys = sysinfo::System::new(); // 빈 프로세스 표 = 에이전트 부재
         let mut rc: HashMap<u64, u32> = HashMap::new();
-        let mut sp: HashMap<u64, Option<(String, u32)>> = HashMap::new();
+        let mut sp = HashMap::new();
         super::check_agent_death(&daemon, &sys, &mut rc, &mut sp);
         assert!(s.agent_exit_notified.load(Ordering::Relaxed), "전제: 사망 통지가 섰다");
         assert_eq!(s.pending_input_bytes.load(Ordering::Relaxed), 0, "죽은 TUI 의 미제출 계수가 남았다");
@@ -22018,7 +22173,7 @@ mod tests {
         s.agent_seen.store(true, Ordering::Relaxed);
         let sys = sysinfo::System::new();
         let mut rc: HashMap<u64, u32> = HashMap::new();
-        let mut sp: HashMap<u64, Option<(String, u32)>> = HashMap::new();
+        let mut sp = HashMap::new();
         super::check_agent_death(&daemon, &sys, &mut rc, &mut sp);
         assert!(s.agent_exit_notified.load(Ordering::Relaxed), "전제: 사망 통지");
         assert!(!s.pending_input.lock().unwrap().in_paste, "죽은 좌석의 열린 붙여넣기 봉투가 남았다(바이트 0 이라 정리 건너뜀)");
@@ -22044,7 +22199,7 @@ mod tests {
         let sys = sysinfo::System::new();
         let mut rc: HashMap<u64, u32> = HashMap::new();
         // (P3-6) 엄격 관측 증명 래치 — 이 드릴들은 pending 확정·소거 경로만 보므로 빈 채로 둔다.
-        let mut sp: HashMap<u64, Option<(String, u32)>> = HashMap::new();
+        let mut sp = HashMap::new();
         // ① 무관측 = Keep — pending 유지·이벤트 없음(다음 틱 유보).
         *s.pending_agent_obs.lock().unwrap() =
             Some(("claude".into(), "claude".into(), now_epoch()));
@@ -27458,7 +27613,7 @@ mod tests {
     /// watchdog 의 사망 감지 틱 1회(모델 명시) — 표식 writer(`check_agent_death`)를 그대로 태운다. 재기동 카운터·엄격 증명 래치는 호출마다 새것이다.
     fn death_tick(daemon: &Arc<Daemon>, sys: &sysinfo::System, model: PendingInputModel) {
         let mut rc: HashMap<u64, u32> = HashMap::new();
-        let mut sp: HashMap<u64, Option<(String, u32)>> = HashMap::new();
+        let mut sp = HashMap::new();
         super::check_agent_death_with_model(daemon, sys, &mut rc, &mut sp, model);
     }
 

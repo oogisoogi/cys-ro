@@ -7826,6 +7826,7 @@ impl Daemon {
     /// 데몬 내부·미러 해소는 pane 귀속 주체가 없다는 사실 그대로).
     pub fn resolve_feed_item(&self, request_id: &str, decision: &str) -> Option<FeedItem> {
         self.resolve_feed_item_audited(request_id, decision, None, None, None)
+            .map(|(item, _)| item)
     }
 
     /// 단일 해소 경로(M7) + W3.5 감사(producer≠auditor). 모든 결재는 이 코어를 지나며 cysd가
@@ -7833,7 +7834,7 @@ impl Daemon {
     /// 경로에서만 Some. W4-A: caller_surface(=resolve_caller_surface의 pane 귀속)를 받아
     /// resolver_surface/resolver_pid로 임계영역 안에서 각인한다 — 스냅샷 clone에 포함되므로
     /// 영속(feed.jsonl last-wins)·이벤트(feed.item.resolved)·감사(approval_audit) 3면에
-    /// 해소 주체가 남는다(무명 해소 봉인).
+    /// 해소 주체가 남는다(무명 해소 봉인). Some이면 결정은 끝났고, 둘째 값은 그 결정의 피드 저장 결과다.
     pub fn resolve_feed_item_audited(
         &self,
         request_id: &str,
@@ -7841,7 +7842,7 @@ impl Daemon {
         reason: Option<&str>,
         caller_pid: Option<u32>,
         caller_surface: Option<u64>,
-    ) -> Option<FeedItem> {
+    ) -> Option<(FeedItem, Result<(), String>)> {
         let snapshot = {
             let mut items = self.feed_items.lock().unwrap();
             let item = items.iter_mut().find(|i| i.request_id == request_id)?;
@@ -7858,7 +7859,7 @@ impl Daemon {
             item.resolver_surface = caller_surface;
             item.clone()
         };
-        self.persist_feed_item(&snapshot);
+        let persist = self.try_persist_feed_item(&snapshot);
         // W3.5 감사 append는 자동결재 기능의 일부 — flag ON일 때만 기록한다(C-4: OFF=현행
         // 100% 동일, audit 파일도 미생성). OFF면 해소만 하고 감사는 건너뛴다.
         if self.config.approve_auto_route {
@@ -7877,7 +7878,7 @@ impl Daemon {
                    // W4-A additive: 해소 주체 surface(null=비-pane 해소). 기존 키 불변.
                    "resolver_surface": snapshot.resolver_surface}),
         );
-        Some(snapshot)
+        Some((snapshot, persist))
     }
 
     /// ★(0.14.52 · S-a) The writer request journal, opened on first use. While it cannot be opened
@@ -7918,10 +7919,12 @@ impl Daemon {
 
     /// Feed 항목 스냅샷 한 줄을 JSONL에 append (영속화 — 데몬 재시작 복원용).
     pub fn persist_feed_item(&self, item: &FeedItem) {
+        let _ = self.try_persist_feed_item(item);
+    }
+
+    fn try_persist_feed_item(&self, item: &FeedItem) -> Result<(), String> {
         // 직렬화 후에 락 — JSON 변환(락 불필요)은 임계영역 밖에서.
-        let Ok(line) = serde_json::to_string(item) else {
-            return;
-        };
+        let line = serde_json::to_string(item).map_err(|e| format!("serialize: {e}"))?;
         let dir = state_dir(&self.socket_path);
         // feed_persist_lock으로 append 전 구간을 직렬화: write_all이 짧은 write로
         // 분할돼도 한 줄이 통째로 쓰여, 동시 appender의 라인이 끼어들어 JSONL을
@@ -7936,19 +7939,21 @@ impl Daemon {
             Ok(f) => f,
             Err(e) => {
                 eprintln!("[cysd] feed.jsonl 열기 실패 — 피드 항목 {} 영속 안 됨: {e}", item.request_id);
-                return;
+                return Err(format!("open: {e}"));
             }
         };
         // ★N7(1.1.22): 끝 줄바꿈 보장 append — 확인·쓰기 모두 feed_persist_lock 안(다른 appender 와 끼어들지 않음).
         if let Err(e) = append_feed_line(&mut f, &line, &item.request_id) {
             eprintln!("[cysd] feed.jsonl 쓰기 실패 — 피드 항목 {} 영속 불완전: {e}", item.request_id);
-            return;
+            return Err(format!("write: {e}"));
         }
         // §9.1-1: append 후 fsync — 재부팅에도 미배달 승인요청(feed)이 디스크에 확정된다.
         // (파일별 내구성 불균일 해소: topology는 이미 fsync, feed.jsonl은 누락돼 있었다.)
         if let Err(e) = f.sync_all() {
             eprintln!("[cysd] feed.jsonl fsync 실패 — 피드 항목 {}: {e}", item.request_id);
+            return Err(format!("sync: {e}"));
         }
+        Ok(())
     }
 
     /// W3.5 승인 감사 append(producer≠auditor): 해소된 항목 스냅샷 + decision·reason·caller를
@@ -8234,7 +8239,7 @@ impl Daemon {
     /// 큐 WAL 이 **디스크에 반영됐는가**(마지막 `persist_queue_state` 가 끝까지 성공했는가).
     /// enqueue 응답의 `durable` 과 watchdog 재시도 판정이 같은 사실을 읽는다.
     pub fn queue_wal_durable(&self) -> bool {
-        !self.queue_persist_dirty.load(Ordering::Acquire)
+        !self.queue_wal_write_blocked.load(Ordering::SeqCst) && !self.queue_persist_dirty.load(Ordering::Acquire)
     }
 
     /// 복원 두 컬렉션의 스냅샷을 한 임계영역 안에서 뜬다(가드는 호출부가 쥐고 있다 — 이 함수는
@@ -15063,7 +15068,7 @@ mod tests {
         // ★1.1.8 병합(판정 갈림 S2): 원작자 보존은 사본이 아니라 **옆 이름으로 옮기기**(rename)라 디렉터리가 쓰기 가능하면 권한 0
         //   파일도 보존된다(= 이 시험의 전제 「보존도 안 된다」가 깨진다 · 그 경우는 아래 짝 시험). 디렉터리를 읽기 전용으로 둬
         //   두 보존(우리 copy · 원작자 rename)이 모두 실패하는 전제를 되살린다. 데몬 상태 파일은 같은 디렉터리라 함께 못 쓴다
-        //   — 이 시험이 보는 것은 큐 WAL 원본 바이트·경보뿐이다.
+        //   — 이 시험은 큐 WAL 원본 바이트·경보·새 글의 저장 여부를 본다.
         let wal_dir = p.parent().unwrap().to_path_buf();
         std::fs::set_permissions(&wal_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
         let daemon = Daemon::new(dir.join("cysd.sock"));
@@ -15078,6 +15083,7 @@ mod tests {
         std::fs::set_permissions(&wal_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), bytes, "못 읽은 원본이 덮였다");
+        assert!(!daemon.queue_wal_durable(), "쓰기 금지 중 새 글이 저장됐다고 답했다");
         assert!(daemon.queue_wal_block_reported.load(Ordering::SeqCst), "경보 1회");
         // master#a62921f6 조건: 경보가 **실제로 듣는 쪽**에 닿는다 — CSO 지침의 상시 구독
         // (`cys events --category watchdog --category health --category queue`)이 이 이벤트를 고른다.

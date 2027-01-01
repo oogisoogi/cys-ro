@@ -979,15 +979,26 @@ fn close_if_empty(daemon: &Arc<Daemon>, id: &Value, sid: u64, caller_pid: Option
     }
     // ★3판 ④(codex 2R BLOCK): 닫기 직전 마지막 확인 — 프로세스 트리를 **다시** 모아 재판정 스냅샷(자손 0)에 없던
     //   자손이 생겼으면(그 사이 사람이 CLI 를 띄웠다) 회수를 취소한다. 생애주기 락 전면 도입은 하지 않는다(최소 변형 ·
-    //   남는 창 = 이 확인 ~ close_surface 의 kill 사이 수 ms).
+    //   남는 창 = 이 확인 ~ 자손 종료 사이 수 ms). 사람 입력은 닫기와 같은 잠금 안에서 다시 본다.
     let late_children = close_if_empty_late_children(&surface);
     let late_human = surface
         .last_human_input
         .lock()
         .unwrap()
         .is_some_and(|t| t.elapsed().as_secs() < governance::queue_human_quiet_secs());
-    if late_children > 0 || late_human {
-        let reason = if late_children > 0 { "new_child" } else { "new_human_input" };
+    let denied = if late_children > 0 {
+        Some("new_child")
+    } else if late_human {
+        Some("new_human_input")
+    } else {
+        match governance::close_surface_if_quiet(daemon, sid, governance::CloseCause::Reap, surface.created_at, None) {
+            Ok(()) => None,
+            Err(governance::CloseIfQuiet::Refused(why)) => Some(why),
+            Err(governance::CloseIfQuiet::NotFound) => return err_response(id, "not_found", &format!("surface {sid} not found")),
+            Err(governance::CloseIfQuiet::Failed(e)) => return err_response(id, "not_found", &e),
+        }
+    };
+    if let Some(reason) = denied {
         daemon.bus.publish(
             "surface.close_if_empty_denied",
             "surface",
@@ -995,7 +1006,12 @@ fn close_if_empty(daemon: &Arc<Daemon>, id: &Value, sid: u64, caller_pid: Option
             json!({"requested_surface": sid, "role": role, "caller_surface": caller_sid,
                    "caller_pid": caller_pid, "reason": reason, "late_children": late_children}),
         );
-        return err_response(id, "empty_seat_busy", &format!("surface.close only_if_empty denied: {reason}"));
+        let hint = match reason {
+            "input_line_has_human_draft" => " · 쓰다 만 글이 있어 창을 남겨 뒀어요. 필요한 글을 복사한 뒤 입력줄을 비워 주세요.",
+            "paste_open" => " · 붙여넣기가 끝나면 다시 시도해 주세요.",
+            _ => "",
+        };
+        return err_response(id, "empty_seat_busy", &format!("surface.close only_if_empty denied: {reason}{hint}"));
     }
     // ⓑ 감사 줄 — 어느 좌석을 왜 닫았나(버스 = 이벤트 원장 · 데몬 로그 1줄).
     eprintln!(
@@ -1010,14 +1026,9 @@ fn close_if_empty(daemon: &Arc<Daemon>, id: &Value, sid: u64, caller_pid: Option
                "caller_surface": caller_sid, "caller_pid": caller_pid, "cause": "reap",
                "reason": "empty_seat_reclaim(restore 개명 방지 · 데몬 재판정 통과)"}),
     );
-    match governance::close_surface(daemon, sid, governance::CloseCause::Reap) {
-        Ok(()) => {
-            daemon.create_caller.lock().unwrap().remove(&sid);
-            daemon.created_by.lock().unwrap().remove(&sid);
-            ok_response(id, json!({"surface_id": sid, "closed": true, "cause": "Reap", "only_if_empty": true}))
-        }
-        Err(e) => err_response(id, "not_found", &e),
-    }
+    daemon.create_caller.lock().unwrap().remove(&sid);
+    daemon.created_by.lock().unwrap().remove(&sid);
+    ok_response(id, json!({"surface_id": sid, "closed": true, "cause": "Reap", "only_if_empty": true}))
 }
 
 /// ★G4(W4-C) 수동 reap(surface.reap) 순수 판정부 — **7조건 AND, 첫 미달에서 사유 코드 반환**
@@ -12497,7 +12508,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 caller_pid,
                 caller_sid,
             ) {
-                Some(_) => {
+                Some((_, persist)) => {
                     // W3.6 거부 카운터(형해화 back-pressure) — deny 계열 결재만 집계.
                     // flag ON일 때만(C-4: OFF=현행 100% 동일 — 카운터도 미기록).
                     if daemon.config.approve_auto_route
@@ -12506,6 +12517,11 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         record_approval_deny(daemon, pub_sid);
                     }
                     let mut result = json!({"request_id": request_id, "decision": decision});
+                    // 결정은 이미 끝났다. 기록 실패만 알려 같은 결재를 다시 요청하지 않게 한다.
+                    if let Err(e) = persist {
+                        result["persisted"] = json!(false);
+                        result["persist_error"] = json!(e);
+                    }
                     if screen_item_sid.is_some() {
                         // ★D24ⓐ: 데몬 감지 항목은 창을 실제로 눌렀는지를 돌려준다(null = 기록만 · 자격 없는 호출자).
                         result["actuated"] = json!(actuated);
@@ -32219,6 +32235,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn c3_close_if_empty_daemon_rechecks_and_audits() {
+        let _g = ACL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // 49-worker와 CLOSE_IF_EMPTY_LATE_CHILDREN 분리
         let dir = std::env::temp_dir().join(format!("cys-c3cie-{}-{}", std::process::id(), crate::state::now_epoch() as u64));
         let _ = std::fs::create_dir_all(&dir);
         let daemon = Daemon::new(dir.join("cysd.sock"));
@@ -42257,6 +42274,97 @@ mod queue_45_seat_tests {
             assert_eq!(r["error"]["code"], "not_found", "{r}");
             assert!(target.0.pending_queue.lock().unwrap().is_empty());
             assert!(d.bus.tail(200).iter().any(|e| e["name"] == "surface.submit_undelivered" && e["payload"]["reason"] == "seat_closed"));
+        });
+    }
+}
+
+#[cfg(test)]
+mod persistence_reply_tests {
+    use super::*;
+    use crate::governance::queue_45_tests::{fixture, seat};
+    use std::fs;
+
+    fn single(d: &Arc<Daemon>, method: &str, params: Value, caller: Option<u32>) -> Value {
+        let req = Request { id: json!(2), method: method.into(), params };
+        let Reply::Single(r) = dispatch(d, req, caller) else { panic!("단일 응답") };
+        r
+    }
+
+    /// 앞 판은 쓰기 금지로 첫 저장을 건너뛰어도 미저장 표식이 없어 durable=true로 답한다.
+    #[test]
+    fn cysr_1131_50_blocked_queue_receipt() {
+        fixture(|d, root| {
+            let target = seat(d, "worker");
+            let wal = root.path().join("queue-state.json");
+            fs::write(&wal, b"original").unwrap();
+            d.queue_wal_write_blocked.store(true, Ordering::SeqCst);
+            let params = json!({"surface_id": target.0.id, "queued": true, "text": "새 글"});
+            let r = single(d, "surface.send_text", params, None);
+            assert_eq!(r["result"]["queued"], true, "{r}");
+            assert_eq!(r["result"]["durable"], false, "{r}");
+            assert_eq!(fs::read(&wal).unwrap(), b"original");
+            // 보존을 마치고 금지가 풀린 경우를 모사한다.
+            fs::rename(&wal, root.path().join("original")).unwrap();
+            d.queue_wal_write_blocked.store(false, Ordering::SeqCst);
+            d.persist_queue_state();
+            assert!(d.queue_wal_durable());
+            assert!(fs::read_to_string(wal).unwrap().contains(r["result"]["queue_entry_id"].as_str().unwrap()));
+        });
+    }
+
+    /// 앞 판은 대기 기록만 남고 거부 기록을 못 써도 정상 저장과 같은 답을 준다.
+    #[test]
+    fn cysr_1131_50_feed_reply_persist_failure() {
+        fixture(|d, root| {
+            let feed = root.path().join("feed.jsonl");
+            let saved = root.path().join("pending.jsonl");
+            let push = |rid: &str| {
+                let req = Request {
+                    id: json!(1),
+                    method: "feed.push".into(),
+                    params: json!({"kind": "mission-set", "title": "임무 지정 확인", "request_id": rid, "wait": true}),
+                };
+                let Reply::FeedWait { rx, .. } = dispatch(d, req, None) else { panic!("대기 응답") };
+                rx
+            };
+            let reply = |rid: &str, decision: &str, token: Option<&str>| {
+                let params = json!({"request_id": rid, "decision": decision, "operator_token": token});
+                single(d, "feed.reply", params, Some(900_050))
+            };
+            let operator = d.operator_token.as_deref().expect("임시 폴더의 오퍼레이터 토큰");
+            let mut rx = push("lost");
+            // 대기 줄을 보관하고 그 자리에 폴더를 두면 권한·운영체제와 무관하게 결정 줄만 열기 실패한다.
+            fs::rename(&feed, &saved).unwrap();
+            fs::create_dir(&feed).unwrap();
+            let r = reply("lost", "deny", Some(operator));
+            assert_eq!(r["ok"], true, "{r}");
+            assert_eq!(r["result"]["decision"], "deny");
+            assert_eq!(rx.try_recv().unwrap(), "deny");
+            assert_eq!(r["result"]["persisted"], false, "{r}");
+            assert!(r["result"]["persist_error"].as_str().is_some_and(|e| e.starts_with("open:")), "{r}");
+            let again = reply("lost", "allow", Some(operator));
+            assert_eq!(again["error"]["message"], "item already resolved");
+            fs::remove_dir(&feed).unwrap();
+            fs::rename(&saved, &feed).unwrap();
+            // 다음 요청은 대기 연결이 끊겨도 사람의 결정과 정상 응답을 그대로 남긴다.
+            drop(push("saved"));
+            // 유닉스에서만 HOME으로 정책 파일 위치를 격리할 수 있다. 판독 불가 시 미귀속 승인은 거부하고 사람은 답할 수 있다.
+            #[cfg(unix)]
+            {
+                assert_eq!(cys::home_dir(), root.path());
+                fs::create_dir_all(root.path().join(".cys/policy.json")).unwrap();
+                assert_eq!(reply("saved", "allow", None)["error"]["code"], "self_approval_denied");
+                assert!(d.feed_item_pending("saved"));
+            }
+            let ok = reply("saved", "allow", Some(operator));
+            assert_eq!(ok["result"], json!({"request_id": "saved", "decision": "allow"}));
+            let restarted = Daemon::new(d.socket_path.clone());
+            assert!(restarted.feed_item_pending("lost"));
+            let items = restarted.feed_items.lock().unwrap();
+            let item = items.iter().find(|i| i.request_id == "saved").unwrap();
+            assert_eq!(item.decision.as_deref(), Some("allow"));
+            assert_eq!(item.resolver_pid, Some(900_050));
+            assert!(item.resolved_at.is_some());
         });
     }
 }

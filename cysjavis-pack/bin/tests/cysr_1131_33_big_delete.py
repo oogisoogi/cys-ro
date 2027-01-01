@@ -93,7 +93,8 @@ def main():
         ("made_file", True, home, "mkdir -p ./afile; cd afile; rm -rf *", "그 이름의 보통 파일이 있으면 만들기도 cd 도 실패(1.1.33 · codex 막음 2)"),
         ("made_file_plain", True, home, "mkdir -p afile; cd afile; rm -rf *", "위와 같음"),
         ("made_under_file", True, home, "mkdir -p ./afile/x; cd afile/x; rm -rf *", "가운데가 보통 파일이어도 같음"),
-        ("made_middle", False, home, "mkdir -p new/out; cd new/../new/out; rm -rf *", "-p 는 가운데 폴더도 만듦"),
+        # 윈도우는 위 eye_mkdir_and 와 같은 헛막힘(만든 폴더를 못 알아봄 · 1.1.32 도 같은 답)
+        ("made_middle", os.name == "nt", home, "mkdir -p new/out; cd new/../new/out; rm -rf *", "-p 는 가운데 폴더도 만듦"),
         ("made_and", False, home, "mkdir -p ./fresh/x && cd ./fresh/x && rm -rf *", "모두 && 로 이은 꼴은 지나감"),
         ("unread_hidden", True, home, "rm -rf ~/work/app; echo '\u200b'", "숨은 글자가 든 글은 끝까지 못 읽음 → 막음"),
         ("unread_quote", True, home, "bash -c \"rm -rf ~/work/app 'x\"", "안 닫힌 따옴표도 같음"),

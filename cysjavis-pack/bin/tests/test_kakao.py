@@ -419,11 +419,28 @@ class Text(unittest.TestCase):
 
     def test_same_words_from_the_other_side(s):
         """우리 글은 안 나갔는데 그때 상대가 같은 말이 든 글을 보냄 → 보냈다고 하지 않는다."""
-        w = Win()
-        w.shows = False
-        w.after = lambda: w.tb.a["rows"].append(line("하나 더 주세요", 5))
-        with s.assertRaises(M.Unknown):
-            w.text("하나")
+        for t in ("하나 더 주세요", "하나"):
+            w = Win()
+            w.shows = False
+            w.after = lambda t=t, w=w: w.tb.a["rows"].append(line(t, 5))
+            with s.assertRaises(M.Unknown):
+                w.text("하나")
+
+    def test_how_kakao_shows_it(s):
+        """카톡이 바꿔 보이는 꼴(2027-01-02 맥 실측: 「(하트)」 → 그림 글자 하나 · 나머지는 그대로)."""
+        ok = s.assertTrue
+        no = s.assertFalse
+        ok(M.shown_as("와 \ufffc 와 https://a.b/c?d=1&e=2  \n\n끝", "와 (하트) 와 https://a.b/c?d=1&e=2  \n\n끝"))
+        ok(M.shown_as("(하트)", "(하트)"))
+        no(M.shown_as("a bc", "ab c"))
+        no(M.shown_as("와 \ufffc", "와 하트"))
+        no(M.shown_as("하나 둘", "하나"))
+        no(M.shown_as("하나", "하나 둘"))
+        no(M.shown_as("", ""))
+        long_ = "긴 글 (하트) " * 80
+        ok(M.shown_as(("긴 글 \ufffc " * 80)[:400] + "…", long_))
+        no(M.shown_as("긴 글…", long_))
+        no(M.shown_as("딴 글 " * 120 + "…", long_))
 
     def test_marked_rows_are_not_sent(s):
         """우리 글 줄에 「전송 실패」 나 「전송 중」 이 붙어 있음 → 보냈다고 하지 않는다 · 가는 중이다가 표시가 걷히면 보냄."""
@@ -987,6 +1004,13 @@ class Verbs(unittest.TestCase):
         M.write_json(p, j)
         rc, o = s.call("result", "--plan", d["plan"], "--wait", "0")
         s.assertEqual((rc, [x["state"] for x in o["items"]]), (4, ["UNKNOWN", "NOT_SENT"]))
+        s.assertNotIn("「취소」", o["say"])
+        d = s.plan()
+        j = M.Job(d["plan"])
+        j.move(lambda x: True, lambda x: x.update(state="sending", owner=999999, sent_at=1, tried=[{"kind": "file", "state": "WAIT", "why": "", "touched": True}]))
+        o = s.call("result", "--plan", d["plan"], "--wait", "0")[1]
+        s.assertIn("작은 파일 나갔는지 모름", o["say"])
+        s.assertIn("「취소」 를 눌러 주세요", o["say"])
 
     def test_still_sending(s):
         d = s.plan()
@@ -1152,6 +1176,35 @@ class Verbs(unittest.TestCase):
             s.assertTrue(j.stop_asked() and os.path.exists(j.path))
         M.sweep_jobs()
         s.assertEqual([n for n in os.listdir(STATE) if d["plan"] in n], [])
+
+    def test_worker_starting_while_swept(s):
+        """오래된 일감을 치우는 바로 그사이에 프로세스가 뜸 → 보내지 않는다."""
+        d = s.plan("--me", "--text-file", s.file("t.txt"))
+        j = M.Job(d["plan"])
+        j.move(lambda x: True, lambda x: x.update(state="sending", sent_at=1))
+        j.ask_stop()
+        for e in (".json", ".stop"):
+            os.utime(j.side(e), (1, 1))
+        got, real = [], os.unlink
+
+        def unlink(f, **k):
+            if not got and d["plan"] in str(f):
+                got.append(None)
+                with unittest.mock.patch.object(M.Job, "hold", lambda q, e, secs, h=M.Job.hold: h(q, e, 0)):
+                    got.append(s.work(d))
+            return real(f, **k)
+        with unittest.mock.patch("os.unlink", unlink):
+            M.sweep_jobs()
+        s.assertEqual((got, s.ran, s.work(d)), ([None, 2], [], 2))
+
+    def test_stop_while_waiting_for_other_work(s):
+        d = s.plan()
+        s.late = True
+        s.send(d, "네", "yes", "--wait", "0")
+        M.Job(d["plan"]).ask_stop()
+        with M.grab_lock(0):
+            s.work(d)
+        s.assertEqual(s.call("result", "--plan", d["plan"])[1]["items"][0]["why"], "cut")
 
     def test_jobs_swept(s):
         d = s.plan()

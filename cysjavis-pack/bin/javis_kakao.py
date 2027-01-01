@@ -352,8 +352,22 @@ def clean(raw):
     return raw.decode("utf-8-sig").replace("\r\n", "\n").strip()
 
 
-def squeeze(s):
-    return "".join((s or "").split())
+def shown_as(v, msg):
+    """말풍선의 글 v 가 우리가 보낸 msg 인가. 카톡이 바꿔 보이는 것 둘만 봐준다(맥 실측): 「(하트)」 꼴의 이모티콘은 그림 글자
+    하나(U+FFFC)가 되고, 500자가 넘으면 앞 499자 뒤에 「…」 가 붙는다. 빈칸과 줄바꿈은 몇 개든 하나로 본다."""
+    v, m = " ".join((v or "").split()), " ".join(msg.split())
+    cut = len(msg) > 500 and v.endswith("…")
+    v = v[:-1].rstrip() if cut else v
+    j = 0
+    for c in v:
+        e = re.compile(r"\([^()\s]{1,12}\)").match(m, j) if c == "\ufffc" else None
+        if e:
+            j = e.end()
+        elif m[j:j + 1] == c:
+            j += 1
+        else:
+            return False
+    return len(v) >= 300 if cut else j == len(m) and j > 0
 
 
 def find(e, ok, depth):
@@ -1246,15 +1260,12 @@ PRESSED = {"yes": False, "wrote": False}   # 이번 것을 눌렀나 · 이번�
 
 
 def seen_times(rows, msg):
-    """그 줄들에서 우리가 보낸 이 글이 몇 번 보이나(카톡은 500자 넘는 글을 앞 499자로 잘라 보인다). 남이 보낸 줄 ·
+    """그 줄들에서 우리가 보낸 이 글이 몇 번 보이나. 남이 보낸 줄 ·
     어느 쪽인지 못 읽은 줄 · 아직 가는 중이거나 실패 표시가 붙은 줄은 세지 않는다 → 못 보면 모름이 된다."""
-    want, n = squeeze(msg[:499] if len(msg) > 500 else msg), 0
-
-    def ours(v):
-        return squeeze(v).startswith(want) if len(msg) > 500 else squeeze(v) == want
+    n = 0
     for x in rows:
         t = walk_text(x)
-        n += any(ours(v) and side(x, v) == "나" for v in t) and not any(v.startswith(UPLOADING + BROKEN) for v in t)
+        n += any(shown_as(v, msg) and side(x, v) == "나" for v in t) and not any(v.startswith(UPLOADING + BROKEN) for v in t)
     return n
 
 
@@ -1783,14 +1794,7 @@ def sweep_jobs():
         return
     ids = {m[1] for m in (re.fullmatch(r"job-([0-9a-f]{12})\.(?:json|lock|alive|stop)", n) for n in names) if m}
     for i in ids:      # 일감마다 통째로 — 표지나 잠금만 먼저 지우면 산 일감이 그만두라는 말을 잃는다
-        mine = [_p(n) for n in names if n.startswith("job-%s." % i)]
-        try:
-            if all(wall() - os.path.getmtime(f) > JOB_KEEP for f in mine) and not Job(i).working():
-                for f in mine + [_p("job-%s.alive" % i)]:
-                    if os.path.exists(f):
-                        os.unlink(f)
-        except OSError:
-            pass
+        Job(i).sweep()
 
 
 def tool_sha():
@@ -1824,7 +1828,7 @@ def grab_lock(secs):
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return f
         except OSError:
-            if clock() >= end:
+            if clock() >= end or stopping():
                 f.close()
                 return None
             sleep(.5)
@@ -2177,6 +2181,25 @@ class Job:
         f.close()
         return False
 
+    def sweep(s):
+        """오래된 일감을 통째로 치운다. 보내는 프로세스의 잠금과 상태 잠금을 둘 다 쥔 채로 나이를 보고 일감부터 지운다 →
+        그사이 뜬 프로세스는 잠금을 못 잡거나, 잡아도 일감이 없어 시작하지 못한다."""
+        alive = s.hold(".alive", 0)
+        if alive is None:
+            return
+        with alive:
+            lock = s.hold(".lock", 0)
+            if lock is None:
+                return
+            with lock:
+                have = [f for f in (s.path, s.side(".stop")) if os.path.exists(f)]
+                try:
+                    if all(wall() - os.path.getmtime(f) > JOB_KEEP for f in have):
+                        for f in have + [s.side(".lock"), s.side(".alive")]:
+                            os.unlink(f)
+                except OSError:
+                    pass
+
     def ask_stop(s):
         with open(s.side(".stop"), "w"):
             pass
@@ -2194,7 +2217,8 @@ class Job:
             for r in d["rooms"] + [{"items": d.get("tried") or []}]:
                 for x in r["items"]:
                     if x.get("state", "WAIT") == "WAIT":
-                        x["state"], x["why"] = ("UNKNOWN", "도중에 끊김") if x.get("touched") else ("NOT_SENT", "cut")
+                        x["state"], x["why"] = ("UNKNOWN", "도중에 끊김" + (" sheet_left" if x["kind"] != "text" else "")) \
+                            if x.get("touched") else ("NOT_SENT", "cut")
                     x.setdefault("why", "")
             finish_job(d)
         return s.move(dead, close)
@@ -2308,7 +2332,7 @@ def _work(job, me):
     try:
         lock = grab_lock(LOCK_WAIT)
         if lock is None:
-            none("other_work")
+            none("cut" if stopping() else "other_work")
         else:
             with lock:
                 sweep_copies()

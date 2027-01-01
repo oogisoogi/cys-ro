@@ -7,7 +7,7 @@
 import contextlib, importlib.util, io, os, random, sys, tempfile, threading, unittest
 HERE = os.path.dirname(os.path.abspath(__file__)); T = os.environ.get("KK_MODULE") or os.path.join(os.path.dirname(HERE), "javis_kakao.py")
 s = importlib.util.spec_from_file_location("kk", T); op = importlib.util.module_from_spec(s); s.loader.exec_module(op); kn = op
-STATE = tempfile.mkdtemp(); os.environ["CYS_KAKAO_STATE"] = STATE; KEEP = [False]
+STATE = tempfile.mkdtemp(); op.state_dir = lambda: STATE; KEEP = [False]
 MAIN=op.MAIN; SK,SN=0,int(os.environ.get('KK_STEP','9'))      # 긴 시험은 아홉에 하나만(KK_STEP=1 이면 모두)
 class E:
     def __init__(s,role,**k): s.role=role; s.kids=[]; s.__dict__.update(k)

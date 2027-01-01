@@ -674,8 +674,11 @@ def held_classify(rc, tail, lines=None):
             lines = (tail or "").splitlines()
         lines = [line.strip() for line in lines[-40:] if line.strip()]
         reason = next((line for line in reversed(lines) if line.startswith("error:")), lines[-1] if lines else "")
-        if "save-shrank" in reason.removeprefix("error:").strip()[:300]:
+        reason = reason.removeprefix("error:").strip()[:300]
+        if "save-shrank" in reason:
             return {"structural": False, "alive_evidence": "rc84: 저장 글이 줄어 멈춤", "keys_sent": "0건"}
+        if "save-nocopy" in reason:
+            return {"structural": False, "alive_evidence": "rc84: 저장 앞 사본을 못 만들어 멈춤", "keys_sent": "0건"}
     structural = rc == 84 and "[diag=%s]" % QUIET_UNREPORTED_DIAG in (tail or "")
     alive_evidence = None
     keys_sent = "0건"

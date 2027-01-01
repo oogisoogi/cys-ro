@@ -53,6 +53,8 @@ class Pack(unittest.TestCase):
         self.assertTrue(ap.held_classify(84, "[diag=quiet_secs_unreported]")["structural"])
         self.assertIn("관문", ap.held_classify(84, "[diag=gate_or_modal_foreground]")["alive_evidence"])
         self.assertIn("초안", ap.held_classify(85, "save-shrank")["alive_evidence"])
+        nocopy = ap.held_classify(84, "error: cycle-target-busy: save-nocopy: 저장 앞 사본을 못 만듦")
+        self.assertEqual((nocopy["structural"], nocopy["alive_evidence"]), (False, "rc84: 저장 앞 사본을 못 만들어 멈춤"))
         with patch.multiple(ap, STATE_DIR=str(self.root), STATE_JSON=str(self.root / "state.json"),
                             CYCLE_LOG=str(self.root / "log.jsonl"), BASELINE_DIR=str(self.root),
                             LOCK_WAIT_SECS=60, mode=lambda: "live", kill_switch=lambda: (False, ""),

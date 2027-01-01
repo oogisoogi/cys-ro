@@ -5018,7 +5018,7 @@ fn prior_kept_line(dir: &Path, rel: &str, dest: &Path) -> String {
 }
 
 /// 보관하지 못한 까닭 — 사용자에게 보일 짧은 말(경로·pid 없음 = 원장이 켤 때마다 바뀌지 않는다). 자세한 오류는 로그 줄이 싣는다.
-fn backup_fail_why(e: &std::io::Error) -> &'static str {
+pub fn backup_fail_why(e: &std::io::Error) -> &'static str {
     use std::io::ErrorKind::*;
     match e.kind() {
         StorageFull | QuotaExceeded => "디스크가 꽉 참",

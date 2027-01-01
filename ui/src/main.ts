@@ -1126,8 +1126,9 @@ function setCcTab(view: CcTab) {
 // ★없는 것 셋(설계 Q1·Q2): '전부 선택'·'오래된 것 전부' 단추가 없고, 항목이 하나여도 확인 문구
 //   타이핑을 요구하며, 거부에 '그래도 지우기' 선택지가 없다.
 // ★데몬이 없거나 낡으면 **빈 휴지통으로 보이지 않는다**(R-7) — 오류를 그대로 적는다.
+type TrashListEntry = TrashEntry & { children_error?: string | null };
 let trashSelected = new Set<string>();
-let trashEntries: TrashEntry[] = [];
+let trashEntries: TrashListEntry[] = [];
 let trashOrderGen = 0; // 결과 읽기의 세대 — 새 명령이 뜨면 올라가 낡은 연쇄가 스스로 끝난다
 let trashOrderTimer: number | undefined;
 let trashDeleting = false; // 두 번 누름 방지(데몬도 `busy` 로 거절한다 — 여기선 창의 중복 명령만 막는다)
@@ -1171,7 +1172,7 @@ function trashSetNotice(text: string) {
 }
 
 // 오래된 것부터(설계 6.2). 스탬프를 모르는 항목은 끝에 두고, 같은 값끼리는 이름 순 — 결정론 정렬.
-function trashSortedEntries(list: TrashEntry[]): TrashEntry[] {
+function trashSortedEntries(list: TrashListEntry[]): TrashListEntry[] {
   const byName = (a: TrashEntry, b: TrashEntry) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
   return [...list].sort((a, b) => {
     if (a.stamp_epoch == null && b.stamp_epoch == null) return byName(a, b);
@@ -1207,7 +1208,7 @@ function trashSyncPreviewButton(visible: boolean) {
 // 탭 본문 — `trash.list` 응답을 그대로 그린다(이름은 파일 이름이므로 textContent 로만 넣는다).
 function renderTrash(payload: {
   root?: string;
-  entries?: TrashEntry[];
+  entries?: TrashListEntry[];
   strays?: { name: string; why: string }[];
   ledger_writable?: boolean;
   delete_supported?: boolean;
@@ -1228,7 +1229,7 @@ function renderTrash(payload: {
 
   host.textContent = "";
   const entries = trashSortedEntries(payload.entries ?? []);
-  if (entries.length === 0) {
+  if (entries.length === 0 && !payload.strays?.length) {
     const empty = document.createElement("div");
     empty.className = "cc-board-note";
     empty.textContent = "휴지통이 비어 있습니다.";
@@ -1291,7 +1292,9 @@ function renderTrash(payload: {
     const kids = document.createElement("div");
     kids.className = "ct-kids";
     const shown = e.children_depth1.slice(0, 50);
-    kids.textContent = `안에 있는 것(첫 단계 ${shown.length}/${e.children_total}): ${shown.join(", ") || "(없음)"}`;
+    kids.textContent = e.children_error
+      ? trashRefusalText(e.children_error).text
+      : `안에 있는 것(첫 단계 ${shown.length}/${e.children_total}): ${shown.join(", ") || "(없음)"}`;
     row.appendChild(kids);
     host.appendChild(row);
   }
@@ -1322,8 +1325,8 @@ async function refreshTrash() {
     return;
   }
   trashEntries = payload?.entries ?? [];
-  // 사라진 항목의 선택은 버린다 — 없는 이름을 미리보기로 보내지 않는다.
-  for (const n of [...trashSelected]) if (!trashEntries.some((e) => e.name === n)) trashSelected.delete(n);
+  // 사라졌거나 읽지 못한 항목은 다시 읽힌 뒤에도 직접 고르게 한다.
+  for (const n of trashSelected) if (!trashEntries.some((e) => e.name === n && !e.children_error)) trashSelected.delete(n);
   renderTrash(payload ?? {});
 }
 
@@ -1350,26 +1353,18 @@ type TrashPreview = {
 //     모달 닫기 → 폴링 타이머 취소 · 중복 요청 → `preview_busy`(기다리지 않고 거부).
 //   ★사유 문구는 **전부 순수 모듈의 표**에서 온다 — 화면이 사유를 다시 지어내지 않는다.
 // 미리보기가 잰 항목 → 모달 줄용 항목(목록의 칸 + 잰 크기). 삭제 모달과 미리보기 전용 모달이 같이 쓴다.
-function trashMeasuredEntries(shown: { name: string; nodes: number; bytes: number }[]): TrashEntry[] {
-  return shown.map((m) => {
+function trashMeasuredEntries(shown: { name: string; nodes: number; bytes: number }[]): TrashEntry[] | null {
+  const measured: TrashEntry[] = [];
+  for (const m of shown) {
     const base = trashEntries.find((x) => x.name === m.name);
-    return {
-      ...(base ?? {
-        name: m.name,
-        interrupted_deleting: false,
-        deletable: true,
-        root_mtime_age_secs: 0,
-        stamp_epoch: null,
-        old_by_stamp: false,
-        children_depth1: [],
-        children_total: 0,
-        sole_copy_advisory: false,
-        producer_chip: "",
-        size: { state: "pending" },
-      }),
+    // 미리보기를 기다리는 사이 목록 읽기가 끊겼으면 빈 내용으로 확인을 받지 않는다.
+    if (!base || base.children_error || !trashSelected.has(m.name)) return null;
+    measured.push({
+      ...base,
       size: { state: "measured", value: { bytes: m.bytes, nodes: m.nodes } },
-    };
-  });
+    });
+  }
+  return measured;
 }
 
 function trashConfirmModal(names: string[], previewOnly = false): Promise<{ ok: boolean; prev: TrashPreview | null }> {
@@ -1432,9 +1427,14 @@ function trashConfirmModal(names: string[], previewOnly = false): Promise<{ ok: 
       dismissToast("trash-preview");
       const shown = prev.entries ?? [];
       const refused = prev.refused ?? [];
+      const modalEntries = trashMeasuredEntries(shown);
+      if (!modalEntries) {
+        refuse("uncertifiable-unreadable", "");
+        return;
+      }
       if (previewOnly) {
         // ★T1 — 잰 크기와 거부 사유(기존 문구)만 보인다. 확인·nonce·타이핑은 이 갈래에 없다.
-        label.textContent = trashPreviewOnlyLines(trashMeasuredEntries(shown), refused, Date.now() / 1000).join("\n");
+        label.textContent = trashPreviewOnlyLines(modalEntries, refused, Date.now() / 1000).join("\n");
         return;
       }
       if (!prev.confirm_id || !prev.digest || shown.length === 0) {
@@ -1454,7 +1454,6 @@ function trashConfirmModal(names: string[], previewOnly = false): Promise<{ ok: 
         return;
       }
       const confirmNames = shown.map((s) => s.name);
-      const modalEntries = trashMeasuredEntries(shown);
       const lines = [...trashModalLines(modalEntries, Date.now() / 1000)];
       if (refused.length) {
         lines.push("");

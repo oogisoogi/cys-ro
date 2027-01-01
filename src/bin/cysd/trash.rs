@@ -1474,7 +1474,10 @@ pub fn handle(
     match sub {
         // 읽기 전용 · 어떤 로컬 호출자든 — 감사자가 거부당하지 않게(에이전트는 이미 `ls` 할 수 있고
         // 비밀은 돌려주지 않는다). ★걷지 않는다: 깊이 1 과 캐시만 읽는다.
-        "list" => Reply::Single(ok_response(id, list_payload(&root, &state))),
+        "list" => Reply::Single(match list_payload(&root, &state) {
+            Ok(payload) => ok_response(id, payload),
+            Err(e) => err_response(id, "read_failed", &format!("폴더를 읽을 수 없음: {e}")),
+        }),
         // ★퇴역 완료 — 동기 미리보기 동사 `trash.preview` 는 **없다**(§1 마지막 조각 · 부서장 판정).
         //   그것은 `certify_names(root, state, &names, None, None)` 을 불러 **세션 예산도 빗장도 양보도
         //   없이** 걷던 **두 번째 인증자**였고, 살아 있는 동안 「`Ready` 는 예산 안에서 인증됨」과
@@ -1553,23 +1556,38 @@ fn order_payload(o: &OrderState) -> Value {
     })
 }
 
+// 열거 중 하나라도 읽지 못하면 앞부분만 완전한 목록으로 돌려주지 않는다.
+fn list_names(
+    rd: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+) -> std::io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in rd {
+        // 글자로 못 옮기는 이름 하나가 목록 전체를 막지 않게 한다 — 바꿔 적은 이름은 아래 lstat 에서 걸려 「못 읽음」 줄로 보인다.
+        names.push(entry?.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    Ok(names)
+}
+
 /// 목록 — 걷지 않는다. 이름·나이·깊이1 내용·유일본 조언 표지·오래됨 표시·캐시된 크기만.
-pub fn list_payload(root: &Path, state: &Path) -> Value {
+pub fn list_payload(root: &Path, state: &Path) -> std::io::Result<Value> {
+    // 뿌리 자체가 없을 때만 비었다. 확인 뒤 열거 도중 사라진 경우도 읽기 실패다.
+    let present = match std::fs::symlink_metadata(root) {
+        Ok(md) if md.is_dir() => true,
+        Ok(_) => return Err(std::io::Error::other("휴지통 뿌리가 디렉터리가 아니거나 심링크다")),
+        Err(e) if root_missing(&e) => false,
+        Err(e) => return Err(e),
+    };
     let now = now_epoch();
-    let cache = size_cache_read(root);
     let mut entries = Vec::new();
     let mut strays = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(root) {
-        let mut names: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
-        names.sort();
-        for p in names {
-            let name = match p.file_name().and_then(|s| s.to_str()) {
-                Some(n) => n.to_string(),
-                None => continue,
-            };
+    if present {
+        let cache = size_cache_read(root);
+        for name in list_names(std::fs::read_dir(root)?)? {
             if name == "size-cache.json" {
                 continue;
             }
+            let p = root.join(&name);
             let md = match std::fs::symlink_metadata(&p) {
                 Ok(m) => m,
                 Err(e) => {
@@ -1583,24 +1601,13 @@ pub fn list_payload(root: &Path, state: &Path) -> Value {
             }
             // 봉인 잔재 = 중단된 명령. 자동 재개하지 않는다.
             let interrupted = name.starts_with(TRASH_SEAL_PREFIX);
-            let mut children: Vec<String> = Vec::new();
-            if let Ok(kids) = std::fs::read_dir(&p) {
-                for k in kids.flatten() {
-                    if let Some(n) = k.file_name().to_str() {
-                        // ★점 파일은 **첫 단계 목록에 넣지 않는다**(설계 r2 §3.4: "`.producer` 는
-                        //   점 파일이다 — 첫 단계 내용도 아니고 kind 판정에도 쓰이지 않지만 내용
-                        //   집합의 노드다"). 내가 f1c4afb6 에서 표식을 쓰기 시작한 뒤로 이 목록에
-                        //   `.producer` 가 섞여 오너가 만들지 않은 파일이 보이고 개수가 하나 더
-                        //   많았다(성찰 A-2 에서 발견). digest 는 파일시스템을 직접 걷으므로
-                        //   이 필터와 무관하다 — **보여주는 목록만** 걸러진다.
-                        if n.starts_with('.') {
-                            continue;
-                        }
-                        children.push(n.to_string());
-                    }
-                }
-            }
-            children.sort();
+            let (mut children, children_error) = match std::fs::read_dir(&p).and_then(list_names) {
+                Ok(names) => (names, None),
+                Err(_) => (Vec::new(), Some(R_UNREADABLE)),
+            };
+            // ★점 파일은 **첫 단계 목록에 넣지 않는다**(설계 r2 §3.4: `.producer` 등).
+            // digest 는 파일시스템을 직접 걷으므로 이 필터와 무관하다 — **보여주는 목록만** 걸러진다.
+            children.retain(|n| !n.starts_with('.'));
             let (dev, ino) = dev_ino(&md);
             let key = size_cache_key(&name, dev, ino, mtime_bits(&md));
             let size = cache.get(&key).cloned();
@@ -1613,13 +1620,14 @@ pub fn list_payload(root: &Path, state: &Path) -> Value {
                 "old_by_stamp": is_old_by_stamp(&name, now, ttl_days_default()),
                 "old_marked": p.join(TRASH_OLD_MARKER).exists(),
                 "children_depth1": children.clone(),
+                "children_error": children_error,
                 "children_total": children.len(),
                 "sole_copy_advisory": sole_copy_advisory(&name, &children),
                 // ★표식 상태는 **한 번만** 읽는다(성찰 A-1). 두 번 읽으면 두 읽기 사이에 생산자가
                 //   끝날 수 있어 "생산자가 돌고 있다" 표지와 `deletable: true` 가 같은 줄에 실릴 수
                 //   있었다(스스로 모순되는 줄 · 안전하지만 품질 결함). 비용도 절반이다.
                 "producer_chip": producer_chip(&pst),
-                "deletable": !interrupted && !producer_blocks(&pst),
+                "deletable": children_error.is_none() && !interrupted && !producer_blocks(&pst),
                 // ★크기는 **측정됐을 때만** 숫자다. 아니면 pending — 목록이 걷지 않기 때문이다.
                 "size": match size { Some(s) => json!({"state": "measured", "value": s}),
                                      None => json!({"state": "pending"}) },
@@ -1627,7 +1635,7 @@ pub fn list_payload(root: &Path, state: &Path) -> Value {
         }
     }
     let ledger_ok = ledger_writable(state);
-    json!({
+    Ok(json!({
         "root": root.display().to_string(),
         "entries": entries,
         "strays": strays,
@@ -1641,7 +1649,7 @@ pub fn list_payload(root: &Path, state: &Path) -> Value {
             "remove_stall_report_secs": TRASH_REMOVE_STALL_REPORT_SECS,
         },
         "delete_supported": delete_supported(),
-    })
+    }))
 }
 
 fn ttl_days_default() -> f64 {
@@ -2844,6 +2852,67 @@ mod tests {
     }
 
     // ─── 목록은 걷지 않는다 ─────────────────────────────────────────────────────────────────
+    // 예전에는 자료가 있어도 뿌리 열람 거부가 빈 목록 성공으로 돌아왔다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1131_53_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = rig("53-root");
+        let root = base.join("trash");
+        let state = base.join("state");
+        assert_eq!(list_payload(&root, &state).unwrap()["entries"], json!([]));
+        mk(&root, "dept-1/state/chat", b"saved");
+        let perms = std::fs::metadata(&root).unwrap().permissions();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let sane = root_sane(&root);
+        let result = list_payload(&root, &state);
+        std::fs::set_permissions(&root, perms).unwrap();
+        assert!(sane);
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(list_payload(&root, &state).unwrap()["entries"][0]["name"], "dept-1");
+        assert_eq!(std::fs::read(root.join("dept-1/state/chat")).unwrap(), b"saved");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    // 예전에는 열거 도중의 오류를 건너뛰고 앞부분만 완전한 목록처럼 보냈다.
+    #[test]
+    fn cysr_1131_53_iteration() {
+        let root = rig("53-iteration");
+        mk(&root, "dept-1/state/chat", b"saved");
+        let rd = std::fs::read_dir(&root).unwrap();
+        let interrupted = rd.chain(std::iter::once(Err(std::io::ErrorKind::NotFound.into())));
+        assert_eq!(list_names(interrupted).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // 예전에는 첫 단계 읽기가 막혀도 빈 항목과 구별할 수 없었다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1131_53_children() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = rig("53-children");
+        let root = base.join("trash");
+        let state = base.join("state");
+        let entry = root.join("dept-1");
+        mk(&entry, "state/chat", b"saved");
+        mk(&root, "factory-reset-old/account", b"backup");
+        let perms = std::fs::metadata(&entry).unwrap().permissions();
+        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let result = list_payload(&root, &state);
+        std::fs::set_permissions(&entry, perms).unwrap();
+        let v = result.unwrap();
+        let bad = &v["entries"][0];
+        assert_eq!(bad["name"], "dept-1");
+        assert_eq!(bad["children_error"], R_UNREADABLE);
+        assert_eq!(bad["deletable"], false);
+        assert_eq!(v["entries"][1]["children_depth1"], json!(["account"]));
+        let restored = list_payload(&root, &state).unwrap();
+        assert_eq!(restored["entries"][0]["children_depth1"], json!(["state"]));
+        assert_eq!(restored["entries"][0]["deletable"], true);
+        assert_eq!(std::fs::read(entry.join("state/chat")).unwrap(), b"saved");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     #[test]
     fn list_does_not_walk_and_reports_pending_sizes() {
         let root = rig("list");
@@ -2852,7 +2921,7 @@ mod tests {
         mk(&e, "pack/b.txt", b"b");
         let state = root.join("sd");
         std::fs::create_dir_all(&state).unwrap();
-        let v = list_payload(&root, &state);
+        let v = list_payload(&root, &state).unwrap();
         let ents = v["entries"].as_array().unwrap();
         assert_eq!(ents.len(), 2, "뿌리의 직속 자식만 — state-dir 도 하나로 보인다");
         let me = ents.iter().find(|e| e["name"] == "dept-7-1760000000").unwrap();
@@ -2898,7 +2967,7 @@ mod tests {
         )
         .unwrap();
 
-        let v = list_payload(&root, &state);
+        let v = list_payload(&root, &state).unwrap();
         let ents = v["entries"].as_array().unwrap();
         // (1) 점 파일은 첫 단계 목록에 **한 항목에서도** 섞이지 않고, 개수가 그 목록과 일치한다.
         //     ★종전엔 한 항목(`dept-9…`)의 리터럴만 봤다 — 전수 불변식으로 넓힌다(S68 ②).
@@ -2976,7 +3045,7 @@ mod tests {
             r#"{"v":1,"state":"open","producer":"t","pid":4294967294,"start_token":"","ts":1}"#,
         )
         .unwrap();
-        let v = list_payload(&root, &state);
+        let v = list_payload(&root, &state).unwrap();
         let ents = v["entries"].as_array().unwrap();
         let g = ents.iter().find(|e| e["name"] == "dept-9-1760000000").unwrap();
         assert_eq!(g["producer_chip"], producer_chip(&ProducerState::ActiveOpen));
@@ -3002,7 +3071,7 @@ mod tests {
         mk(&sealed, "state/x.txt", b"x");
         let state = root.join("sd");
         std::fs::create_dir_all(&state).unwrap();
-        let v = list_payload(&root, &state);
+        let v = list_payload(&root, &state).unwrap();
         let me = v["entries"].as_array().unwrap().iter()
             .find(|e| e["name"].as_str().unwrap().starts_with(TRASH_SEAL_PREFIX)).unwrap().clone();
         assert_eq!(me["interrupted_deleting"], true);
@@ -3812,7 +3881,7 @@ mod tests {
         //   그 자체로 비싸다(30,000 자식). 배리어 안의 값을 **이 기준선과 비교**해야 「순회가
         //   지연을 **더했는가**」를 재는 것이 된다 — 절대값만 재면 비싼 동사를 탓하게 된다.
         let tb = Instant::now();
-        let _ = single(Reply::Single(ok_response(&json!(0), list_payload(&root, &state))));
+        let _ = single(Reply::Single(ok_response(&json!(0), list_payload(&root, &state).unwrap())));
         let list_base = tb.elapsed();
 
         // ⑴ 기동 — 순회를 기다리지 않는다.
@@ -3840,7 +3909,7 @@ mod tests {
             }
             // ⒥ 미리보기와 **무관한** 동사 — 순회가 다른 요청을 막지 않는가.
             let t2 = Instant::now();
-            let _ = single(Reply::Single(ok_response(&json!(3), list_payload(&root, &state))));
+            let _ = single(Reply::Single(ok_response(&json!(3), list_payload(&root, &state).unwrap())));
             worst_list = worst_list.max(t2.elapsed());
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -3970,7 +4039,7 @@ mod tests {
         let over = std::fs::metadata(size_cache_path(&root)).unwrap().len();
         assert!(over > TRASH_SIZE_CACHE_MAX_BYTES, "검체 전제: 파일이 상한을 넘겨야 한다({over})");
 
-        let v = list_payload(&root, &state);
+        let v = list_payload(&root, &state).unwrap();
         let ents = v["entries"].as_array().expect("entries 배열");
         let me = ents
             .iter()
@@ -3995,7 +4064,7 @@ mod tests {
         std::fs::write(size_cache_path(&root), Value::Object(small).to_string()).unwrap();
         let under = std::fs::metadata(size_cache_path(&root)).unwrap().len();
         assert!(under <= TRASH_SIZE_CACHE_MAX_BYTES, "검체 전제: 이번엔 상한 아래여야 한다({under})");
-        let v2 = list_payload(&root, &state);
+        let v2 = list_payload(&root, &state).unwrap();
         let me2 = v2["entries"].as_array().unwrap().iter().find(|e| e["name"] == name).unwrap();
         assert_eq!(
             me2["size"]["state"], "measured",
@@ -4194,7 +4263,7 @@ mod tests {
         let (root_t, state_t) = (root.clone(), state.clone());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let v = list_payload(&root_t, &state_t);
+            let v = list_payload(&root_t, &state_t).unwrap();
             let _ = tx.send(v);
         });
         let v = rx

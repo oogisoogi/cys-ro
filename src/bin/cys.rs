@@ -16627,8 +16627,8 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
                 }
                 Ok(()) => {
                     println!("· {agent}: 역할 '{role}' 좌석 죽음 **확정**({why}) — node-recover 시도(비파괴)");
-                    // ★조각 1: 거둔 좌석은 거둔 이름으로 복구한다(boot 의 `worker` 는 `worker-N` 을 포함한다).
-                    let recover_role = row["released_role"].as_str().filter(|_| row["role"].is_null()).unwrap_or(role);
+                    // 쥔 역할이 먼저다. 유예가 지나 거둔 좌석은 거둔 이름으로 복구한다(boot 의 `worker` 는 `worker-N` 을 포함한다).
+                    let recover_role = seat_pin_role(row).unwrap_or(role);
                     let rc = boot_node_recover(&sref, recover_role);
                     if rc == 0 {
                         outcomes.push(json!({"role": role, "agent": agent, "outcome": "recovered",
@@ -16718,16 +16718,17 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
                             continue;
                         }
                     }
-                    println!("· {agent}: node-recover 실패 — reclaim 에스컬레이션(파괴·hold-first 판정 내장)");
-                    escalate_reclaim(role);
-                    let after = fetch_surfaces();
-                    if find_seat_row(&after, role).is_some() {
-                        // reclaim 이 좌석을 못 비웠다(hold 판정 포함) — 새 스폰은 claim_denied/litter 뿐이다.
-                        println!("· {agent}: reclaim 후에도 좌석 잔존 — 스폰 보류(수동 점검 필요)");
-                        // ★(W4 → M3) 종전 이 분기는 `fatal_failed` 를 **빼먹어** fail-open 이
-                        //   났다(그 사고가 이 수리의 동기다). 지금은 계상 지점이 아래
-                        //   `outcomes.push` 하나이고 Fatal 판정은 그 typed 값에서 파생되므로,
-                        //   '분기가 계상을 빼먹는' 결함이 원리상 재발하지 않는다.
+                    // 번호 좌석을 거두면 아래 기동이 사용자가 닫은 worker 를 다시 연다.
+                    let numbered = recover_role != role && restore_role_matches(role, recover_role);
+                    if !numbered {
+                        println!("· {agent}: node-recover 실패 — reclaim 에스컬레이션(파괴·hold-first 판정 내장)");
+                        escalate_reclaim(role);
+                    }
+                    if numbered || find_seat_row(&fetch_surfaces(), role).is_some() {
+                        if !numbered {
+                            println!("· {agent}: reclaim 후에도 좌석 잔존 — 스폰 보류(수동 점검 필요)");
+                        }
+                        // ★(W4 → M3) 의무 실패도 이 outcome 하나에서 집계한다.
                         outcomes.push(json!({"role": role, "agent": agent, "outcome": "failed",
                                              "mandatory": mandatory,
                                              "reason": "죽음 확정 좌석을 node-recover·reclaim 으로도 해소 못 함",
@@ -18193,6 +18194,9 @@ fn claude_project_dir(config_dir: Option<&str>, cwd: &str) -> String {
     format!("{cfg}/projects/{comp}")
 }
 
+// 마지막 인자 조립에서 조회가 실패해도 새 대화로 내려가지 않는다.
+const RESUME_LOOKUP_FAILED: &str = "저장 대화를 이을 수 없거나 판정할 수 없다";
+
 /// (W1-5) resume 인자 해소 + claude 사전검증 게이트. `{session_id}` 정확 핀은 실제
 /// `<config_dir>/projects/<munge cwd>/<id>.jsonl`이 실재할 때만 부착하고, 미실재면 None을 반환해
 /// resume 자체를 생략한다(--continue 대체 금지 — 다른 대화 오염 방지). placeholder 없는 arg·
@@ -18221,7 +18225,7 @@ fn resolve_resume_suffix(
     config_dir: Option<&str>,
     cwd: Option<&str>,
     fallback: &str,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     // 빈 문자열 id 는 부재와 같다(topology 구판의 `"session_id": ""`) — claude·codex 한정이다(리뷰 R1 · codex
     //   major · ★S1 1.1.22 에 codex 합류 — 종전 codex `resume {session_id}` + `""` → `resume ` 깨진 줄): 그 밖 어댑터의
     //   빈 id 는 종전 그대로 치환된다.
@@ -18239,7 +18243,7 @@ fn resolve_resume_suffix(
             "[launch-agent] resume 생략: session_id 없음 — `{arg}`/`{fallback}` 어느 것도 붙이지 않고 \
              fresh 로 기동한다(F-1 · `--continue` 는 역할 무관 최근 대화를 이어받아 자가치유를 오염시킨다)"
         );
-        return None;
+        return Ok(None);
     }
     // ★(0.14.31 · F-1 · 리뷰 R1b · codex major) claude 는 기록된 세션 **파일**이 없으면 placeholder 유무와
     //   무관하게 어떤 접미도 붙이지 않는다. 종전엔 이 파일 검사가 아래 placeholder 조기 반환 **뒤**에 있어,
@@ -18250,30 +18254,33 @@ fn resolve_resume_suffix(
     //   사용자의 명시 선택). 판정 입력은 결정론(cfg·cwd·id·파일시스템)뿐이다.
     if agent == "claude" {
         let Some(id) = session_id else {
-            return None; // 위에서 부재를 걸렀다 — 도달 불가(타입상 분기만 남긴다).
+            return Ok(None); // 위에서 부재를 걸렀다 — 도달 불가(타입상 분기만 남긴다).
         };
         let jsonl = format!("{}/{id}.jsonl", claude_project_dir(config_dir, cwd.unwrap_or("")));
-        if !std::path::Path::new(&jsonl).exists() {
+        let exists = std::path::Path::new(&jsonl)
+            .try_exists()
+            .map_err(|e| format!("{RESUME_LOOKUP_FAILED} ({jsonl}): {e}"))?;
+        if !exists {
             eprintln!(
                 "[launch-agent] resume 생략: 세션 파일 미실재 ({jsonl}) — `{arg}` 를 붙이지 않고 새 세션으로 \
                  기동(다른 대화 오염 방지 · placeholder 없는 어댑터도 동일)"
             );
-            return None;
+            return Ok(None);
         }
-        return Some(if arg.contains("{session_id}") {
+        return Ok(Some(if arg.contains("{session_id}") {
             arg.replace("{session_id}", id)
         } else {
             arg.to_string()
-        });
+        }));
     }
     if !arg.contains("{session_id}") {
-        return Some(arg.to_string());
+        return Ok(Some(arg.to_string()));
     }
     let Some(id) = session_id else {
-        return Some(fallback.to_string());
+        return Ok(Some(fallback.to_string()));
     };
     // 타 agent는 세션 파일 레이아웃을 검증할 수 없다 → 기존 정책 그대로(핀 부착).
-    Some(arg.replace("{session_id}", id))
+    Ok(Some(arg.replace("{session_id}", id)))
 }
 
 /// ★(0.14.31 · 성찰 C7) 붙은 접미가 **정확한 세션 재개**인가 — `[RESUME] 절대지침은 이미 보유
@@ -19123,7 +19130,7 @@ fn boot_agent_on_surface(
             // T2-6 resume 어댑터: 대화 기억 복원 플래그 (예: claude --resume <id>).
             // `resume_arg_fallback` 은 읽되 claude 에는 적용되지 않는다(`resolve_resume_suffix` doc).
             let fallback = spec["resume_arg_fallback"].as_str().unwrap_or("--continue");
-            let resolved = resolve_resume_suffix(agent, arg, session_id, config_dir, cwd, fallback);
+            let resolved = resolve_resume_suffix(agent, arg, session_id, config_dir, cwd, fallback)?;
             // ★(리뷰 R2 · codex major) 효력은 `Some` 이 아니라 **비공백 접미**다(`apply_resume_suffix` doc).
             // ★(성찰 C7) 그 위에 **정확성** 축을 하나 더 AND 한다 — 접미가 붙었어도 그것이
             //   역할 무관 최근 대화(`--continue`·`resume --last`)면 `[RESUME]` 은 거짓 진술이다.
@@ -23360,7 +23367,17 @@ fn run_launch_agent_opts(
             recorded_cfg.as_deref(),
             // ★(리뷰 R2) restore 경유 기동은 보류 표식에 [RESTORE] 를 싣는다(Ready 면 run_restore 가 종전대로 주입).
             if restore { Some(restore_directive(role)) } else { None },
-        )?;
+        )
+        .inspect_err(|e| {
+            if e.starts_with(RESUME_LOOKUP_FAILED) {
+                if restore {
+                    restore_inject_mark_release(sid);
+                }
+                if reused {
+                    created = None; // 기동 글 0 · 돌려받은 좌석은 닫지 않는다.
+                }
+            }
+        })?;
         // ★(W4 · B5) stdout 계약: **보류에서도** 생성한 surface ref 를 낸다. GUI(start_master)와
         //   `javis_bootstrap` 이 이 값으로 ③claim-role 을 그 pane 에 귀속시키므로, 보류를 침묵으로
         //   처리하면 pane 은 살아 있는데 소비부가 그것을 못 찾는 침묵 고장이 된다. 진단·처방·
@@ -23370,6 +23387,7 @@ fn run_launch_agent_opts(
     })();
     // ★seatkeep-t1(r4 A): rc 93 의 좌석 = 「이 대화를 쓰고 있을 수 있는 좌석」만(재반환 판정 불가) — 기동 전 임대 관문 93·재반환 다른 대화 93 은 좌석 없음(호출자가 임대를 되돌린다).
     let seat_out = match &result {
+        Err(e) if e.starts_with(RESUME_LOOKUP_FAILED) => None,
         Err(e) if e.starts_with("session_lease:") && !e.starts_with(ERR_REUSED_UNKNOWN) => None,
         Err(e) if e.starts_with(ERR_REUSED_UNKNOWN) => created.or(unverified),
         _ => created,
@@ -23415,7 +23433,7 @@ fn run_launch_agent_opts(
             }
             EXIT_SESSION_LIVENESS_UNKNOWN
         }
-        Err(e) if e.starts_with("session_lease:") => {
+        Err(e) if e.starts_with("session_lease:") || e.starts_with(RESUME_LOOKUP_FAILED) => {
             eprintln!("error: {e}");
             if let Some(sid) = created {
                 if let Err(ce) = request("surface.close", json!({"surface_id": sid, "cause": "reap", "only_if_empty": true})) {
@@ -27372,7 +27390,7 @@ fn cycle_save_verified(
             .and_then(|m| m.modified().ok())
             .map(|t| t > start_time)
             .unwrap_or(false);
-        mtime_ok && sha256_file(f) != *base_hash
+        mtime_ok && sha256_file(f).is_some_and(|hash| Some(&hash) != base_hash.as_ref())
     })
 }
 
@@ -27380,7 +27398,7 @@ fn cycle_save_verified(
 /// 보므로, 덮어쓰기나 반쯤 쓴 저장도 통과해 그 좌석의 작업 기억이 되돌릴 수 없이 사라졌다.
 ///
 /// 앞 크기 = **이번 순환을 시작할 때**의 크기. 오래가는 기억은 두지 않는다 — 좌석 이름은 되쓰이고 할 일 글은 일감마다 새로 쓰여 정상으로 줄어든다.
-/// 거절했을 때만 그 앞 크기와 거절 수를 적어 두고(다음 시도가 잘린 크기를 기준으로 삼지 않게), 통과하거나 비우면 지운다.
+/// 저장 지시 전에 앞 크기와 거절 수를 적는다. 거절 0회도 검사 중이다 — 초안·중단 뒤 잘린 글로 사본을 덮지 않는다.
 /// 갇히지 않게: 거절은 [`CYCLE_SHRANK_MAX`] 번까지. 그 뒤에는 저장 앞 사본의 자리를 부서장에게 알리고 비운다(사람 손 0).
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct CycleShort {
@@ -27395,7 +27413,9 @@ struct CycleShort {
 /// 같은 역할도 새 좌석이면 처음부터. 번호가 다시 쓰일 수 있어 뜬 때까지 본다(시각은 JSON 왕복 때 반올림하지 않게 비트로).
 /// 옛 기록이나 시각 미보고는 아는 값끼리만 견주고, 다시 거절하면 그때 좌석을 함께 적는다.
 fn cycle_short_for(path: &std::path::Path, sid: u64, created_at: Option<f64>) -> CycleShort {
-    let mut short: CycleShort = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let recent = std::fs::metadata(path).and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().unwrap_or_default() <= std::time::Duration::from_secs(6 * 3600));
+    let mut short: CycleShort = if recent { std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() } else { CycleShort::default() };
     let created_at = created_at.map(f64::to_bits);
     if short.surface_id.is_some_and(|old| old != sid)
         || created_at.is_some() && short.created_at_bits.is_some() && short.created_at_bits != created_at
@@ -27431,12 +27451,25 @@ fn cycle_own_files(role: &str, role_todo: &str, files: &[String], given: bool) -
     files.iter().filter(|f| given || name(f) == role_todo || (role == "master" && name(f) == "SESSION_STATE.md")).cloned().collect()
 }
 
-/// 저장 앞 크기(없는 파일 = 0). 앞선 거절의 기록이 있으면 큰 쪽.
-fn cycle_sizes_before(own: &[String], short: &CycleShort) -> std::collections::BTreeMap<String, u64> {
+/// 아직 만들지 않은 파일만 기준 해시가 없다. 읽지 못한 파일을 새 파일로 인정하지 않는다.
+fn cycle_save_bytes(file: &str) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(file) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("저장 검증 실패 — {file}: {e}. cycle 중단 (clear 미실행)")),
+    }
+}
+
+/// 저장 앞 크기(없는 파일 = 0). 앞선 검사가 끝나지 않았으면 큰 쪽.
+fn cycle_sizes_before(own: &[String], short: &CycleShort) -> std::io::Result<std::collections::BTreeMap<String, u64>> {
     own.iter()
         .map(|f| {
-            let now = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
-            (f.clone(), now.max(short.was.get(f).copied().unwrap_or(0)))
+            let now = match std::fs::metadata(f) {
+                Ok(m) => m.len(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(e) => return Err(e),
+            };
+            Ok((f.clone(), now.max(short.was.get(f).copied().unwrap_or(0))))
         })
         .collect()
 }
@@ -27444,10 +27477,13 @@ fn cycle_sizes_before(own: &[String], short: &CycleShort) -> std::collections::B
 /// 반 넘게 줄어든 파일 모두 — (경로, 앞 크기, 지금 크기). 작은 파일(1KB 안팎)의 오르내림은 보지 않는다.
 /// 줄어든 것이 아닌 경우 = 그 줄([`CYCLE_SHRANK_OK_LINE`])이 있음 · 옛 글이 곁이나 `archive/` 의 다른 파일에 있음(저장 앞 사본 `kept` 의 줄이 반 넘게 들어 있음).
 /// 시각이 아니라 내용으로 본다 — 이름만 옮긴 보관은 고친 때가 그대로이고, 이름이 비슷한 딴 일감의 파일은 방금 고쳐졌어도 사본이 아니다(codex 1R).
-fn cycle_save_shrank(before: &std::collections::BTreeMap<String, u64>, kept: &dyn Fn(&str) -> std::path::PathBuf) -> Vec<(String, u64, u64)> {
+fn cycle_save_shrank(before: &std::collections::BTreeMap<String, u64>, kept: &dyn Fn(&str) -> std::path::PathBuf) -> Result<Vec<(String, u64, u64)>, String> {
     before.iter().filter_map(|(f, &was)| {
         let path = std::path::Path::new(f);
-        let bytes = std::fs::read(path).unwrap_or_default();
+        let bytes = match cycle_save_bytes(f) {
+            Ok(bytes) => bytes.unwrap_or_default(),
+            Err(e) => return Some(Err(e)),
+        };
         let now = bytes.len() as u64;
         if now * 2 + 1024 >= was || String::from_utf8_lossy(&bytes).contains(CYCLE_SHRANK_OK_LINE) {
             return None;
@@ -27475,7 +27511,7 @@ fn cycle_save_shrank(before: &std::collections::BTreeMap<String, u64>, kept: &dy
             })
         };
         let dir = path.parent()?;
-        (!moved(dir) && !moved(&dir.join("archive"))).then(|| (f.clone(), was, now))
+        (!moved(dir) && !moved(&dir.join("archive"))).then(|| Ok((f.clone(), was, now)))
     }).collect()
 }
 
@@ -27501,13 +27537,15 @@ fn cycle_before_prefix(role_todo: &str) -> String {
     format!("cycle-before.{}.", role_todo.trim_end_matches(".md"))
 }
 
-/// 이 순환에 처음 맡긴 파일만 새로 뜬다. 재시도 때 더한 파일도 지난 순환의 사본을 쓰지 않는다.
+/// 이 순환에 처음 맡긴 파일은 새로 뜬다(지난 순환의 사본을 쓰지 않는다). 검사 중이던 파일은 **지금 글이 사본보다 작을 때만** 그 사본을 지킨다 —
+/// 거절된 뒤 사람이 더 쓴 글은 사본에 담기고, 잘린 글은 처음 사본을 덮지 못한다.
 fn cycle_keep_before(state: &std::path::Path, role_todo: &str, own: &[String], short: &mut CycleShort) {
     let _ = std::fs::create_dir_all(state);
-    let mut seen: std::collections::HashSet<_> = short.was.keys().map(|f| cycle_before_copy(state, role_todo, f)).collect();
+    let checking: std::collections::HashSet<_> = short.was.keys().map(|f| cycle_before_copy(state, role_todo, f)).collect();
     for f in own {
         let to = cycle_before_copy(state, role_todo, f);
-        if !seen.insert(to.clone()) && !short.unavailable.contains(&to) && to.is_file() {
+        let smaller = std::fs::metadata(&to).is_ok_and(|old| old.is_file() && std::fs::metadata(f).map_or(0, |now| now.len()) < old.len());
+        if checking.contains(&to) && !short.unavailable.contains(&to) && smaller {
             continue;
         }
         // 못 걷은 옛 사본이나 쓰다 끊긴 사본은 다음 거절 때도 믿지 않는다.
@@ -28633,19 +28671,17 @@ fn run_cycle_agent(
             );
         }
         let start_time = std::time::SystemTime::now();
-        let baseline: Vec<(String, Option<String>)> = files
-            .iter()
-            .map(|f| (f.clone(), sha256_file(f)))
-            .collect();
-        // ★1.1.30(N11) 저장 앞 크기와 사본 — 앞선 거절이 있었으면 그때의 앞 크기와 사본을 그대로 쓴다(잘린 것으로 덮지 않음).
-        let pack = cys::pack::pack_dir();
-        let state_dir = pack.join("state");
-        let record_role = cycle_record_role(&pack, &socket_path(), &role_todo);
-        let short_path = state_dir.join(format!("cycle-short.{record_role}.json"));
-        let mut short = cycle_short_for(&short_path, sid, entry["created_at"].as_f64());
         let own = cycle_own_files(&role_name, &role_todo, &files, given);
-        let before = cycle_sizes_before(&own, &short);
-        cycle_keep_before(&state_dir, &record_role, &own, &mut short);
+        let save_hash = |f: &str| cycle_save_bytes(f).map(|bytes| bytes.map(|b| sha256_hex_bytes(&b)));
+        // 남의 파일은 읽지 못하면 목록에서만 뺀다 — 그 때문에 멈추지도, 나중에 읽히게 됐다고 내 저장으로 치지도 않는다.
+        let mut baseline: Vec<(String, Option<String>)> = Vec::new();
+        for f in &files {
+            match if force_no_verify { Ok(None) } else { save_hash(f) } {
+                Ok(h) => baseline.push((f.clone(), h)),
+                Err(e) if own.contains(f) => return Err(e),
+                Err(_) => {}
+            }
+        }
 
         // 0) [결재 6 ⓑ] 호출자==검증자 사전검사 — 저장 지시(첫 쓰기) 주입 **전**.
         if let Some(v) = &verifier {
@@ -28655,6 +28691,23 @@ fn run_cycle_agent(
             let caller_env = std::env::var("CYS_SURFACE_ID").ok();
             verifier_precheck(caller_env.as_deref(), sid, v, &vsid)?;
         }
+
+        // ★1.1.30(N11) 저장 앞 크기와 사본. ★1.1.32 저장 지시를 보내기 **전에** 적는다 — 초안·바쁨·끊김으로 거절 없이 끝나도 다음 시도가
+        //   잘린 글을 처음 글로 삼지 않게. 깨졌거나 여섯 시간이 지났거나 딴 좌석의 기록은 없는 셈 친다([`cycle_short_for`]).
+        let pack = cys::pack::pack_dir();
+        let state_dir = pack.join("state");
+        let record_role = cycle_record_role(&pack, &socket_path(), &role_todo);
+        let short_path = state_dir.join(format!("cycle-short.{record_role}.json"));
+        let record = |short: &CycleShort| {
+            if let Err(e) = cys::atomic_write_json(&short_path, short) {
+                eprintln!("[cycle] {} 기록 실패: {e}", short_path.display());
+            }
+        };
+        let mut short = cycle_short_for(&short_path, sid, entry["created_at"].as_f64());
+        let before = cycle_sizes_before(&own, &short).map_err(|e| format!("저장 검증 실패 — 앞 크기를 못 읽음: {e}. cycle 중단 (clear 미실행)"))?;
+        cycle_keep_before(&state_dir, &record_role, &own, &mut short);
+        short.was.extend(before.clone()); // 이번 목록에서 잠시 빠진 파일도 같은 순환에 다시 맡길 수 있다
+        record(&short);
 
         // 1) 저장 지시
         eprintln!("[cycle 1/7] 저장 지시 주입 → surface:{sid} ({role_name})");
@@ -28723,10 +28776,9 @@ fn run_cycle_agent(
             let vr = request("system.resolve_role", json!({"role": v}))
                 .map_err(|e| format!("검증자 '{v}' 부재 — clear 금지 (self-clear 차단): {e}"))?;
             let vsid = vr["surface_id"].as_u64().ok_or("bad verifier resolve")?;
-            let body: String = baseline
-                .iter()
-                .map(|(f, _)| handshake_file_line(f, sha256_file(f)))
-                .collect::<Vec<_>>()
+            let body: String = files.iter()
+                .map(|f| Ok(handshake_file_line(f, if own.contains(f) { save_hash(f)? } else { sha256_file(f) })))
+                .collect::<Result<Vec<_>, String>>()?
                 .join("\n");
             let push = request(
                 "feed.push",
@@ -28832,7 +28884,7 @@ fn run_cycle_agent(
             let p = cycle_before_copy(&state_dir, &record_role, f);
             if short.unavailable.contains(&p) { std::path::PathBuf::new() } else { p }
         };
-        let shrank = if force_no_verify { Vec::new() } else { cycle_save_shrank(&before, &kept) };
+        let shrank = if force_no_verify { Vec::new() } else { cycle_save_shrank(&before, &kept)? };
         if !shrank.is_empty() {
             let each = |show: &dyn Fn(&(String, u64, u64)) -> String| shrank.iter().map(show).collect::<Vec<_>>().join(" · ");
             let sizes = each(&|(f, was, now)| format!("{f} {was} → {now}바이트"));
@@ -28843,12 +28895,9 @@ fn run_cycle_agent(
                     let _ = request("surface.send_text", json!({"surface_id": h, "text": text, "queued": true}));
                 }
             };
-            short.refusals += 1;
+            short.refusals = short.refusals.saturating_add(1);
             if cycle_shrank_refuse(short.refusals, &shrank, &kept) {
-                short.was.extend(before); // 이번 목록에서 잠시 빠진 파일도 같은 순환에 다시 맡길 수 있다
-                if let Err(e) = cys::atomic_write_json(&short_path, &short) {
-                    eprintln!("[cycle] {} 기록 실패: {e}", short_path.display());
-                }
+                record(&short);
                 let what = format!("{role_name} 의 저장 글이 반 넘게 줄어 기억을 비우지 않았어요: {sizes}");
                 let _ = inject_text_opts(
                     sid,
@@ -29288,9 +29337,10 @@ fn recover_pin_verdict(
         .filter(|_| config_dir.is_none() && restore_home_session(agent, true, Some(session)).is_some());
     let account = config_dir.as_deref().or(daemon_default);
     match resolve_resume_suffix(agent, arg, Some(session), account, Some(&cwd), fallback) {
-        None => RecoverPin::SessionFileMissing(format!("저장 대화({session})의 세션 파일이 없다")),
-        Some(suffix) if !suffix.contains(session) => RecoverPin::Held(format!("저장 대화({session})를 이을 재개 인자가 없다")),
-        Some(_) => RecoverPin::Resume { session: session.to_string(), cwd, config_dir, daemon_default: daemon_default.map(String::from) },
+        Err(why) => RecoverPin::Held(why),
+        Ok(None) => RecoverPin::SessionFileMissing(format!("저장 대화({session})의 세션 파일이 없다")),
+        Ok(Some(suffix)) if !suffix.contains(session) => RecoverPin::Held(format!("저장 대화({session})를 이을 재개 인자가 없다")),
+        Ok(Some(_)) => RecoverPin::Resume { session: session.to_string(), cwd, config_dir, daemon_default: daemon_default.map(String::from) },
     }
 }
 
@@ -29544,7 +29594,7 @@ fn run_node_recover(surface: Option<String>, role: Option<String>) -> i32 {
         }
         Err(e) => {
             eprintln!("error: {e}");
-            recover_failure_exit(resume_held)
+            recover_failure_exit(resume_held || e.starts_with(RESUME_LOOKUP_FAILED))
         }
     }
 }
@@ -30384,6 +30434,13 @@ fn run_restore_with(cwd: Option<String>, include_master: bool, no_resume: bool, 
                              `cys reinject --role {role} --check`): {e}"
                         );
                         record_kept_pane(sid, role, agent, &e, KeptWrite::of(&e, KeptWrite::Directive), KeptOutcome::of_err(&e));
+                        continue;
+                    }
+                    Err(e) if e.starts_with(RESUME_LOOKUP_FAILED) => {
+                        handled.insert(role.to_owned());
+                        restore_inject_mark_release(sid);
+                        lease_unknown += 1;
+                        println!("· {role}: 좌석 내 재연결 준비 실패({e}) — 건너뜀(기동 글 0 · 좌석 보존 · fresh 폴백 0)");
                         continue;
                     }
                     // 임대를 꺼도 저장 대화를 잇는 기동 글 수락 뒤의 일반 오류는 결과 불명이다 — fresh 폴백이면 같은 대화의 작성자가 둘.
@@ -39719,7 +39776,7 @@ mod tests {
             let want = if keep { home.to_str().unwrap() } else { &other };
             assert_eq!(rec.cwds, [Some(want.to_string()), Some(want.to_string()), Some(other.clone()), Some(other.clone()), Some(want.to_string())]);
             if keep {
-                let suffix = resolve_resume_suffix("claude", arg, Some("a"), cfg.to_str(), rec.cwds[0].as_deref(), "--continue");
+                let suffix = resolve_resume_suffix("claude", arg, Some("a"), cfg.to_str(), rec.cwds[0].as_deref(), "--continue").unwrap();
                 assert_eq!(suffix.as_deref(), Some("--resume a"));
             }
         }
@@ -48706,7 +48763,7 @@ Check the spelling of the name, or if a path was included, verify that the path 
         let env: std::collections::HashMap<_, _> = pairs.into_iter().collect();
         assert_eq!(env["CLAUDE_CONFIG_DIR"], cfg);
         assert_eq!(cfg, b.to_str().unwrap());
-        let suffix = |dir| resolve_resume_suffix("claude", "--resume {session_id}", Some("i3"), dir, Some(cwd), "--continue");
+        let suffix = |dir| resolve_resume_suffix("claude", "--resume {session_id}", Some("i3"), dir, Some(cwd), "--continue").unwrap();
         assert_eq!(suffix(a.to_str()), None);
         assert_eq!(suffix(Some(&cfg)).as_deref(), Some("--resume i3"));
         assert!(!windows_seat_account_matches(&json!({"claude_config_dir":a}), &cfg));
@@ -48752,7 +48809,7 @@ Check the spelling of the name, or if a path was included, verify that the path 
         )
         .unwrap();
         assert_eq!(
-            resolve_resume_suffix("claude", arg, Some(sid), Some(&recorded_str), Some(cwd), "--continue"),
+            resolve_resume_suffix("claude", arg, Some(sid), Some(&recorded_str), Some(cwd), "--continue").unwrap(),
             None,
             "recorded에 세션 파일 없으면 foreign 존재와 무관하게 resume 생략(--continue 대체 금지)"
         );
@@ -48764,14 +48821,14 @@ Check the spelling of the name, or if a path was included, verify that the path 
         )
         .unwrap();
         assert_eq!(
-            resolve_resume_suffix("claude", arg, Some(sid), Some(&recorded_str), Some(cwd), "--continue"),
+            resolve_resume_suffix("claude", arg, Some(sid), Some(&recorded_str), Some(cwd), "--continue").unwrap(),
             Some(format!("--resume {sid}")),
             "recorded에 세션 파일 실재 시 정확 핀 부착"
         );
 
         // (3) config_dir을 foreign으로 넘기면 (recorded와 무관) foreign 파일로 판정 — 소스가 인자임을 박제.
         assert_eq!(
-            resolve_resume_suffix("claude", arg, Some(sid), Some(&foreign_str), Some(cwd), "--continue"),
+            resolve_resume_suffix("claude", arg, Some(sid), Some(&foreign_str), Some(cwd), "--continue").unwrap(),
             Some(format!("--resume {sid}")),
             "게이트 소스는 전달된 config_dir 하나뿐"
         );
@@ -48785,7 +48842,7 @@ Check the spelling of the name, or if a path was included, verify that the path 
         let arg = "--resume {session_id}";
         // 타 agent(codex)는 파일 검증 불가 → 파일 없어도 정책 그대로 핀 부착.
         assert_eq!(
-            resolve_resume_suffix("codex", arg, Some("s1"), Some("/nonexistent"), Some("/x"), "resume --last"),
+            resolve_resume_suffix("codex", arg, Some("s1"), Some("/nonexistent"), Some("/x"), "resume --last").unwrap(),
             Some("--resume s1".to_string())
         );
         // ★(0.14.31 · WP-1 F-1 · 의도적 기본값 변경 — 정본 §4 F-1 · 오너 위임 승인 2026-09-06)
@@ -48794,7 +48851,7 @@ Check the spelling of the name, or if a path was included, verify that the path 
         //   (감사 에러 2 · dept-1 external 35%)의 원인이었다. 빈 문자열 id 도 부재다.
         for none_like in [None, Some(""), Some("  ")] {
             assert_eq!(
-                resolve_resume_suffix("claude", arg, none_like, Some("/nonexistent"), Some("/x"), "--continue"),
+                resolve_resume_suffix("claude", arg, none_like, Some("/nonexistent"), Some("/x"), "--continue").unwrap(),
                 None,
                 "claude 세션 부재({none_like:?})에 resume 인자가 붙었다 — `--continue` 오염 경로 재개봉"
             );
@@ -48802,7 +48859,7 @@ Check the spelling of the name, or if a path was included, verify that the path 
         // placeholder 없는 사용자 어댑터(`resume_arg: "--continue"`)도 claude 세션 부재면 붙이지 않는다
         // (그 인자가 정확히 오염 경로다 — 검사가 placeholder 조기 반환보다 앞에 있어야 우회가 없다).
         assert_eq!(
-            resolve_resume_suffix("claude", "--continue", None, Some("/nonexistent"), Some("/x"), "--continue"),
+            resolve_resume_suffix("claude", "--continue", None, Some("/nonexistent"), Some("/x"), "--continue").unwrap(),
             None
         );
         // ★S1(1.1.22 · TICKET=cysr-1122-v0154-restore · master#a3e14bb4 A · 원작자 0.15.3 22222b2fd U1 row 9 · **재핀** — 의도적 기본값 변경)
@@ -48813,7 +48870,7 @@ Check the spelling of the name, or if a path was included, verify that the path 
         for none_like in [None, Some(""), Some("  ")] {
             for codex_arg in ["resume {session_id}", arg, "resume --last"] {
                 assert_eq!(
-                    resolve_resume_suffix("codex", codex_arg, none_like, Some("/nonexistent"), Some("/x"), "resume --last"),
+                    resolve_resume_suffix("codex", codex_arg, none_like, Some("/nonexistent"), Some("/x"), "resume --last").unwrap(),
                     None,
                     "codex 세션 id 없음({none_like:?} · 인자 {codex_arg:?})에 resume 접미 — cwd 의 남의 대화를 이어받는다(S1)"
                 );
@@ -48821,12 +48878,12 @@ Check the spelling of the name, or if a path was included, verify that the path 
         }
         // 대조군: id 가 **있는** codex 좌석은 종전 그대로 그 id 로 재개.
         assert_eq!(
-            resolve_resume_suffix("codex", "resume {session_id}", Some("019a-s1"), Some("/nonexistent"), Some("/x"), "resume --last"),
+            resolve_resume_suffix("codex", "resume {session_id}", Some("019a-s1"), Some("/nonexistent"), Some("/x"), "resume --last").unwrap(),
             Some("resume 019a-s1".to_string())
         );
         // gemini 는 placeholder 없는 `--continue` 를 선언한다(agents.json) — 종전 그대로 부착.
         assert_eq!(
-            resolve_resume_suffix("gemini", "--continue", None, Some("/nonexistent"), Some("/x"), "--continue"),
+            resolve_resume_suffix("gemini", "--continue", None, Some("/nonexistent"), Some("/x"), "--continue").unwrap(),
             Some("--continue".to_string())
         );
         // ★(리뷰 R1b · codex major · **재핀** — 의도적 기본값 변경 · 정본 §4 F-1 "파일 없음이면 전문 디렉티브 +
@@ -48837,13 +48894,13 @@ Check the spelling of the name, or if a path was included, verify that the path 
         //   placeholder 유무와 무관하게 **파일이 없으면 None** 이다. 파일이 있는 경우의 하위호환은 아래
         //   `f1_placeholder_free_claude_adapter_follows_the_session_file` 이 핀한다.
         assert_eq!(
-            resolve_resume_suffix("claude", "--continue", Some("s1"), Some("/nonexistent"), Some("/x"), "--continue"),
+            resolve_resume_suffix("claude", "--continue", Some("s1"), Some("/nonexistent"), Some("/x"), "--continue").unwrap(),
             None,
             "placeholder 없는 claude 어댑터가 세션 파일 없이 `--continue` 를 붙였다 — 역할 무관 최근 대화 fork(F-1 회귀)"
         );
         // 타 어댑터의 placeholder 없는 arg 는 파일과 무관하게 종전 그대로(F-1 범위 밖).
         assert_eq!(
-            resolve_resume_suffix("codex", "resume --last", Some("s1"), Some("/nonexistent"), Some("/x"), "resume --last"),
+            resolve_resume_suffix("codex", "resume --last", Some("s1"), Some("/nonexistent"), Some("/x"), "resume --last").unwrap(),
             Some("resume --last".to_string())
         );
     }
@@ -48865,23 +48922,23 @@ Check the spelling of the name, or if a path was included, verify that the path 
         let cfg_str = cfg.to_string_lossy().into_owned();
         // (1) 파일 부재 → None (placeholder 없는 인자도 붙이지 않는다).
         assert_eq!(
-            resolve_resume_suffix("claude", "--continue", Some(sid), Some(&cfg_str), Some(cwd), "--continue"),
+            resolve_resume_suffix("claude", "--continue", Some(sid), Some(&cfg_str), Some(cwd), "--continue").unwrap(),
             None
         );
         // (2) 파일 실재 → 인자 그대로(placeholder 없음 = 치환 없음).
         std::fs::write(proj.join(format!("{sid}.jsonl")), "{}").unwrap();
         assert_eq!(
-            resolve_resume_suffix("claude", "--continue", Some(sid), Some(&cfg_str), Some(cwd), "--continue"),
+            resolve_resume_suffix("claude", "--continue", Some(sid), Some(&cfg_str), Some(cwd), "--continue").unwrap(),
             Some("--continue".to_string())
         );
         // (3) 같은 파일로 placeholder 인자는 치환 부착(종전) — 두 형태의 판정 입력이 같다.
         assert_eq!(
-            resolve_resume_suffix("claude", "--resume {session_id}", Some(sid), Some(&cfg_str), Some(cwd), "--continue"),
+            resolve_resume_suffix("claude", "--resume {session_id}", Some(sid), Some(&cfg_str), Some(cwd), "--continue").unwrap(),
             Some(format!("--resume {sid}"))
         );
         // (4) 파일 실재 + 빈 id(부재) → 여전히 None(부재 검사가 파일 검사보다 앞).
         assert_eq!(
-            resolve_resume_suffix("claude", "--continue", Some("  "), Some(&cfg_str), Some(cwd), "--continue"),
+            resolve_resume_suffix("claude", "--continue", Some("  "), Some(&cfg_str), Some(cwd), "--continue").unwrap(),
             None
         );
         let _ = std::fs::remove_dir_all(&base);
@@ -48940,7 +48997,7 @@ Check the spelling of the name, or if a path was included, verify that the path 
             + rbody[claude_none..].find("\n    if agent == \"claude\" {\n").expect("F-1 claude 파일 검사 블록");
         assert!(claude_none < claude_file && claude_file < placeholder,
             "claude 세션 파일 검사가 placeholder 조기 반환 뒤에 있다 — placeholder 없는 어댑터가 파일 검사를 우회한다");
-        assert!(rbody[claude_file..placeholder].contains(".jsonl") && rbody[claude_file..placeholder].contains(".exists()"),
+        assert!(rbody[claude_file..placeholder].contains(".jsonl") && rbody[claude_file..placeholder].contains(".try_exists()"),
             "claude 블록이 세션 파일 실재를 보지 않는다");
     }
 
@@ -48995,7 +49052,7 @@ Check the spelling of the name, or if a path was included, verify that the path 
         std::fs::write(proj.join(format!("{sid}.jsonl")), "{}").unwrap();
         let cfg_str = cfg.to_string_lossy().into_owned();
         for arg in ["", "  ", "\r\n"] {
-            let resolved = resolve_resume_suffix("claude", arg, Some(sid), Some(&cfg_str), Some(cwd), "--continue");
+            let resolved = resolve_resume_suffix("claude", arg, Some(sid), Some(&cfg_str), Some(cwd), "--continue").unwrap();
             assert_eq!(resolved.as_deref(), Some(arg), "전제: 빈 인자는 그대로 Some 으로 해소된다(종전 그대로)");
             let mut c = String::from("claude");
             let effective = apply_resume_suffix(&mut c, resolved.as_deref());
@@ -49003,7 +49060,7 @@ Check the spelling of the name, or if a path was included, verify that the path 
             assert_eq!(c, format!("claude {arg}"));
         }
         // 대조군: 같은 파일·placeholder 인자 → 효력 true(정상 resume 경로 무회귀).
-        let resolved = resolve_resume_suffix("claude", "--resume {session_id}", Some(sid), Some(&cfg_str), Some(cwd), "--continue");
+        let resolved = resolve_resume_suffix("claude", "--resume {session_id}", Some(sid), Some(&cfg_str), Some(cwd), "--continue").unwrap();
         let mut c = String::from("claude");
         assert!(apply_resume_suffix(&mut c, resolved.as_deref()));
         assert_eq!(c, format!("claude --resume {sid}"));
@@ -50888,6 +50945,33 @@ Check the spelling of the name, or if a path was included, verify that the path 
                    "이미 실존해 탐지된 기대 경로가 두 번 실렸다");
     }
 
+    /// 앞 판은 수정 시각만 읽히고 본문은 못 읽어도 None != Some(옛 해시)로 통과한다.
+    #[test]
+    fn cysr_1131_65_save_needs_readable_content() {
+        let dir = b2_tmp("save-read");
+        let file = dir.join("WORKER_TODO.md");
+        let path = file.to_string_lossy().into_owned();
+        std::fs::write(&file, [1u8; 800]).unwrap();
+        let baseline = [(path.clone(), sha256_file(&path))];
+        let start = std::time::UNIX_EPOCH;
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap(); // 두 OS에서 속성 조회 성공 · 본문 읽기 실패
+        assert!(std::fs::metadata(&file).unwrap().modified().unwrap() > start);
+        assert!(std::fs::read(&file).is_err());
+        assert!(!cycle_save_verified(&baseline, start));
+        let before = [(path.clone(), 800)].into_iter().collect();
+        assert!(cycle_save_bytes(&path).is_err());
+        assert!(cycle_save_shrank(&before, &|_| dir.join("copy")).is_err());
+        std::fs::remove_dir(&file).unwrap();
+        assert!(cycle_save_bytes(&path).unwrap().is_none());
+        assert!(!cycle_save_verified(&baseline, start));
+        std::fs::write(&file, [1u8; 800]).unwrap();
+        assert!(!cycle_save_verified(&baseline, start));
+        std::fs::write(&file, [2u8; 800]).unwrap();
+        assert!(cycle_save_verified(&baseline, start));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// ★1.1.30 N11 적색→녹색: 저장이 「바뀌었다」 만으로는 통과하고(앞 판의 전부) 반 넘게 줄어든 것은 새 확인이 잡는다. 정상으로 줄어든 넷은 지나간다.
     #[test]
     fn n11_a_save_that_lost_most_of_its_text_is_not_cleared() {
@@ -50904,26 +50988,26 @@ Check the spelling of the name, or if a path was included, verify that the path 
         let reset = || std::fs::write(&f, &long).unwrap();
         reset();
         let own = vec![path.clone()];
-        let before = cycle_sizes_before(&own, &CycleShort::default());
+        let before = cycle_sizes_before(&own, &CycleShort::default()).unwrap();
         let baseline = vec![(path.clone(), sha256_file(&path))];
         std::fs::write(&f, "- [ ] 반쯤 쓰다 끊긴 저장\n").unwrap();
         assert!(cycle_save_verified(&baseline, start), "앞 판의 관문은 이것을 통과시킨다(그래서 비워졌다)");
-        let shrank = cycle_save_shrank(&before, &kept);
+        let shrank = cycle_save_shrank(&before, &kept).unwrap();
         let (g, was, now) = shrank.first().cloned().expect("반 넘게 줄었는데 비운다");
         assert!(g == path && was == long.len() as u64 && now < 100);
         // 거절을 적은 뒤의 다음 시도 = 잘린 크기가 아니라 앞 크기가 기준이다.
         let short = CycleShort { refusals: 1, was: before.clone(), ..CycleShort::default() };
-        assert!(!cycle_save_shrank(&cycle_sizes_before(&own, &short), &kept).is_empty(), "두 번째 시도가 잘린 크기를 기준으로 삼았다");
+        assert!(!cycle_save_shrank(&cycle_sizes_before(&own, &short).unwrap(), &kept).unwrap().is_empty(), "두 번째 시도가 잘린 크기를 기준으로 삼았다");
         // 지나가는 넷: 되돌려 저장 · 일부러 줄였다는 줄 · 옛 글을 곁이나 archive/ 로 옮김 · 조금 줄어듦.
         reset();
-        assert!(cycle_save_shrank(&before, &kept).is_empty());
+        assert!(cycle_save_shrank(&before, &kept).unwrap().is_empty());
         std::fs::write(&f, format!("{CYCLE_SHRANK_OK_LINE}\n새 일감\n")).unwrap();
-        assert!(cycle_save_shrank(&before, &kept).is_empty());
+        assert!(cycle_save_shrank(&before, &kept).unwrap().is_empty());
         for copy in [dir.join("archive_WORKER_TODO.md"), dir.join("archive/WORKER_TODO.1230.md")] {
             std::fs::write(&f, "새 일감\n").unwrap();
-            assert!(!cycle_save_shrank(&before, &kept).is_empty());
+            assert!(!cycle_save_shrank(&before, &kept).unwrap().is_empty());
             std::fs::write(&copy, &long).unwrap();
-            assert!(cycle_save_shrank(&before, &kept).is_empty(), "{copy:?}");
+            assert!(cycle_save_shrank(&before, &kept).unwrap().is_empty(), "{copy:?}");
             std::fs::remove_file(&copy).unwrap();
         }
         // 이름만 옮긴 보관(고친 때가 옛날 그대로)도 지나가고, 이름이 비슷한 딴 일감의 큰 파일은 사본으로 치지 않는다.
@@ -50932,9 +51016,9 @@ Check the spelling of the name, or if a path was included, verify that the path 
         std::fs::File::options().write(true).open(&f).unwrap().set_modified(start - std::time::Duration::from_secs(86_400)).unwrap();
         std::fs::rename(&f, &away).unwrap();
         std::fs::write(&f, "새 일감\n").unwrap();
-        assert!(cycle_save_shrank(&before, &kept).is_empty(), "이름만 옮긴 보관을 거절했다");
+        assert!(cycle_save_shrank(&before, &kept).unwrap().is_empty(), "이름만 옮긴 보관을 거절했다");
         std::fs::write(&away, "딴 일감의 줄\n".repeat(900)).unwrap();
-        assert!(!cycle_save_shrank(&before, &kept).is_empty(), "딴 일감의 파일을 사본으로 쳤다");
+        assert!(!cycle_save_shrank(&before, &kept).unwrap().is_empty(), "딴 일감의 파일을 사본으로 쳤다");
         std::fs::remove_file(&away).unwrap();
         // 두 번 뒤에는 비우되, 저장 앞의 글을 담은 사본이 있을 때만.
         assert!(cycle_shrank_refuse(2, &shrank, &kept) && !cycle_shrank_refuse(3, &shrank, &kept));
@@ -50943,18 +51027,18 @@ Check the spelling of the name, or if a path was included, verify that the path 
         let g = dir.join("Z_SESSION_STATE.md").to_string_lossy().into_owned();
         std::fs::write(&f, "끝\n").unwrap();
         std::fs::write(&g, "끝\n").unwrap();
-        let both = cycle_save_shrank(&[(path.clone(), was), (g.clone(), was)].into_iter().collect(), &kept);
+        let both = cycle_save_shrank(&[(path.clone(), was), (g.clone(), was)].into_iter().collect(), &kept).unwrap();
         assert_eq!(both.iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), [path.as_str(), g.as_str()]);
         assert!(!cycle_shrank_refuse(3, &both, &kept));
         assert!(cycle_shrank_refuse(3, &both, &|f| if f == g { dir.join("없음.md") } else { copy.clone() }), "둘째 파일의 사본이 없는데 비운다");
         std::fs::remove_file(&g).unwrap();
         std::fs::write(&f, "- [ ] 할 일 한 줄\n".repeat(360)).unwrap();
-        assert!(cycle_save_shrank(&before, &kept).is_empty());
+        assert!(cycle_save_shrank(&before, &kept).unwrap().is_empty());
         // 작은 글의 오르내림은 보지 않는다(일감이 막 시작된 좌석).
         std::fs::write(&f, "짧은 글\n".repeat(60)).unwrap();
-        let small = cycle_sizes_before(&own, &CycleShort::default());
+        let small = cycle_sizes_before(&own, &CycleShort::default()).unwrap();
         std::fs::write(&f, "끝\n").unwrap();
-        assert!(cycle_save_shrank(&small, &kept).is_empty());
+        assert!(cycle_save_shrank(&small, &kept).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -50978,7 +51062,7 @@ Check the spelling of the name, or if a path was included, verify that the path 
         let both = [session.clone(), todo.clone()];
         let mut fresh = CycleShort::default();
         cycle_keep_before(&state, "MASTER_TODO.md", &both, &mut fresh);
-        let mut retry = CycleShort { refusals: 1, was: cycle_sizes_before(&both, &fresh), ..CycleShort::default() };
+        let mut retry = CycleShort { refusals: 1, was: cycle_sizes_before(&both, &fresh).unwrap(), ..CycleShort::default() };
         std::fs::write(&session, "끝").unwrap();
         // 손으로 다시 맡김 = [할 일, 세션 상태] · 그다음 `--save-file` 로 하나만.
         for own in [vec![todo.clone(), session.clone()], vec![session.clone()]] {
@@ -54451,10 +54535,10 @@ Check the spelling of the name, or if a path was included, verify that the path 
         assert!(!cmd_part.contains("effort"), "기동 줄 조립에 effort 인자가 섞였다:\n{cmd_part}");
         // 재개 접미 — codex 는 세션 id 로 · claude 는 세션이 없으면 접미 0(원작자 F-1: `--continue` 오염 경로 봉쇄)
         assert_eq!(
-            resolve_resume_suffix("codex", "resume {session_id}", Some("abc"), None, None, "--continue").as_deref(),
+            resolve_resume_suffix("codex", "resume {session_id}", Some("abc"), None, None, "--continue").unwrap().as_deref(),
             Some("resume abc")
         );
-        assert_eq!(resolve_resume_suffix("claude", "--resume {session_id}", None, None, None, "--continue"), None);
+        assert_eq!(resolve_resume_suffix("claude", "--resume {session_id}", None, None, None, "--continue").unwrap(), None);
     }
 
     /// 좌석 기동 줄(unix 인라인)과 윈 surface.create env 맵 두 소비처가 effort env 를 싣는다.
@@ -64687,6 +64771,71 @@ mod b360_tests {
         (rc, error, daemon.calls())
     }
 
+    /// 승인 거절 뒤 늘어난 글은 사본에 빠지고, 초안 뒤 잘린 글은 원본을 덮었다. 남의 읽기 오류와 부분 완료 뒤 거절 수도 남았다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1131_65_draft_retry_keeps_original() {
+        let pack = R2cPack::new();
+        let name = "WORKER_TODO.md";
+        let file = pack.dir.join("_round").join(name);
+        std::fs::create_dir(pack.dir.join("_round/REVIEWER_TODO.md")).unwrap();
+        let state = pack.dir.join("pack/state");
+        let copy = cycle_before_copy(&state, name, file.to_str().unwrap());
+        let marker = state.join(format!("cycle-short.{name}.json"));
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(&marker, "{").unwrap(); // 깨진 기록 하나로 저장 지시가 막혔다.
+        let mut original = vec![b'a'; 12_000];
+        std::fs::write(&file, &original[..8000]).unwrap();
+        let mut envs = pack.envs();
+        envs.push(("HOME", pack.dir.clone().into_os_string()));
+        envs.push(("CYS_B360_CLI_ARGS", json!(["cys","cycle-agent","--surface","7","--timeout","8"]).to_string().into()));
+        envs.push(("CYS_B360_SAVE_FILE", file.clone().into_os_string()));
+        // 기본 목록(작업 폴더와 팩)으로 두 번 거절 → 하나만 맡겨 정상 크기 회복 → 다음 첫 축소. clear 요청에서 대역이 멈춘다.
+        for (size, want, refusals) in [(0, 1, 0), (1200, 85, 0), (1300, 84, 1), (1400, 84, 2), (12000, 1, 0), (1500, 84, 1), (1600, 1, 0)] {
+            if size == 1600 { // 오래된 12,000 기준이 다음 일감의 1,500 → 1,600까지 거절했다.
+                std::fs::File::options().write(true).open(&marker).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+            }
+            let cwd = pack.dir.clone();
+            let save = file.clone();
+            let mut draft = false;
+            let daemon = R2cDaemon::start(move |method, p| match method {
+                "surface.list" => r2c_ok(json!({"surfaces": [{
+                    "surface_id":7, "surface_ref":"surface:7", "role":"worker", "agent":"claude",
+                    "exited":false, "awakened_at":1.0, "cwd":cwd, "pending_input_bytes":u8::from(draft),
+                    "pending_input_human_bytes":u8::from(draft)
+                }]})),
+                "surface.read_text" => r2c_ok(json!({"text":cys::first_run_gates::fixtures::LIVE_TUI_AT_PROMPT,
+                                                     "quiet_secs":5.0, "line_count":40})),
+                "surface.send_text" if size == 0 || p["clear_first"] == true => r2c_reply("approval_screen: stop"),
+                "surface.send_text" if p["text"].as_str().is_some_and(|s| s.contains("[CYCLE]")) => {
+                    std::fs::write(&save, vec![b'b'; size]).unwrap();
+                    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+                    std::fs::File::options().write(true).open(&save).unwrap().set_modified(later).unwrap();
+                    draft = size == 1200;
+                    r2c_ok(json!({}))
+                }
+                _ => r2c_ok(json!({})),
+            });
+            let (rc, _, err) = r2c_child(if size <= 1400 { "cli" } else { "cycle-save" }, &daemon, &envs);
+            assert_eq!(rc, want, "{err}");
+            let clear = matches!(size, 12000 | 1600);
+            assert_eq!(daemon.calls().iter().any(|(_, p)| p["clear_first"] == true), clear);
+            if clear {
+                assert!(!marker.exists());
+                continue;
+            }
+            let short: CycleShort = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+            assert_eq!(short.refusals, refusals);
+            let was = if size == 0 { 8000 } else { 12_000 };
+            assert_eq!(short.was[file.to_str().unwrap()], was as u64);
+            assert_eq!(std::fs::metadata(&file).unwrap().len(), if size == 0 { 8000 } else { size as u64 });
+            if size == 1500 { original.fill(b'b'); } // 부분 완료 때 저장한 새 원문
+            assert_eq!(std::fs::read(&copy).unwrap(), &original[..was]);
+            if size == 1300 { original.fill(b'c'); } // 같은 크기로 다시 쓴 글도 새로 떠야 한다.
+            if matches!(size, 0 | 1300) { std::fs::write(&file, &original).unwrap(); }
+        }
+    }
+
     /// Area E · S48 (cycle save instruction): UNKNOWN, and the watched save file changes → the save landed; the cycle
     /// continues (clear + reinject) and exits 0. RED on f789cfc2: 91 at the paste, before the save-file gate.
     #[cfg(unix)]
@@ -65045,6 +65194,7 @@ mod b360_tests {
     #[cfg(unix)]
     fn p1_child_env(w: &P1World) -> Vec<(&'static str, std::ffi::OsString)> {
         let mut envs = w.pack.envs();
+        envs.push(("HOME", w.pack.dir.clone().into_os_string()));
         let mut path = std::ffi::OsString::from(w.pack.dir.join("bin"));
         path.push(":");
         path.push(std::env::var_os("PATH").unwrap_or_default());
@@ -65419,6 +65569,7 @@ mod b360_tests {
             _ => r2c_ok(json!({})),
         });
         let mut envs = w.pack.envs();
+        envs.push(("HOME", w.pack.dir.clone().into_os_string()));
         envs.push(("CYS_B360_CLI_ARGS", std::ffi::OsString::from(argv.to_string())));
         p1_lease_knob(&mut envs);
         let (rc, out, err) = r2c_child("cli", &daemon, &envs);
@@ -65591,7 +65742,8 @@ mod b360_tests {
     fn p1_launching_marked(w: &P1World, what: &str, topology: Value, released: Option<(&'static str, bool)>, gate_marked: bool) -> (i32, String, String, Vec<(String, Value)>) {
         let cwd = w.cwd.clone();
         let old = (chrono::Local::now().timestamp() - 3600) as f64;
-        let (mut pastes, mut acked, mut regained) = (0, false, false);
+        let (mut pastes, mut acked) = (0, false);
+        let mut regained = topology["result"]["test_still_assigned"] == true;
         let mut created: Option<Value> = None;
         let mut topology = topology;
         let daemon = R2cDaemon::start(move |method, p| match method {
@@ -65606,7 +65758,11 @@ mod b360_tests {
                 }
                 r2c_ok(json!({}))
             }
+            "system.resolve_role" if regained && released.is_some_and(|(name, _)| p["role"] == name) => {
+                r2c_ok(json!({"surface_id": 7, "surface_ref": "surface:7", "role": p["role"]}))
+            }
             "system.resolve_role" => p1_no_role_seat(),
+            "surface.send_key" if topology["result"]["test_key_error"] == true => r2c_reply("rpc_failed: C-u"),
             "role.restore_released" => {
                 regained = true;
                 r2c_ok(json!({}))
@@ -65724,6 +65880,58 @@ mod b360_tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+    }
+
+    /// 앞 판은 조회 오류도 파일 부재로 보아 회수를 허용하고 새 좌석을 만든다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1131_65_session_lookup_error_holds_until_readable() {
+        let w = P1World::new();
+        let project = claude_project_dir(Some(&w.profile), &w.cwd);
+        let file = std::path::Path::new(&project).join(format!("{P1_SESSION}.jsonl"));
+        let topo = w.topology(json!([w.pin()]));
+        let check = json!(["cys", "daemon", "resume-check", "--role", "worker", "--agent", "claude"]);
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&file, &file).unwrap(); // 권한·실행 계정에 무관한 조회 오류
+        assert!(file.try_exists().is_err());
+        let (rc, text, calls) = p1_resume_saved_launching(&w, topo.clone());
+        assert_eq!((rc, r2c_count(&calls, "surface.create")), (93, 0), "{text}");
+        assert_eq!(p1_cli(&w, check.clone(), topo.clone()).0, 93);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(p1_cli(&w, check.clone(), topo.clone()).0, 0);
+        let (rc, text, calls) = p1_resume_saved_launching(&w, topo.clone());
+        assert_eq!((rc, r2c_count(&calls, "surface.create")), (0, 1), "{text}");
+        assert!(!p1_launch_line(&calls).contains("--resume"));
+        std::fs::write(&file, "{}\n").unwrap();
+        assert_eq!(p1_cli(&w, check, topo.clone()).0, 0);
+        let (rc, text, calls) = p1_resume_saved_launching(&w, topo);
+        assert_eq!(rc, 0, "{text}");
+        assert!(p1_launch_line(&calls).contains(&format!("--resume {P1_SESSION}")));
+    }
+
+    /// 앞 판은 첫 조회 뒤 접근이 막히면 기동 인자를 조립할 때 재개 인자를 빼고 새 대화를 보낸다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1131_65_session_lookup_fails_at_launch() {
+        let w = P1World::new();
+        let project = claude_project_dir(Some(&w.profile), &w.cwd);
+        let file = std::path::Path::new(&project).join(format!("{P1_SESSION}.jsonl"));
+        let topo = w.topology(json!([w.pin()]));
+        let daemon = R2cDaemon::start(move |method, p| match method {
+            "system.topology" => topo.clone(),
+            "surface.create" => {
+                std::fs::remove_file(&file).unwrap();
+                std::os::unix::fs::symlink(&file, &file).unwrap();
+                r2c_ok(json!({"surface_id":8, "surface_ref":"surface:8", "claude_config_dir":p["claude_config_dir"]}))
+            }
+            "surface.send_text" => r2c_reply("unexpected launch"),
+            _ => r2c_ok(json!({})),
+        });
+        let (rc, _, err) = r2c_child("resume-saved", &daemon, &p1_child_env(&w));
+        let calls = daemon.calls();
+        assert_eq!(r2c_count(&calls, "surface.create"), 1, "{err}");
+        assert_eq!(r2c_count(&calls, "surface.send_text"), 0, "{err}");
+        assert_eq!(rc, 93, "{err}");
     }
 
     /// 대조군: 세션 파일이 저장 자리에서 실제로 지워진 핀의 처분은 그대로다 — `--resume-saved` 는 새 대화, 회수 전 확인은 통과.
@@ -65901,31 +66109,21 @@ mod b360_tests {
         }
     }
 
-    /// 묘비가 있어도 그 역할의 좌석이 남아 있으면(죽은 worker-2 도 `worker` 자리로 셈) 닫힌 것이 아니다 — 전처럼 되살린다.
+    /// worker-2 를 worker 로 찾으면 복구에 실패하고, 복구 실패 뒤 회수하면 닫은 worker 를 다시 열 수 있다.
     #[cfg(unix)]
     #[test]
-    fn boot_still_revives_a_dead_seat_next_to_a_closed_one() {
-        let pack = R2cPack::new();
-        let old = (chrono::Local::now().timestamp() - 3600) as f64;
-        let daemon = R2cDaemon::start(move |method, _| match method {
-            "system.topology" => r2c_ok(json!({"saved": [], "live": [], "tombstones": ["worker"]})),
-            "surface.list" => r2c_ok(json!({"surfaces": [
-                {"surface_id": 3, "surface_ref": "surface:3", "role": "cso", "agent": "claude", "exited": false,
-                 "awakened_at": 1.0, "agent_alive": true, "seat": "occupied"},
-                {"surface_id": 7, "surface_ref": "surface:7", "role": "worker-2", "agent": "claude", "exited": false,
-                 "agent_alive": false, "seat": "empty", "created_at": old, "line_count": 40}]})),
-            _ => r2c_ok(json!({})),
-        });
-        let mut envs = pack.envs();
-        let mut path = std::ffi::OsString::from(pack.dir.join("bin"));
-        path.push(":");
-        path.push(std::env::var_os("PATH").unwrap_or_default());
-        envs.push(("PATH", path));
-        envs.push((R2B_RECOVER_RC, "0".into()));
-        let (rc, out, err) = r2c_child("boot", &daemon, &envs);
-        let report = r2b_report(&out, &err);
-        assert_eq!(r2c_role(&report, "worker")["outcome"], "recovered", "{out}\n{err}");
-        assert_eq!(rc, 0, "{out}\n{err}");
+    fn cysr_1131_65_boot_still_revives_a_dead_seat_next_to_a_closed_one() {
+        let w = P1World::new();
+        for (fail, outcome, exit) in [(false, "recovered", 0), (true, "failed", 1)] {
+            let topo = r2c_ok(json!({"saved": [], "live": [], "tombstones": ["worker"], "test_still_assigned": true, "test_key_error": fail}));
+            let (rc, report, text, calls) = p1_boot(&w, topo, Some(("worker-2", false)));
+            let lookup = calls.iter().find(|(m, p)| m == "system.resolve_role" && p["role"].as_str().is_some_and(|r| r.starts_with("worker")));
+            assert_eq!(lookup.expect("일꾼 역할 조회").1["role"], "worker-2", "{text}");
+            assert_eq!(r2c_role(&report, "worker")["outcome"], outcome, "{text}");
+            assert!(!text.contains("reclaim 에스컬레이션") && !text.contains("reclaim 헬퍼"), "{text}");
+            assert_eq!(r2c_count(&calls, "surface.create") + r2c_count(&calls, "tombstone.set"), 0);
+            assert_eq!(rc, exit, "{text}");
+        }
     }
 
     /// 모두 닫고 처음부터 연 부트에서 일꾼을 못 열었으면(여기서는 좌석 만들기 거절) 그 묘비를 걷는다 — 다음 부트가 「사용자가 닫음」 으로 보아 끝내 안 열지 않게. 한 자리만 닫은 부트는 묘비를 안 건드린다.

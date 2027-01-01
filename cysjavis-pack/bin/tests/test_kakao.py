@@ -280,6 +280,18 @@ class Bundle(unittest.TestCase):
     def test_wrong_size_row_waits(s): w=World(); w.show=lambda n:doc(n,size='9.9MB'); rc,o=go(w,ME,'a.pdf'); s.assertEqual(rc,4,o)
 
 
+class Halt(unittest.TestCase):
+    def test_no_press_after_stop_is_asked(s):
+        """첫 것을 누른 뒤 그만두라는 말이 디스크에 남음 → 뒤 것과 다음 방은 안 누른다 · 누른 것은 모름까지만."""
+        w, real = World(), M.run
+        with patched({"run": lambda rooms, **k: real(rooms, halted=lambda: len(w.pressed) >= 1, **k)}):
+            rc, o = go(w, "방1", "a.pdf", "d.pdf", "--", "방2", "b.png")
+        s.assertEqual([x for _, x in w.pressed], ["a.pdf"], o)
+        s.assertIn("NOT_SENT d.pdf", o)
+        s.assertIn("NOT_SENT b.png", o)
+        s.assertNotIn("NOT_SENT a.pdf", o)
+
+
 class E:
     """가짜 접근성 요소."""
     def __init__(s, role, kids=(), **k):
@@ -327,8 +339,9 @@ def tree(w):
                 box=lambda e: e.a.get("box", (0, 100)))
 
 
-def line(t):
-    return E("AXRow", [E("AXCell", [E("AXTextArea", value=t)])])
+def line(t, x=50):
+    """말풍선 하나 · x = 왼쪽 자리(50 = 오른쪽에 붙은 내 것 · 5 = 남의 것)."""
+    return E("AXRow", [E("AXCell", [E("AXTextArea", value=t, box=(x, 45))])])
 
 
 class Win:
@@ -370,6 +383,14 @@ class Text(unittest.TestCase):
         w.text("하나")
         w = Win(old=("가", "하나"))
         w.shows = False
+        with s.assertRaises(M.Unknown):
+            w.text("하나")
+
+    def test_same_words_from_the_other_side(s):
+        """우리 글은 안 나갔는데 그때 상대가 같은 말이 든 글을 보냄 → 보냈다고 하지 않는다."""
+        w = Win()
+        w.shows = False
+        w.after = lambda: w.tb.a["rows"].append(line("하나 더 주세요", 5))
         with s.assertRaises(M.Unknown):
             w.text("하나")
 
@@ -711,14 +732,16 @@ class Fake:
 
 class Verbs(unittest.TestCase):
     def setUp(s):
-        s.d = tempfile.mkdtemp()
+        s.d, s.late, s.version = tempfile.mkdtemp(), False, "26(1)"
         s.addCleanup(shutil.rmtree, s.d)
         for n in os.listdir(STATE):
             p = os.path.join(STATE, n)
             shutil.rmtree(p) if os.path.isdir(p) else os.unlink(p)
-        s.ran, s.end = [], {}
+        s.ran, s.end, s.during = [], {}, None
 
-        def run(rooms, tell=lambda: None, wait_min=0):
+        def run(rooms, tell=lambda: None, wait_min=0, halted=lambda: False):
+            if s.during:
+                s.during(rooms)
             for name, its in rooms:
                 for x in its:
                     s.ran.append((name, x.kind))
@@ -729,11 +752,8 @@ class Verbs(unittest.TestCase):
         class Popen:
             def __init__(p, a, **k):
                 s.spawn = (a, k)
-                M.main(a[4:])
-
-            def poll(p):
-                return 0
-        for k, v in dict(gate=lambda: None, look=Fake, Kakao=Fake, run=run, kakao_version=lambda pid: "26(1)", sleep=lambda x: None).items():
+                s.late or M.main(a[4:])
+        for k, v in dict(gate=lambda: None, look=Fake, Kakao=Fake, run=run, kakao_version=lambda pid: s.version, sleep=lambda x: None, _signals=lambda: []).items():
             p = patched({k: v})
             p.__enter__()
             s.addCleanup(p.__exit__, None, None, None)
@@ -763,7 +783,7 @@ class Verbs(unittest.TestCase):
 
     def test_plan_says_what_and_sends_nothing(s):
         d = s.plan("--room", "가짜방", "--text-file", s.file("t.txt", "안녕하세요\n둘째 줄"), "--file", s.file("가.pdf"), "--me", "--file", s.file("나.png"))
-        for w in ("「가짜방」 방", "안녕하세요…", "가.pdf", "「나와의 채팅」", "나.png", "보낼까요?"):
+        for w in ("「가짜방」 방", "안녕하세요\n둘째 줄", "가.pdf", "「나와의 채팅」", "나.png", "보낼까요?"):
             s.assertIn(w, d["say"])
         s.assertEqual(s.ran, [])
 
@@ -864,7 +884,7 @@ class Verbs(unittest.TestCase):
         d = s.plan("--me", "--text-file", s.file("t.txt"), "--file", s.file("가.pdf"))
         p = M.job_path(d["plan"])
         j = M.read_json(p)
-        j.update(state="sending", pid=999999, beat=time.time() - 60)
+        j.update(state="sending", owner=999999, sent_at=time.time())
         j["rooms"][0]["items"][0].update(state="WAIT", touched=True, why="")
         M.write_json(p, j)
         rc, o = s.call("result", "--plan", d["plan"], "--wait", "0")
@@ -874,13 +894,13 @@ class Verbs(unittest.TestCase):
         d = s.plan()
         p = M.job_path(d["plan"])
         j = M.read_json(p)
-        j.update(state="sending", beat=time.time())
+        j.update(state="sending", sent_at=time.time())
         M.write_json(p, j)
         rc, o = s.call("result", "--plan", d["plan"], "--wait", "0")
         s.assertEqual((rc, o["state"]), (3, "sending"))
 
     def test_error_inside_is_not_called_unsent(s):
-        def boom(rooms, tell=None, wait_min=0):
+        def boom(rooms, tell=None, wait_min=0, halted=None):
             rooms[0][1][0].touched = True
             raise ValueError("x")
         with patched({"run": boom}):
@@ -890,7 +910,75 @@ class Verbs(unittest.TestCase):
     def test_cancel_before_send(s):
         d = s.plan()
         s.assertEqual(s.call("cancel", "--plan", d["plan"])[0], 0)
-        s.assertEqual((s.send(d)[1]["reason"], s.ran), ("already_used", []))
+        s.assertEqual((s.send(d)[1]["reason"], s.ran), ("cancelled", []))
+
+    def work(s, d):
+        return M.main(["_work", "--plan", d["plan"]])
+
+    def test_second_worker_does_nothing(s):
+        """같은 일감에 보내는 프로세스가 둘 → 하나만 보낸다(겹쳐 떠도 · 앞의 것이 끝난 뒤라도)."""
+        d = s.plan("--me", "--text-file", s.file("t.txt"))
+        again = []
+        s.during = lambda rooms: again.append(s.work(d))
+        with unittest.mock.patch.object(M.Job, "hold", lambda j, ext, secs, real=M.Job.hold: real(j, ext, 0 if ext == ".alive" else secs)):
+            s.assertEqual(s.send(d)[0], 0)
+        s.during = None
+        again.append(s.work(d))
+        s.assertEqual((again, s.ran), ([2, 2], [(ME, "text")]))
+
+    def test_worker_late_after_closed(s):
+        """끝내 안 뜬 것으로 닫고 「안 나감」 이라 말한 뒤에 늦게 뜸 → 보내지 않는다."""
+        d = s.plan()
+        s.late = True
+        s.assertEqual(s.send(d, "네", "yes", "--wait", "0")[1]["state"], "sending")
+        with patched({"wall": lambda: time.time() + M.START_WAIT + 1}):
+            rc, o = s.call("result", "--plan", d["plan"], "--wait", "0")
+        s.assertEqual((rc, o["items"][0]["state"]), (5, "NOT_SENT"))
+        s.assertEqual((s.work(d), s.ran), (2, []))
+
+    def test_cancel_while_starting(s):
+        """「네」 뒤 프로세스가 아직 안 떴을 때 그만두라 하심 → 뜬 뒤에도 안 보낸다."""
+        d = s.plan()
+        s.late = True
+        s.send(d, "네", "yes", "--wait", "0")
+        M.Job(d["plan"]).ask_stop()
+        s.work(d)
+        rc, o = s.call("result", "--plan", d["plan"], "--wait", "0")
+        s.assertEqual((rc, [r for r in s.ran if r[0] != ME]), (5, []), o)
+
+    def test_cancel_during_trial(s):
+        """시험을 보내는 사이 그만두라 하심(신호가 안 먹는 때) → 사람 방에는 안 간다."""
+        d = s.plan()
+        s.during = lambda rooms: M.Job(d["plan"]).ask_stop()
+        rc, o = s.send(d)
+        s.assertEqual((rc, s.ran, o["items"][0]["why"]), (5, [(ME, "text")], "cut"))
+
+    def test_kakao_updated_after_asking(s):
+        M.prove("26(1)", ["text"])
+        for change in ("version", "proof"):
+            d = s.plan()
+            s.assertNotIn("시험", d["say"])
+            if change == "version":
+                s.version = "27(1)"
+            else:
+                s.version = "26(1)"
+                os.unlink(STATE + "/verified.json")
+            rc, o = s.send(d)
+            s.assertEqual((rc, s.ran, o["items"][0]["why"]), (5, [], "kakao_changed"))
+            s.version = "26(1)"
+
+    def test_all_words_shown_before_asking(s):
+        long_ = "가" * 1200
+        s.assertIn("모두 1200자 가운데 앞 1000자", s.plan("--me", "--text-file", s.file("t.txt", long_))["say"])
+        s.assertIn("끝말", s.plan("--me", "--text-file", s.file("t.txt", "첫 줄\n" * 50 + "끝말"))["say"])
+
+    def test_done_job_keeps_no_paths(s):
+        d = s.plan("--me", "--text-file", s.file("t.txt", "비밀 글"), "--file", s.file("가.pdf"))
+        with open(M.job_path(d["plan"]), encoding="utf-8") as f:
+            s.assertNotIn("비밀 글", f.read())
+        s.send(d)
+        with open(M.job_path(d["plan"]), encoding="utf-8") as f:
+            s.assertNotIn(s.d, f.read())
 
     def test_bad_plan_ids(s):
         for i in ("../../x", "", "zz", "0" * 12):

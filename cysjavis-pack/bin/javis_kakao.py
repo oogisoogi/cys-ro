@@ -56,6 +56,8 @@ PLAN_TTL = 600                 # plan 뒤 이만큼 안에 답을 받아야 보�
 JOB_KEEP = 3600                # 일감 파일을 두는 시간(초)
 COPY_KEEP = 86400              # 올라간 것을 못 본 사본을 두는 시간(초) — 아직 올라가는 중일 수 있어 바로 지우지 않는다
 MAX_LEDGER_LINES = 1000
+SHOW = 1000                    # 물을 때 글을 이만큼까지 다 보여 드린다(글자)
+START_WAIT = 30                # 보내는 프로세스가 뜨기를 기다리는 초 — 넘으면 안 뜬 것으로 닫는다
 UPLOAD_MAX = 180               # 마지막 누름 뒤 지켜보는 초
 WAIT_MIN = 10                  # 사용자가 카톡이나 키보드를 쓰시는 동안 기다리는 분
 OPEN_IDLE = 20                 # 방 창을 새로 열기 앞에 손이 쉬어야 하는 초(줄 메뉴가 글자를 가져간다)
@@ -1222,9 +1224,10 @@ PRESSED = {"yes": False, "wrote": False}   # 이번 것을 눌렀나 · 이번�
 
 
 def seen_times(rows, msg):
-    """그 줄들에서 우리 글이 몇 번 보이나(카톡은 500자 넘는 글을 앞 499자로 잘라 보인다)."""
+    """그 줄들에서 우리가 보낸 이 글이 몇 번 보이나(카톡은 500자 넘는 글을 앞 499자로 잘라 보인다). 남이 보낸 줄과
+    어느 쪽인지 못 읽은 줄은 세지 않는다 → 못 보면 모름이 된다."""
     want = squeeze(msg[:499] if len(msg) > 500 else msg)
-    return sum(any(want in squeeze(t) for t in walk_text(x)) for x in rows)
+    return sum(any(want in squeeze(t) and side(x, t) == "나" for t in walk_text(x)) for x in rows)
 
 
 def sunk(t):
@@ -1520,7 +1523,7 @@ def send_file(r, x):
         except (Exception, Cut):
             left = " sheet_left"
         if opened:
-            raise Unknown("열기를 누른 뒤 확인 시트를 못 봄")
+            raise Unknown("열기를 누른 뒤 확인 시트를 못 봄 sheet_left")      # 늦게 뜰 수도 있어 늘 봐 달라고 말한다
         if isinstance(e, (Stop, Cut)):
             raise type(e)(str(e) + left)
         raise Stop("error %s%s" % (type(e).__name__, left))
@@ -1537,7 +1540,7 @@ def send_file(r, x):
 CUT = {"cut": False}
 
 
-def run(rooms, tell=lambda: None, wait_min=WAIT_MIN):
+def run(rooms, tell=lambda: None, wait_min=WAIT_MIN, halted=lambda: False):
     """[(방 이름, [Item…])] 을 차례대로 모두 보낸 다음, 올라갔는지는 끝에 한꺼번에 본다. Item 들의 state 를 채운다.
     하나가 안 눌리면 그 방의 뒤 것은 안 보낸다 · 다른 방은 이어 간다."""
     app, opened, win, looked, note = None, {}, {}, set(), ""
@@ -1598,6 +1601,8 @@ def run(rooms, tell=lambda: None, wait_min=WAIT_MIN):
             while j < len(its):
                 x = hot = its[j]
                 try:
+                    if halted():
+                        raise Cut("cut")
                     if name not in win:
                         app = app or Kakao()
                         if name not in app.titles() and hands() < OPEN_IDLE:
@@ -1755,7 +1760,7 @@ def sweep_jobs():
     except OSError:
         return
     for n in names:
-        if re.fullmatch(r"job-[0-9a-f]{12}\.(json|claim)", n):
+        if re.fullmatch(r"job-[0-9a-f]{12}\.(json|lock|alive|stop)", n):
             try:
                 if wall() - os.path.getmtime(_p(n)) > JOB_KEEP:
                     os.unlink(_p(n))
@@ -1825,6 +1830,7 @@ WHY = (
     ("person_typing", "키보드나 마우스를 쓰고 계셔서 보내지 않았습니다."),
     ("upload_in_progress", "그 방에 먼저 올라가는 것이 있어 보내지 않았습니다."),
     ("content_changed", "허락하신 뒤에 내용이 바뀌어 보내지 않았습니다."),
+    ("kakao_changed", "여쭌 뒤에 카카오톡이나 도구가 새 판으로 바뀌어 보내지 않았습니다. 다시 여쭙겠습니다."),
     ("copy_failed", "파일을 읽거나 베끼지 못했습니다. 파일이 그 자리에 있는지, 디스크에 빈 곳이 있는지 봐 주세요."),
     ("wrong_room", "다른 이름의 방이 열려 보내지 않았습니다."),
     ("other_work", "다른 카카오톡 작업이 아직 안 끝나 보내지 않았습니다."),
@@ -1889,7 +1895,7 @@ def result_say(job):
     if rc == 5 and st == {"NOT_SENT"} and all_[0]["why"].startswith(WAITS):
         rc = 3
     if any("sheet_left" in x["why"] for x in all_):
-        parts.append("카카오톡에 「열기」 창이 남아 있으면 「취소」 를 눌러 주세요.")
+        parts.append("카카오톡의 그 방에 「열기」 나 「전송」 을 묻는 창이 남아 있으면 「취소」 를 눌러 주세요.")
     return " ".join(parts), rc == 0, rc, [{"room": i, "kind": x["kind"], "state": x["state"], "why": x["why"]}
                                           for i, r in enumerate(job["rooms"], 1) for x in r["items"]]
 
@@ -1967,10 +1973,12 @@ def fill_item(x):
         x["size"], x["sha"] = os.path.getsize(p), _hash(p)
         if x["kind"] == "text":
             with open(p, "rb") as f:
-                t = f.read().decode("utf-8")
+                raw = f.read()
+            t = raw.decode("utf-8")
             if not t.strip():
                 return "보낼 글이 비어 있습니다."
-            x["head"] = t.strip().splitlines()[0][:40]
+            x["size"], x["sha"] = len(raw), hashlib.sha256(raw).hexdigest()      # 보여 드리는 글과 지문이 같은 것에서 나오게
+            x["text"] = t.strip()
             return None
     except UnicodeDecodeError:
         return "글 파일을 읽지 못했습니다(UTF-8 이 아닙니다)."
@@ -2020,15 +2028,15 @@ def cmd_plan(a):
     for r in rooms:
         r["me"] = r["me"] or k.me == [r["name"]]
     lack = {need_way(x["kind"]) for r in rooms if not r["me"] for x in r["items"]} - proven(version)
-    job = {"id": secrets.token_hex(6), "at": wall(), "state": "planned", "rooms": rooms, "trial": sorted(lack), "kakao": version}
-    write_json(job_path(job["id"]), job)
+    job = {"id": secrets.token_hex(6), "at": wall(), "state": "planned", "rooms": rooms, "trial": sorted(lack), "kakao": version, "tool": tool_sha()}
     ledger(event="plan", plan=job["id"], rooms=len(rooms), items=sum(len(r["items"]) for r in rooms), trial=len(lack))
     lines = []
     for r in rooms:
         w = []
         for x in r["items"]:
-            w.append("글(「%s%s」)" % (x["head"], "…" if x["size"] > len(x["head"].encode()) + 1 else "") if x["kind"] == "text"
-                     else "%s(%s)" % (call_item(x), human(x["size"])))
+            t = x.pop("text", "")
+            w.append("%s(%s)" % (call_item(x), human(x["size"])) if x["kind"] != "text" else "글 「%s」" % t if len(t) <= SHOW
+                     else "글 「%s …」(모두 %d자 가운데 앞 %d자)" % (t[:SHOW], len(t), SHOW))
         lines.append("%s에 %s" % (call_room(r), ", ".join(w)))
     say = " 그리고 ".join(lines) + "을(를) 보냅니다."
     if lack:
@@ -2036,12 +2044,13 @@ def cmd_plan(a):
                ", ".join(t for w, t in (("text", "글"), ("image", "작은 그림"), ("file", "작은 파일")) if w in lack)
     if any(x["kind"] != "text" for r in rooms for x in r["items"]) or "file" in lack:
         say += " 파일을 고르는 동안 카카오톡의 「열기」 창이 몇 초 보입니다."
+    write_json(job_path(job["id"]), job)
     return out({"ok": True, "plan": job["id"], "say": say + " 보낼까요?"})
 
 
 def load_job(a):
-    p = job_path(a.plan)
-    return read_json(p) if p else None
+    job = Job(a.plan)
+    return job if job.data else None
 
 
 def no_plan():
@@ -2063,90 +2072,147 @@ def cmd_send(a):
     if not ans.strip():
         return fail("empty_answer", 2, "보내기 전에 사용자께 먼저 여쭤 주세요.")
     if a.meaning != "yes":
-        ledger(event="declined", plan=job["id"], meaning=a.meaning)
+        ledger(event="declined", plan=job.data["id"], meaning=a.meaning)
         return fail("not_yes", 5, "알겠습니다. 보내지 않겠습니다.")
-    if not 0 <= wall() - job["at"] < PLAN_TTL:
-        return fail("plan_expired", 5, "여쭌 지 10분이 지나 보내지 않았습니다. 다시 여쭙겠습니다.")
-    try:      # 한 plan 은 한 번만
-        os.close(os.open(job_path(job["id"]).replace(".json", ".claim"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-    except FileExistsError:
+    d = job.data
+    if d["state"] == "planned":
+        if not 0 <= wall() - d["at"] < PLAN_TTL:
+            return fail("plan_expired", 5, "여쭌 지 10분이 지나 보내지 않았습니다. 다시 여쭙겠습니다.")
+        for r in d["rooms"]:
+            for x in r["items"]:
+                try:
+                    if _hash(x["path"]) != x["sha"]:
+                        return fail("content_changed")
+                except OSError:
+                    return fail("copy_failed")
+    # 한 plan 은 한 번만: planned 일 때만 sending 이 된다(그사이 cancel 이 왔으면 cancelled 라 안 됨)
+    if not job.move(lambda d: d["state"] == "planned", lambda d: d.update(state="sending", sent_at=wall())):
+        if (job.data or {}).get("state") == "cancelled":
+            return fail("cancelled", 5, "그만두라고 하셔서 보내지 않았습니다.")
         return fail("already_used", 5, "이 허락으로는 이미 한 번 보냈습니다. 또 보내시려면 다시 여쭙겠습니다.")
-    for r in job["rooms"]:
-        for x in r["items"]:
+    ledger(event="send", plan=d["id"], answer_sha256=hashlib.sha256(ans.encode("utf-8")).hexdigest())
+    subprocess.Popen([sys.executable, "-I", "-B", os.path.abspath(__file__), "_work", "--plan", d["id"]], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, **NOWIN)
+    return wait_result(job, a.wait)
+
+
+class Job:
+    """일감 파일 하나. 상태는 잠금 안에서만 바뀐다: planned → sending → done · planned → cancelled.
+    보내는 프로세스는 사는 동안 .alive 를 쥔다 → 살아 있는지를 프로세스 목록이 아니라 이 잠금으로 안다."""
+
+    def __init__(s, pid_):
+        s.path = job_path(pid_)
+        s.data = read_json(s.path) if s.path else None
+
+    def side(s, ext):
+        return s.path[:-5] + ext
+
+    def hold(s, ext, secs):
+        import fcntl
+        f = open(s.side(ext), "a")
+        end = time.monotonic() + secs
+        while True:
             try:
-                if _hash(x["path"]) != x["sha"]:
-                    return fail("content_changed")
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return f
             except OSError:
-                return fail("copy_failed")
-    job.update(state="sending", beat=wall())
-    write_json(job_path(job["id"]), job)
-    ledger(event="send", plan=job["id"], answer_sha256=hashlib.sha256(ans.encode("utf-8")).hexdigest())
-    p = subprocess.Popen([sys.executable, "-I", "-B", os.path.abspath(__file__), "_work", "--plan", job["id"]], stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, **NOWIN)
-    return wait_result(job["id"], a.wait, p)
+                if time.monotonic() >= end:
+                    f.close()
+                    return None
+                time.sleep(.02)
+
+    def move(s, ok, change):
+        """지금 상태가 ok(일감) 이면 change(일감) 을 하고 적는다. 적었으면 True. 어느 쪽이든 s.data = 지금 것."""
+        f = s.hold(".lock", 20)
+        if f is None:
+            raise OSError("일감 잠금을 못 잡음")
+        with f:
+            s.data = read_json(s.path)
+            if not s.data or not ok(s.data):
+                return False
+            change(s.data)
+            write_json(s.path, s.data)
+            return True
+
+    def working(s):
+        """보내는 프로세스가 살아 있나."""
+        f = s.hold(".alive", 0)
+        if f is None:
+            return True
+        f.close()
+        return False
+
+    def ask_stop(s):
+        with open(s.side(".stop"), "w"):
+            pass
+
+    def stop_asked(s):
+        return os.path.exists(s.side(".stop"))
+
+    def bury(s):
+        """보내던 프로세스가 결과를 못 적고 죽었거나 끝내 안 떴으면 닫는다: 손댄 것은 모름 · 안 댄 것은 안 나감.
+        닫힌 일감은 뒤늦게 뜬 프로세스가 시작하지 못한다."""
+        def dead(d):
+            return d["state"] == "sending" and not s.working() and (d.get("owner") or wall() - d["sent_at"] > START_WAIT)
+
+        def close(d):
+            for r in d["rooms"]:
+                for x in r["items"]:
+                    if x.get("state", "WAIT") == "WAIT":
+                        x["state"], x["why"] = ("UNKNOWN", "도중에 끊김") if x.get("touched") else ("NOT_SENT", "cut")
+                    x.setdefault("why", "")
+            finish_job(d)
+        return s.move(dead, close)
 
 
-def worker_pid(job):
-    """그 일감을 보내는 중인 프로세스의 번호 · 없으면 None."""
-    pid = job.get("pid")
-    return pid if pid and ("_work --plan %s" % job["id"]) in _sh("/bin/ps", "-o", "args=", "-p", str(pid)) else None
+def finish_job(d, **more):
+    """끝난 일감 — 결과를 말하는 데 필요 없는 것(파일 경로 · 지문)은 지운다."""
+    d.update(more, state="done")
+    for r in d["rooms"]:
+        for x in r["items"]:
+            x.pop("path", None)
+            x.pop("sha", None)
 
 
-def wait_result(pid_, secs, proc=None):
+def wait_result(job, secs):
     end = clock() + max(0, min(secs, 540))
     while True:
-        job = read_json(job_path(pid_))
-        if not job:
+        job.data = read_json(job.path)
+        d = job.data
+        if not d:
             return no_plan()
-        if job["state"] == "sending":
-            gone = proc.poll() is not None if proc else not worker_pid(job) and wall() - job.get("beat", 0) > 10
-            if gone:
-                job = read_json(job_path(pid_)) or job
-                if job["state"] == "sending":      # 결과를 못 적고 죽음 → 손댄 것은 모름
-                    job = bury(job)
-        if job["state"] == "done":
-            say, ok, rc, items = result_say(job)
-            return out({"ok": ok, "state": "done", "plan": pid_, "say": say, "items": items, "secs": job.get("secs")}, rc)
-        if job["state"] != "sending":
+        if d["state"] == "sending" and not job.working():
+            job.bury()
+            d = job.data or d
+        if d["state"] == "done":
+            say, ok, rc, items = result_say(d)
+            return out({"ok": ok, "state": "done", "plan": d["id"], "say": say, "items": items, "secs": d.get("secs")}, rc)
+        if d["state"] != "sending":
             return fail("not_sent_yet", 2, "아직 보내지 않은 것입니다.")
         if clock() >= end:
-            return out({"ok": True, "state": "sending", "plan": pid_, "say": "보내는 중입니다. 끝나면 말씀드리겠습니다.", "next_action": "result"}, 3)
+            return out({"ok": True, "state": "sending", "plan": d["id"], "say": "보내는 중입니다. 끝나면 말씀드리겠습니다.", "next_action": "result"}, 3)
         sleep(.5)
 
 
-def bury(job):
-    for r in job["rooms"]:
-        for x in r["items"]:
-            if x.get("state", "WAIT") == "WAIT":
-                x["state"], x["why"] = ("UNKNOWN", "도중에 끊김") if x.get("touched") else ("NOT_SENT", "cut")
-            x.setdefault("why", "")
-    job["state"] = "done"
-    write_json(job_path(job["id"]), job)
-    return job
-
-
 def cmd_result(a):
-    return wait_result(a.plan, a.wait) if load_job(a) else no_plan()
+    job = load_job(a)
+    return wait_result(job, a.wait) if job else no_plan()
 
 
 def cmd_cancel(a):
     job = load_job(a)
     if not job:
         return no_plan()
-    pid = worker_pid(job) if job["state"] == "sending" else None
-    if pid:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
-        return wait_result(a.plan, 60)
-    if job["state"] == "planned":
-        try:
-            os.close(os.open(job_path(job["id"]).replace(".json", ".claim"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-        except FileExistsError:
-            pass
+    if job.move(lambda d: d["state"] == "planned", lambda d: d.update(state="cancelled")) or (job.data or {}).get("state") == "cancelled":
         return out({"ok": True, "state": "cancelled", "say": "알겠습니다. 보내지 않겠습니다."})
-    return wait_result(a.plan, 0)
+    if job.data and job.data["state"] == "sending":
+        job.ask_stop()          # 신호가 안 먹는 때(시험을 마무리하는 동안)에도 다음 것을 누르기 앞에 본다
+        if job.data.get("owner") and job.working():
+            try:
+                os.kill(job.data["owner"], signal.SIGTERM)
+            except OSError:
+                pass
+    return wait_result(job, 60)
 
 
 def tiny_png(path):
@@ -2175,64 +2241,83 @@ def trial_items(ways, d):
 
 
 def cmd_work(a):
-    """(안쪽) 뒤에서 보내고 결과를 일감 파일에 적는다."""
+    """(안쪽) 뒤에서 보내고 결과를 일감 파일에 적는다. 일감마다 꼭 한 프로세스만 맡는다."""
     job = load_job(a)
-    if not job or job["state"] != "sending":
+    alive = job.hold(".alive", 5) if job else None
+    if alive is None:
         return 2
     for z in _signals():
         signal.signal(z, on_signal)
-    t0, rooms, trial_dir = clock(), [], None
+    me = os.getpid()
+    with alive:
+        if not job.move(lambda d: d["state"] == "sending" and not d.get("owner"), lambda d: d.update(owner=me)):
+            return 2
+        return _work(job, me)
 
-    def tell(**more):
-        for (_, its), r in zip(rooms, job["rooms"]):
+
+def _work(job, me):
+    d, t0, trial_dir = job.data, clock(), None
+    rooms = [(r["name"], [Item(x["kind"], x["path"], x["sha"], x["size"]) for x in r["items"]]) for r in d["rooms"]]
+    flat = [x for _, its in rooms for x in its]
+
+    def put(d, done=False):
+        for (_, its), r in zip(rooms, d["rooms"]):
             for x, y in zip(its, r["items"]):
                 y.update(state=x.state, why=x.why, touched=x.touched)
-        job.update(more, pid=os.getpid(), beat=wall())
-        write_json(job_path(job["id"]), job)
+        if done:
+            finish_job(d, secs=round(clock() - t0, 1))
+
+    def tell(done=False):
+        if not job.move(lambda d: d["state"] == "sending" and d.get("owner") == me, lambda d: put(d, done)):
+            raise Cut("cut")      # 이 일감이 내 것이 아니게 됨 → 더 누르지 않는다
 
     def none(why):
-        for _, its in rooms:
-            for x in its:
-                if x.state == "WAIT":
-                    x.state, x.why = "NOT_SENT", why
+        for x in flat:
+            if x.state == "WAIT":
+                x.state, x.why = "NOT_SENT", why
     try:
-        rooms += [(r["name"], [Item(x["kind"], x["path"], x["sha"], x["size"]) for x in r["items"]]) for r in job["rooms"]]
-        tell()
         lock = grab_lock(LOCK_WAIT)
         if lock is None:
             none("other_work")
         else:
             with lock:
                 sweep_copies()
-                if job["trial"]:
-                    trial_dir = _p("trial-%s" % job["id"])
+                k = Kakao()
+                lack = {need_way(x["kind"]) for r in d["rooms"] if not r["me"] for x in r["items"]} - proven(d["kakao"])
+                if kakao_version(k.pid) != d["kakao"] or tool_sha() != d["tool"] or not lack <= set(d["trial"]):
+                    none("kakao_changed")      # 물을 때 말한 시험과 지금 필요한 시험이 다르다
+                elif d["trial"]:
+                    trial_dir = _p("trial-%s" % d["id"])
                     os.makedirs(trial_dir, mode=0o700)
-                    its = trial_items(job["trial"], trial_dir)
-                    run([(Kakao().my_name(), its)])
+                    its = trial_items(d["trial"], trial_dir)
+                    run([(k.my_name(), its)], halted=job.stop_asked)
                     if all(x.state == "OK" for x in its):
-                        prove(job["kakao"], [x.kind for x in its])
-                        for z in _signals():
-                            signal.signal(z, on_signal)
+                        prove(d["kakao"], [x.kind for x in its])
                     else:
                         bad = next(x for x in its if x.state != "OK")
                         none(bad.why if bad.state == "NOT_SENT" and bad.why.startswith(WAITS + SLOW + ("cut",)) else "trial_failed")
-                if all(x.state == "WAIT" for _, its in rooms for x in its):
-                    run(rooms, tell)
-                    if len(rooms) == 1 and job["rooms"][0]["me"] and all(x.state == "OK" for x in rooms[0][1]):
-                        prove(job["kakao"], {need_way(x.kind) for x in rooms[0][1] if x.kind != "video"})
+                    for z in _signals():
+                        signal.signal(z, on_signal)
+                if job.stop_asked():
+                    none("cut")
+                if all(x.state == "WAIT" for x in flat):
+                    run(rooms, tell, halted=job.stop_asked)
+                    if len(rooms) == 1 and d["rooms"][0]["me"] and all(x.state == "OK" for x in flat):
+                        prove(d["kakao"], {need_way(x.kind) for x in flat if x.kind != "video"})
     except Stop as e:
         none(str(e))
     except (Exception, Cut) as e:
-        for _, its in rooms:
-            for x in its:
-                if x.state == "WAIT":
-                    x.state, x.why = ("UNKNOWN", "도중에 끊김") if x.touched else ("NOT_SENT", "cut" if isinstance(e, Cut) else "error")
+        for x in flat:
+            if x.state == "WAIT":
+                x.state, x.why = ("UNKNOWN", "도중에 끊김") if x.touched else ("NOT_SENT", "cut" if isinstance(e, Cut) else "error")
     finally:
         if trial_dir:
             shutil.rmtree(trial_dir, ignore_errors=True)
-    states = [x.state for _, its in rooms for x in its]
-    tell(state="done", secs=round(clock() - t0, 1))
-    ledger(event="done", plan=job["id"], secs=round(clock() - t0, 1), trial=len(job["trial"]), **{s: states.count(s) for s in sorted(set(states))})
+    for z in _signals():
+        signal.signal(z, signal.SIG_IGN)
+    tell(done=True)
+    states = [x.state for x in flat]
+    ledger(event="done", plan=d["id"], secs=round(clock() - t0, 1), trial=len(d["trial"]), **{s: states.count(s) for s in sorted(set(states))})
     return 0
 
 

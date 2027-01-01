@@ -6456,7 +6456,7 @@ pub(crate) fn ancestor_chain_to_root(
 
 /// 순수: 사슬의 한 명령이 에이전트 실행인가 — 등록 전용 엄격 매처에, 설치된 **버전 파일을 곧바로 띄운 꼴**
 /// (`…/claude/versions/2.1.282 …` · basename 이 번호라 이름으로는 안 맞음)을 더한다(1.1.33 · rv-c1133a 막음 2). 첫 낱말(실행한 것)만 본다 —
-/// 그 길을 인자로 받은 명령은 에이전트가 아니다. 한계: 길에 빈칸이 있으면(`/Users/claude kim/…`) 첫 낱말로 못 가른다 = 종전과 같음.
+/// 그 길을 인자로 받은 명령은 에이전트가 아니다. 한계: 길에 빈칸이 있으면(`/Users/x/claude kim/…`) 첫 낱말로 못 가른다 = 종전과 같음.
 /// 등록·사망감지의 매처는 바꾸지 않는다(이 사슬 판정에만 쓴다).
 fn chain_cmd_is_agent(cmdline: &str, agent_bin: &str) -> bool {
     cmdline_matches_agent_exec(cmdline, agent_bin)
@@ -6470,7 +6470,7 @@ fn chain_cmd_is_agent(cmdline: &str, agent_bin: &str) -> bool {
 
 /// 순수: claude 가 뒤편에서 스스로 띄운 프로세스인가(`claude daemon run` · `claude bg-pty-host` · `claude bg-spare`). 실행한 낱말 **바로 뒤**의
 /// 낱말만, 첫 `-` 인자 앞까지만 본다 — 보조에게 준 글(`claude -p "… daemon run …"`)에 그 낱말이 들었다고 본 대화로 치지 않는다.
-/// 길에 빈칸이 있으면(`/Users/claude kim/…/claude daemon run`) 앞 토막도 claude 로 보이므로 첫 하나에서 멈추지 않는다.
+/// 길에 빈칸이 있으면(`/Users/x/claude kim/…/claude daemon run`) 앞 토막도 claude 로 보이므로 첫 하나에서 멈추지 않는다.
 fn chain_cmd_is_agent_backstage(cmdline: &str, agent_bin: &str) -> bool {
     let toks: Vec<&str> = cmdline.split_whitespace().take_while(|t| !t.starts_with('-')).collect();
     (0..toks.len()).any(|i| {
@@ -42399,7 +42399,7 @@ mod r3_1_lineage_tests {
             format!("{app} daemon run --origin transient"),
             "/Users/x/.local/share/claude/versions/2.1.282 daemon run".to_string(),
             "node /opt/lib/node_modules/@anthropic-ai/claude-code/cli.js daemon run".to_string(),
-            "/Users/claude kim/.local/bin/claude daemon run --origin transient".to_string(),
+            "/Users/x/claude kim/.local/bin/claude daemon run --origin transient".to_string(),
             r"C:\Users\x\.local\bin\claude.exe bg-spare --bg-spare x".to_string(),
         ] {
             assert_eq!(depth(&c), None, "{c}");

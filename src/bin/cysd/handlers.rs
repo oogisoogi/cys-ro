@@ -29580,7 +29580,7 @@ mod tests {
         let s = daemon.get_surface(sid).unwrap();
         usage_report(&daemon, sid, json!({"session_file": r3_1_path(R3_A), "ctx_pct": 35}), Some(994_368));
         crate::usage::clear_lineage_seam::set(Some(Some(2)));
-        let c = os_abs(&format!("/Users/claude kim/.claude/projects/-p/{R3_C}.jsonl"));
+        let c = os_abs(&format!("/Users/x/claude kim/.claude/projects/-p/{R3_C}.jsonl"));
         usage_register_src(&daemon, sid, &c, Some("clear"), Some(994_368));
         assert_eq!(*s.registered_transcript.lock().unwrap(), Some(c));
     }

@@ -17,7 +17,8 @@ import types
 
 SELF = os.path.dirname(os.path.abspath(__file__))
 GATE = os.path.join(os.path.dirname(os.path.dirname(SELF)), "hooks", "role-capability-gate.sh")
-HOME = "C:\\Users\\kim"
+HOME = "C:\\Users\\x"
+HOME_SLASH = HOME.replace("\\", "/")
 DIRS = {HOME, HOME + "\\work", HOME + "\\work\\app", HOME + "\\.cys", HOME + "\\.claude", HOME + "\\.cache"}
 
 
@@ -55,22 +56,22 @@ ROWS = [
     # 셋은 1.1.32 와 같은 헛막힘(방금 만든 폴더를 못 알아봄) — 알려진 한계로 둔다. 모두 && 로 이으면 지나간다
     ("mkdir_and", True, "mkdir -p ~/work/x && cd ~/work/x\nrm -rf *"),
     ("mkdir_semi", True, "mkdir -p work/x/y; cd work/x/y; rm -rf *"),
-    ("mkdir_drive", True, "mkdir -p C:/Users/kim/work/x && cd 'C:\\Users\\kim\\work\\x'\nrm -rf *"),
+    ("mkdir_drive", True, "mkdir -p C:/Users/x/work/x && cd 'C:\\Users\\x\\work\\x'\nrm -rf *"),
     ("mkdir_all_and", False, "mkdir -p ~/work/x && cd ~/work/x && rm -rf *"),
     ("one_folder", False, "rm -rf ~/work/app"),
     ("home", True, "rm -rf ~"),
-    ("home_slash", True, "rm -rf C:/Users/kim"),
-    ("home_back", True, "rm -rf 'C:\\Users\\kim'"),
-    ("home_msys", True, "rm -rf /c/Users/kim/*"),
-    ("memory_slash", True, "rm -rf C:/Users/kim/.claude"),
-    ("memory_back", True, "rm -rf 'C:\\Users\\kim\\.cys'"),
+    ("home_slash", True, "rm -rf C:/Users/x"),
+    ("home_back", True, "rm -rf 'C:\\Users\\x'"),
+    ("home_msys", True, "rm -rf /c/Users/x/*"),
+    ("memory_slash", True, "rm -rf C:/Users/x/.claude"),
+    ("memory_back", True, "rm -rf 'C:\\Users\\x\\.cys'"),
     ("above_back", True, "rm -rf 'C:\\Users'"),
-    ("cd_home_slash", True, "cd C:/Users/kim && rm -rf *"),
-    ("cd_home_back", True, "cd 'C:\\Users\\kim' && rm -rf *"),
+    ("cd_home_slash", True, "cd %s && rm -rf *" % HOME_SLASH),
+    ("cd_home_back", True, "cd 'C:\\Users\\x' && rm -rf *"),
     ("cd_missing", True, "cd work/x; rm -rf *"),
     ("cd_missing_back", True, "cd 'work\\x'; rm -rf *"),
     ("mkdir_other", True, "mkdir -p ~/work/x; cd ~/work/y; rm -rf *"),
-    ("mkdir_then_home", True, "mkdir -p ~/work/x && cd ~/work/x && cd C:/Users/kim && rm -rf *"),
+    ("mkdir_then_home", True, "mkdir -p ~/work/x && cd ~/work/x && cd %s && rm -rf *" % HOME_SLASH),
     ("mkdir_up_slash", True, "mkdir -p ~/work/x; cd ~/work/x/../..; rm -rf *"),
     ("mkdir_up_back", True, "mkdir -p work/x; cd 'work\\x\\..\\..'; rm -rf *"),
     ("mkdir_failed", True, "mkdir work/x || rm -rf *"),

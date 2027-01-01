@@ -1311,7 +1311,8 @@ const ANSWER_MARKS: [char; 3] = ['⏺', '●', '⎿'];
 ///   ⓐ 서명 갈래가 [`SENT_ECHO_KINDS`] 안이고 커서가 종료 선택지 위가 아니다.
 ///   ⓑ 맨 아래에 **닫힌 빈 입력 상자**가 있다: 마지막 마커 행이 비었고, 바로 위가 윗선(이름표 윗선 포함), 바로 아래가 아랫선이다.
 ///      확인 창은 입력 상자 자리에 그려지므로 둘은 함께 있지 않다. 서명은 모두 그 상자보다 위다.
-///   ⓒ 서명을 만든 마커 행마다, 글이 그 행에 있고(다음 줄로 접힌 선택지가 아님) 그 아래 첫 본문 행이 답이다([`answered_below`]). 답이
+///   ⓒ 서명을 만든 마커 행마다, **바로 윗줄이 빈 줄이거나 화면 머리**이고(claude 는 보낸 말을 빈 줄로 띄워 그린다 · 창의 커서 줄 위에는
+///      물음 줄이나 다른 선택지가 붙는다 · K0-2) 글이 그 행에 있고(다음 줄로 접힌 선택지가 아님) 그 아래 첫 본문 행이 답이다([`answered_below`]). 답이
 ///      없는 행은 그리는 중인 창과 가를 수 없다. 서명은 그 행부터 다음 마커 행까지를 놓고 본다 — 한 행만 보면 접힌 라벨을 놓친다.
 /// 재주입 판([`modal_left_behind`])보다 엄하다 — 부트의 미탐은 「확인 창에 지시를 붙여 넣음」 이라서다.
 pub fn modal_is_sent_message_echo(sig: &ModalSignature, screen: &str, marker: &str) -> bool {
@@ -1337,7 +1338,8 @@ pub fn modal_is_sent_message_echo(sig: &ModalSignature, screen: &str, marker: &s
     top && (0..li).filter(|k| led(lines[*k])).all(|k| {
         let end = (k + 1..li).find(|j| led(lines[*j])).unwrap_or(li);
         modal_signature_with_marker(&lines[k..end].join("\n"), Some(marker)).is_none()
-            || lines[k].strip_prefix(marker).is_some_and(|said| !said.trim().is_empty() && answered_below(said, &lines[k + 1..end]))
+            || ((k == 0 || lines[k - 1].trim().is_empty())
+                && lines[k].strip_prefix(marker).is_some_and(|said| !said.trim().is_empty() && answered_below(said, &lines[k + 1..end])))
     })
 }
 
@@ -3881,7 +3883,7 @@ mod tests {
             for answer in ["⏺ 네, 다 했습니다.", "● 네, 다 했습니다.", "  ⎿  Interrupted · What should Claude do instead?"] {
                 for top in [&rule, &label] {
                     let screen = n25_screen(said, answer, top);
-                    for s in [screen.clone(), crlf(&screen), screen.replace("❯ \n", "❯\u{a0}\n")] {
+                    for s in [format!("✻ Baked for 2s\n\n{screen}"), screen.clone(), crlf(&screen), screen.replace("❯ \n", "❯\u{a0}\n")] {
                         // 전제: 서명 자체는 선다(이 검체가 재는 것은 그 뒤의 「지나간 말」 판정이다).
                         assert!(modal_signature(&s).is_some(), "전제 붕괴: 서명이 없다\n{s}");
                         for g in [&gates[..], &[][..]] {
@@ -3937,6 +3939,9 @@ mod tests {
             ("선택지 둘 + 끊김 줄".into(), format!("❯ 1. Yes\n  2. No\n  ⎿  Interrupted\n{rule}\n❯ \n{below}")),
             ("선택지 둘 + 옛 답".into(), format!("❯ 1. Yes\n  2. No\n\n⏺ 네.\n\n{rule}\n❯ \n{below}")),
             ("번호 항목에 바로 붙은 결과 줄".into(), format!("❯ 1. Dark mode\n  2. Light mode\n  ⎿  done\n{rule}\n❯ \n{below}")),
+            // ↓ K0-2: 커서 줄 바로 위에 글이 붙어 있으면 창이다(보낸 말 위는 빈 줄이거나 화면 머리).
+            ("물음 줄이 바로 위".into(), format!("Select login method:\n❯ 1. Claude account\n\n⏺ 네.\n\n{rule}\n❯ \n{below}")),
+            ("다른 선택지가 바로 위".into(), format!("  1. Claude account\n❯ 2. Console account\n\n⏺ 네.\n\n{rule}\n❯ \n{below}")),
             ("종료 선택지".into(), n25_screen("No, exit", "⏺ 네.", &rule)),
             ("번호 붙은 종료 선택지".into(), n25_screen("1. No, exit", "⏺ 네.", &rule)),
             ("코퍼스 선택지 행".into(), n25_screen("1. Yes, I accept", "⏺ 네.", &rule)),

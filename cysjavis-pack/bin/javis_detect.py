@@ -178,8 +178,8 @@ CLAUSE_BOUNDARY = ".!?;…。！？\n\r"
 # ── 어휘 ─────────────────────────────────────────────────────────────────────
 # 주어(P3-A-NEGA): 표준 정서법 `네가`·구어 `니가`·`당신이`를 추가한다.
 # ★과확장 금지: `네`·`당신` **단독**은 넣지 않는다("네 마스터 브랜치"·"당신 마스터키" 오발화).
-#   교착사(는/가/이)까지 포함한 형태만 주어로 인정한다. 단독 `너`는 구 계약 보존(맨 뒤 —
-#   정규식 대안은 앞에서부터 시도되므로 긴 형태가 먼저 매치된다).
+#   교착사(는/가/이)까지 포함한 형태만 주어로 인정한다. 단독 `너`는 구 계약 보존(따로 —
+#   subject_bare · 바로 다음 글자까지 본다).
 # 종결(term): 서술격·명령형·'로 각성/승격'·'가 되/돼/된'
 #
 # ─── M5 (2026-10-06) 선언 어휘 = corpus 단일 원본(vocab 절) + 자연어 명령·역할 부여형 ─────
@@ -208,7 +208,14 @@ CLAUSE_BOUNDARY = ".!?;…。！？\n\r"
 #   아래 내장 사본으로 동작한다 — 훅 hot path 에서 감지기가 죽는 것보다 같은 값의 내장 사본이
 #   낫고, 내장 사본 == vocab 절은 self-test 가 hard fail 로 강제한다(드리프트 = 측정 실패).
 _VOCAB_EMBEDDED = {
-    "subject": r"(?:너는|넌|너가|네가|니가|당신은|당신이|너)",
+    # ★낱말 경계(N28 · 1.1.33): 「너무」·「디자이너가」·「어머니가」 의 낱말 속 글자를 주어로 읽지 않는다.
+    #   왼쪽 = 낱말 머리(`\b`) · 한글이 아닌 글자 뒤(「ok너는」) · 붙여 쓴 앞말 뒤(「지금부터너는」「…요너는」)만.
+    #   `당신은/이` 로 끝나는 다른 낱말은 없어 종전 그대로 둔다.
+    "subject": r"(?:(?:\b|[^\W가-힣]|부터|이제|이젠|지금|오늘|앞으로|그럼|그러면|그리고|니까|안녕|자비스|클로드|[요다까줘죠야아어])(?:너는|넌|너가|네가|니가)|당신은|당신이)",
+    # 홑 「너」 는 오른쪽도 본다: 바로 다음 글자가 아래 여덟이면(너무·너머·너비·너구리·너트·너덜·너털·너울) 딴 낱말이다.
+    #   「너도」·「너를」·「너마스터야」·「너이제」 는 그대로 주어다.
+    "subject_bare": r"(?:\b|[^\W가-힣]|부터|이제|이젠|지금|오늘|앞으로|그럼|그러면|그리고|니까|안녕|자비스|클로드|[요다까줘죠야아어])너",
+    "subject_bare_next": r"[^무머비구트덜털울]",
     "master": r"(?:마스터|master)",
     "term": r"(?:다|야|이다|입니다|임|이야|여|로 *각성|로 *승격|가 *되|가 *돼|가 *된)",
     "decl_en": r"you\s+are\s+(?:the\s+|our\s+|now\s+)*master",
@@ -226,7 +233,7 @@ _VOCAB_EMBEDDED = {
         r"마스터가?\s*(?:(?:되어|돼)(?:\s*(?:줘요|줘|주세요|주십시오|주라)|라)|되(?:세요|십시오|라))\b",
         # KO-6 2인칭 주어 + 마스터 + 해/하라/맡아(단독 반말 허용 — 주어가 청자를 특정한다):
         #   네가 마스터 해 · 니가 마스터 해줘 · 너 마스터 하라
-        r"(?:너는|넌|너가|네가|니가|당신은|당신이|너)\s*(?:이제부터|지금부터|오늘부터|앞으로|이제|지금)?\s*마스터\s*(?:역할(?:을|를)?\s*|를\s*)?(?:해|하라|해라|맡아|맡아라|해\s*줘|맡아\s*줘)\b",
+        r"(?:(?:\b|[^\W가-힣]|부터|이제|이젠|지금|오늘|앞으로|그럼|그러면|그리고|니까|안녕|자비스|클로드|[요다까줘죠야아어])(?:너는|넌|너가|너네가|네가|니가|너)|당신은|당신이)\s*(?:이제부터|지금부터|오늘부터|앞으로|이제|지금)?\s*마스터\s*(?:역할(?:을|를)?\s*|를\s*)?(?:해|하라|해라|맡아|맡아라|해\s*줘|맡아\s*줘)\b",
         # EN-1 머리 명령형 act/serve as: act as master · Claude, act as the master
         r"^\s*(?:(?:please|now|ok|okay|so|then|alright|just|hey|hi|from\s+now\s+on)\b[\s,]*|[a-z가-힣]+\s*,\s*)*(?:act|serve)\s+as\s+(?:the\s+|our\s+)?master\b",
         # EN-2 머리 명령형 be: be the master · please be our master
@@ -239,7 +246,7 @@ _VOCAB_EMBEDDED = {
         r"\byou(?:'ll|’ll|\s+will|\s+shall|\s+are\s+going\s+to|\s+must|\s+should)\s+(?:take|play)\s+(?:on\s+)?the\s+master\s+role\b",
     ],
 }
-_VOCAB_KEYS_STR = ("subject", "master", "term", "decl_en")
+_VOCAB_KEYS_STR = ("subject", "subject_bare", "subject_bare_next", "master", "term", "decl_en")
 # 공통 부분집합 위반 표지(self-test 린트): look-around 4종. `\b`·`^` 는 허용(위 주석).
 _LOOKAROUND = ("(?=", "(?!", "(?<=", "(?<!")
 
@@ -289,12 +296,17 @@ def _load_vocab():
 VOCAB, VOCAB_SOURCE, VOCAB_ERR = _load_vocab()
 
 SUBJECT = VOCAB["subject"]
+SUBJECT_BARE = VOCAB["subject_bare"]
+SUBJECT_BARE_NEXT = VOCAB["subject_bare_next"]
 MASTER = VOCAB["master"]
 TERM = VOCAB["term"]
 
 # 서술형 선언 본대(종전 DECL_KO 와 같은 값) — 감지 후보 수집은 이것과 DECL_EXTRA 를 **따로**
 # 돌린다(합집합 1개로 finditer 하면 겹치는 후보가 비중첩 규칙에 먹혀 사라진다).
-_DECL_KO_CORE = re.compile(SUBJECT + r".{0,%d}" % FILLER_MAX + MASTER
+# 홑 「너」 갈래는 다음 글자 하나를 따로 보므로 filler 는 그 글자까지 합쳐 FILLER_MAX 다(폭 불변).
+_DECL_KO_CORE = re.compile(r"(?:%s.{0,%d}|%s(?:%s.{0,%d})?)" % (
+                               SUBJECT, FILLER_MAX, SUBJECT_BARE, SUBJECT_BARE_NEXT, FILLER_MAX - 1)
+                           + MASTER
                            + r".{0,%d}" % TERM_GAP_MAX + TERM, re.IGNORECASE)
 DECL_EN = re.compile(VOCAB["decl_en"], re.IGNORECASE)
 DECL_EXTRA = re.compile("|".join("(?:%s)" % p for p in VOCAB["decl_extra"]), re.IGNORECASE)
@@ -958,10 +970,11 @@ def cmd_self_test():
     if detect("너는" + "가" * (FILLER_MAX + 1) + "마스터다")["fire"]:
         fails.append("filler %d자에서 발화(창 초과 오발화)" % (FILLER_MAX + 1))
     # 감지창 — 한글 **문자** 200자 기준(G25: 바이트면 약 66자에서 잘린다)
-    pad = "가" * (WINDOW_CHARS - len("너는 마스터다"))
+    # 채움 끝은 빈칸이다 — 한글에 바로 붙은 「너는」 은 낱말 속(N28)이라 창이 아니라 경계에서 걸린다.
+    pad = "가" * (WINDOW_CHARS - len("너는 마스터다") - 1) + " "
     if not detect(pad + "너는 마스터다")["fire"]:
         fails.append("감지창 끝(문자 %d) 선언 미발화 — 바이트 슬라이스 회귀 의심" % WINDOW_CHARS)
-    if detect("가" * WINDOW_CHARS + "너는 마스터다")["fire"]:
+    if detect("가" * (WINDOW_CHARS - 1) + " 너는 마스터다")["fire"]:
         fails.append("감지창 밖 선언이 발화(창 미적용)")
     # 억제/미검출 분리(exit 1 vs 3)
     if detect("'너는 마스터다'가 무슨 뜻?")["verdict"] != "suppressed":

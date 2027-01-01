@@ -1553,8 +1553,8 @@ def h_detect_5():
     D = _detect_mod()
     need(D.WINDOW_CHARS == 200, "WINDOW_CHARS 스펙 이탈: %r≠200" % D.WINDOW_CHARS)
     decl = "너는 마스터다"
-    inside = "가" * (D.WINDOW_CHARS - len(decl)) + decl
-    outside = "가" * D.WINDOW_CHARS + decl
+    inside = "가" * (D.WINDOW_CHARS - len(decl) - 1) + " " + decl
+    outside = "가" * (D.WINDOW_CHARS - 1) + " " + decl
     need(len(inside.encode("utf-8")) > D.WINDOW_CHARS,
          "검체가 바이트 기준으로도 창 안이라 회귀를 못 잡는다(검체 무효)")
     need(D.detect(inside)["fire"], "문자 200 경계 미발화(바이트 슬라이스 회귀)")

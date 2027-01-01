@@ -51,12 +51,14 @@ pub const DECL_ROLE_MASTER: &str = "master";
 pub const DETECT_CORPUS_JSON: &str = include_str!("../cysjavis-pack/bin/tests/fixtures/detect-corpus.json");
 
 // ── 어휘 — ★M5(1.1.8 · master 결정 [master#0ac871b1] · w2 2cac92b1d1) 공용 코퍼스 `vocab` 절이 **단일 원본**이다 ─────
-// 하드코딩 0: SUBJECT·MASTER·TERM·decl_en·decl_extra 전부를 `DETECT_CORPUS_JSON`(include_str = 컴파일 타임 고정)의 vocab 절에서
+// 하드코딩 0: SUBJECT(·_BARE·_BARE_NEXT)·MASTER·TERM·decl_en·decl_extra 전부를 `DETECT_CORPUS_JSON`(include_str = 컴파일 타임 고정)의 vocab 절에서
 // 읽는다. python `javis_detect.py` 도 같은 절을 읽는다(그쪽은 fixture 부재 시 내장 사본 폴백 · 여기는 컴파일에 박혀 부재가 없다).
 // vocab 패턴 = python re 와 Rust regex 의 공통 부분집합(look-around 0 · decl_extra 공백은 `\s` 만 — 아래 [`py_space`] 치환).
 // 형식 위반은 시험(`m5_vocab_*`)이 잡는다 — 그래서 런타임 `expect` 는 도달 불가 경로다.
 struct Vocab {
     subject: String,
+    subject_bare: String,
+    subject_bare_next: String,
     master: String,
     term: String,
     decl_en: String,
@@ -71,6 +73,8 @@ fn vocab() -> &'static Vocab {
         let s = |k: &str| v[k].as_str().unwrap_or_else(|| panic!("vocab.{k} 부재")).to_string();
         Vocab {
             subject: s("subject"),
+            subject_bare: s("subject_bare"),
+            subject_bare_next: s("subject_bare_next"),
             master: s("master"),
             term: s("term"),
             decl_en: s("decl_en"),
@@ -297,8 +301,10 @@ fn decl_ko() -> &'static Regex {
     R.get_or_init(|| {
         let v = vocab();
         Regex::new(&format!(
-            "(?i){}.{{0,{FILLER_MAX}}}{}.{{0,{TERM_GAP_MAX}}}{}",
-            v.subject, v.master, v.term
+            // ★낱말 경계(N28 · 1.1.33): 홑 「너」 갈래는 다음 글자 하나를 따로 본다(「너무」·「너비」 = 딴 낱말) —
+            //   그 글자까지 합쳐 filler 는 그대로 FILLER_MAX 다. python `_DECL_KO_CORE` 와 같은 합성.
+            "(?i)(?:{}.{{0,{FILLER_MAX}}}|{}(?:{}.{{0,{}}})?){}.{{0,{TERM_GAP_MAX}}}{}",
+            v.subject, v.subject_bare, v.subject_bare_next, FILLER_MAX - 1, v.master, v.term
         ))
         .expect("DECL_KO 컴파일 실패")
     })
@@ -741,9 +747,9 @@ mod tests {
         let fire = c["fire"].as_array().expect("fire 배열 부재");
         let skip = c["skip"].as_array().expect("skip 배열 부재");
         // 규모 핀 — python self-test 가 출력하는 수와 같아야 한다(코퍼스가 조용히 줄면 잡힌다).
-        // ★M5(1.1.8 · w2 2cac92b1d1): 명령형·역할 부여 꼴 + 금지 꼬리 사례 편입 → 83/91.
-        assert_eq!(fire.len(), 83, "FIRE 코퍼스 규모가 바뀌었다");
-        assert_eq!(skip.len(), 91, "SKIP 코퍼스 규모가 바뀌었다");
+        // ★M5(1.1.8 · w2 2cac92b1d1): 명령형·역할 부여 꼴 + 금지 꼬리 사례 편입 → 83/91. N28(1.1.33): 낱말 경계 양방향 → 97/102.
+        assert_eq!(fire.len(), 97, "FIRE 코퍼스 규모가 바뀌었다");
+        assert_eq!(skip.len(), 102, "SKIP 코퍼스 규모가 바뀌었다");
 
         let mut fails: Vec<String> = Vec::new();
         for it in fire {
@@ -786,7 +792,7 @@ mod tests {
     }
 
     /// vocab 절 sha256(serde_json 정규 직렬화) 앞 16자 — 절 변경 = 핀 갱신(w2 2cac92b1d1 기준).
-    const M5_VOCAB_SHA256_HEAD: &str = "7c305ceed028e3c3";
+    const M5_VOCAB_SHA256_HEAD: &str = "a3632333ad87c061";
 
     /// ★M5 하드코딩 0 증명 — 정규식을 지은 어휘(vocab())의 sha256 == 코퍼스 vocab 절의 sha256(같은 정규화 직렬화) ·
     /// vocab 절 자체의 sha256 핀(절이 바뀌면 python self-test 와 함께 이 핀을 고친다 = 변경이 리뷰에 보인다).
@@ -797,7 +803,7 @@ mod tests {
         let from_corpus = serde_json::to_string(&c["vocab"]).unwrap();
         let v = vocab();
         let used = serde_json::to_string(&serde_json::json!({
-            "subject": v.subject, "master": v.master, "term": v.term,
+            "subject": v.subject, "subject_bare": v.subject_bare, "subject_bare_next": v.subject_bare_next, "master": v.master, "term": v.term,
             "decl_en": v.decl_en, "decl_extra": v.decl_extra,
         }))
         .unwrap();
@@ -805,7 +811,7 @@ mod tests {
         assert_eq!(h(&used), h(&from_corpus), "정규식 어휘 ≠ 코퍼스 vocab 절(하드코딩 잔존·필드 누락)");
         assert_eq!(&h(&from_corpus)[..16], M5_VOCAB_SHA256_HEAD, "vocab 절이 바뀌었다 — python self-test 와 함께 핀 갱신");
         // 공통 부분집합 린트(python self-test 와 같은 규칙): look-around 0 · decl_extra 리터럴 공백 0.
-        for p in [&v.subject, &v.master, &v.term, &v.decl_en].into_iter().chain(v.decl_extra.iter()) {
+        for p in [&v.subject, &v.subject_bare, &v.subject_bare_next, &v.master, &v.term, &v.decl_en].into_iter().chain(v.decl_extra.iter()) {
             for la in ["(?=", "(?!", "(?<=", "(?<!"] {
                 assert!(!p.contains(la), "look-around(Rust 미지원): {p}");
             }
@@ -861,13 +867,14 @@ mod tests {
 
         // ★감지창은 한글 **문자** 200자다 — 바이트 슬라이스면 한글은 약 66자에서 잘린다(G25).
         let decl = "너는 마스터다";
-        let pad = "가".repeat(WINDOW_CHARS - decl.chars().count());
+        // 채움 끝은 빈칸이다 — 한글에 바로 붙은 「너는」 은 낱말 속(N28)이라 창이 아니라 경계에서 걸린다.
+        let pad = format!("{} ", "가".repeat(WINDOW_CHARS - decl.chars().count() - 1));
         assert!(
             detect(&format!("{pad}{decl}")).fire(),
             "감지창 끝(문자 {WINDOW_CHARS}) 선언 미발화 — 바이트 슬라이스 회귀 의심"
         );
         assert!(
-            !detect(&format!("{}{decl}", "가".repeat(WINDOW_CHARS))).fire(),
+            !detect(&format!("{} {decl}", "가".repeat(WINDOW_CHARS - 1))).fire(),
             "감지창 밖 선언이 발화(창 미적용)"
         );
     }

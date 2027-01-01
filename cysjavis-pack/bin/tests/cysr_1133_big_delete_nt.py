@@ -22,6 +22,14 @@ HOME_SLASH = HOME.replace("\\", "/")
 DIRS = {HOME, HOME + "\\work", HOME + "\\work\\app", HOME + "\\.cys", HOME + "\\.claude", HOME + "\\.cache"}
 
 
+class WinSys:
+    """훅의 `sys` 를 윈도우 것으로 보이게 — 대소문자를 접을지를 `sys.platform` 으로 정하므로(우분투에서는 안 접음) os 만 바꾸면 `/c/…` 와 `C:` 가 갈린다."""
+    platform = "win32"
+
+    def __getattr__(self, name):
+        return getattr(sys, name)
+
+
 def load():
     with open(GATE, encoding="utf-8") as f:
         body = f.read().split("<<'PYEOF'\n", 1)[1].split("\nPYEOF", 1)[0]
@@ -47,6 +55,7 @@ def load():
     path.expanduser = lambda p: HOME + p[1:] if p[:1] == "~" else p
     ns["os"] = types.SimpleNamespace(name="nt", path=path, sep="\\", getcwd=lambda: HOME,
                                      environ={"HOME": HOME, "USERPROFILE": HOME}, fspath=os.fspath)
+    ns["sys"] = WinSys()
     ns["_source"] = body
     return ns
 

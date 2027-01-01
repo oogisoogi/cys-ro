@@ -39,6 +39,7 @@ class Host(unittest.TestCase):
                     return
             except OSError:
                 time.sleep(0.1)
+        cls.tearDownClass()               # 준비가 실패하면 unittest 가 안 불러 준다 — 안 끄면 브리지가 부모 없이 남는다
         raise AssertionError("브리지가 안 뜸")
 
     @classmethod

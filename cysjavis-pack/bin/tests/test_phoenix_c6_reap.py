@@ -284,6 +284,8 @@ def main():
                 raise
             finally:
                 signal.alarm(0); signal.signal(signal.SIGALRM, prior)
+                if daemon is not None and daemon.poll() is None:  # ps 가 막힌 곳처럼 위 정리가 중간에 실패해도 제가 띄운 데몬은 남기지 않는다
+                    daemon.kill(); daemon.wait(timeout=5)
                 manifest['cleanup_errors'] = cleanup_errors
                 manifest['cleanup_elapsed_secs'] = round(time.monotonic()-cleanup_started,3)
                 save_evidence()  # Runs even if body, capture, close, wait, or residual proof failed.

@@ -7576,7 +7576,7 @@ struct CloseOperation<'a> {
 fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cause: CloseCause) -> Result<(), String> {
     let id = operation.surface.id;
     // 닫기가 결정됐으므로 만료 기록이나 큐 저장을 기다리기 전에 미확정 예약부터 끊는다.
-    operation.surface.cancel_inject_reservation_locked();
+    let drain = operation.surface.begin_queue_drain();
     // ★(0.14.31 · 리뷰 R1 · codex blocking) 만료 큐 처분은 **맵에서 빼기 전에** 한다.
     //   종전에는 제거 뒤에 묘비를 시도했고, 실패분은 분리된 Surface 안에만 남아 다음 스냅샷에서
     //   사라졌다(원장도 없고 항목도 없다 = 조용한 유실). 제거 전이면 그 사이의 persist 도 항목을
@@ -7662,6 +7662,7 @@ fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cau
     // 보존소에 먼저 선 글 다음에 활성 글을 합친다. 인계 확정분은 배달 결판에 맡긴다.
     let mut dropped = owner_dropped;
     let waiting = drain_active_except_inflight(&surface);
+    drop(drain);
     dropped.extend(take_settled_holds(daemon, &surface, role.as_deref()));
     dropped.extend(waiting);
     record_active_drain(daemon, id, role.as_deref(), &dropped, "surface_closed");
@@ -13948,6 +13949,8 @@ fn rollback_aborted_inject(
     delivered: &Delivered,
 ) {
     let Some((still_queued, disposed)) = restore_inflight_marks(s, f) else { return };
+    #[cfg(all(test))]
+    queue_47_tests::before_disk();
     // ★(triage codex 보완) 사유·계수를 **관측 사실**로 적는다 — 종전 `restored` 는 재삽입 건수를
     //   말했고(그 재삽입 자체가 결함이었다) `why` 는 출력 세대 하나로 단정했다. 지금은 세 갈래를
     //   가른다: 화면이 흘렀나 · 처분자가 가져갔나 · 그 밖(승인 대기·마감).
@@ -15022,6 +15025,9 @@ pub(crate) fn deliver_head_locked(
     let delivered = 'tx: {
         // 이 임계영역은 더 이상 큐를 **바꾸지 않는다**(인계 결판 전에는 빼지 않는다 · 리뷰 R2).
         let q = s.pending_queue.lock().unwrap();
+        if s.queue_drains.load(Ordering::Acquire) != 0 {
+            break 'tx None;
+        }
         // 락 순서 계약: pending_queue → input_gate (state.rs Surface::input_gate doc).
         let _gate = s.input_gate.lock().unwrap();
         // ★(0.14.31 · 리뷰 R2 · codex blocking) 결판 대기 중인 인계가 있으면 이번 호출은 아무것도
@@ -15364,6 +15370,8 @@ pub(crate) fn deliver_head_locked(
         });
         Some(d)
     };
+    #[cfg(all(test))]
+    queue_47_tests::after_admission(&handed);
     if let Some(e) = expired_head {
         // ★(0.14.31 · 리뷰 R1 · codex major) 이동은 **두 락을 동시에 쥔 한 임계영역**에서 끝낸다.
         //   종전(R5)에는 만료 큐에 먼저 넣고 락을 놓았다가 다시 활성 큐를 잡아 뺐다 — 그 창에
@@ -42329,3 +42337,26 @@ pub(crate) fn queue_lock_seam() {}
 pub(crate) mod queue_45_tests;
 #[cfg(test)]
 pub(crate) use queue_45_tests::queue_lock_seam;
+
+#[cfg(test)]
+pub(crate) mod queue_47_tests {
+    use std::sync::{mpsc, Arc};
+
+    type Admission = Option<Arc<crate::agent_write::Request>>;
+    thread_local! {
+        pub(crate) static AFTER_ADMISSION: std::cell::RefCell<Option<Box<dyn FnOnce(Admission)>>> = Default::default();
+        pub(crate) static BEFORE_DISK: std::cell::Cell<Option<mpsc::Sender<()>>> = Default::default();
+    }
+
+    pub(super) fn after_admission(request: &Admission) {
+        if let Some(step) = AFTER_ADMISSION.take() {
+            step(request.clone());
+        }
+    }
+
+    pub(crate) fn before_disk() {
+        if let Some(tx) = BEFORE_DISK.take() {
+            tx.send(()).unwrap();
+        }
+    }
+}

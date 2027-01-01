@@ -15518,9 +15518,11 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     reclaim = Some((cs, "exited_reclaim"));
                 }
             }
-            // 다른 좌석의 저장을 기다리다 쓰기가 확정되지 않게, 권한 확인 직후 예약만 끊는다.
+            // 권한 확인 직후 미확정 예약을 끊고 저장 대기 중 재예약도 막는다.
             // 큐 잠금은 여기서 놓고, 실제로 꺼낼 때 예약을 다시 본다.
-            surface.cancel_inject_reservation_locked();
+            let drain = surface.begin_queue_drain();
+            #[cfg(all(test))]
+            crate::governance::queue_47_tests::before_disk();
             // ★G1(W2-B): payload는 폐기 3발행처 공용 빌더 — 스키마 단일 소유.
             // (★G4 W4-C: exited_reclaim 예외 경유 시에만 cleared_by/via additive — 감사 원장에
             //  '누가 죽은 좌석의 큐를 비웠는지'가 남아 포렌식 가치 소실을 명시 행위로 기록한다.)
@@ -15529,6 +15531,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             let disk = daemon.hold_queue_disk();
             let dropped: Vec<crate::state::QueueEntry> =
                 crate::governance::drain_active_except_inflight(&surface);
+            drop(drain);
             // agy 2R #3(r3): 큐를 비웠으면 막힘 사유도 사실이 아니다 — 빈 큐는 틱이 건너뛰어(continue)
             //   영원히 안 지워지므로 여기서 지운다(queue.list 의 blocked 오보 방지).
             *surface.queue_blocked.lock().unwrap() = None;
@@ -32220,6 +32223,104 @@ mod tests {
             ready.recv().unwrap();
             dispose();
             assert_eq!(saver.join().unwrap(), (true, false), "저장이 끝나기 전에 쓰기를 막지 못했다");
+        });
+    }
+
+    /// 앞 판은 비우기가 저장을 기다리는 사이 강제 배달이 풀어 놓은 X와 뒤의 Y를 자동 배달이 다시 예약한다.
+    #[test]
+    fn cysr_1131_47_clear_blocks_readmission_after_rollback() {
+        use crate::governance::{
+            deliver_head_locked,
+            queue_45_tests::{fixture, seat},
+            queue_47_tests::{AFTER_ADMISSION, BEFORE_DISK},
+        };
+        use crate::state::{InjectHandoff, WriteReq};
+        use std::sync::mpsc;
+        use std::time::Duration;
+        const LIMIT: Duration = Duration::from_secs(10); // 교착 검출용
+
+        fixture(|d, _| {
+            let target = seat(d, "worker");
+            let s = &target.0;
+            let x = d.next_queue_entry("X".into(), Some("sender".into()), "send");
+            let y = d.next_queue_entry("Y".into(), Some("sender".into()), "send");
+            let first = x.id.clone();
+            s.pending_queue.lock().unwrap().extend([x, y]);
+
+            // 빈 요청을 거부하는 탐침으로 실제 writer를 첫 예약의 쓰기 확정 앞에 세운다.
+            let (writer, release) = mpsc::sync_channel(0);
+            s.write_tx
+                .try_send(WriteReq::SubmitAfterGap {
+                    bytes: vec![],
+                    min_gap_ms: 0,
+                    withhold: None,
+                    refuse: Some(Arc::new(move || {
+                        let _ = writer.send(());
+                        true
+                    })),
+                })
+                .unwrap();
+
+            std::thread::scope(|scope| {
+                let (ready, paused) = mpsc::channel();
+                let (wait, resume) = mpsc::sync_channel(0);
+                *d.teams.deliver_seam.lock().unwrap() = Some(Arc::new(move || {
+                    ready.send(()).unwrap();
+                    wait.send(()).unwrap();
+                }));
+                let (report, retried) = mpsc::channel();
+                let auto = scope.spawn(move || {
+                    AFTER_ADMISSION.set(Some(Box::new(move |req| report.send(req).unwrap())));
+                    deliver_head_locked(d, s, false, false, None, None, None, None).is_some()
+                });
+                paused.recv_timeout(LIMIT).unwrap();
+
+                let (reserved, request) = mpsc::channel();
+                let (cancel, cancelled) = mpsc::channel();
+                let (rollback, rolled_back) = mpsc::channel();
+                let forced = scope.spawn(move || {
+                    BEFORE_DISK.set(Some(rollback));
+                    AFTER_ADMISSION.set(Some(Box::new(move |req| {
+                        reserved.send(req.unwrap()).unwrap();
+                        cancelled.recv_timeout(LIMIT).unwrap();
+                    })));
+                    deliver_head_locked(d, s, true, false, None, None, None, None).is_some()
+                });
+                let req = request.recv_timeout(LIMIT).unwrap();
+                let guard = {
+                    let slot = s.inject_reservation.lock().unwrap();
+                    let r = slot.as_ref().unwrap();
+                    assert_eq!(r.ids, [first]);
+                    r.guard.clone()
+                };
+                let disk = d.hold_queue_disk();
+                let clear = scope.spawn(move || {
+                    BEFORE_DISK.set(Some(cancel));
+                    queue_clear_rpc(d, s.id, None)
+                });
+                rolled_back.recv_timeout(LIMIT).unwrap();
+                assert_eq!(guard.settle_handoff(0), InjectHandoff::CallerAborted);
+                assert!(!s.inject_reserved());
+                assert!(s.last_queue_delivery_at.lock().unwrap().is_none());
+                assert_eq!(s.pending_queue.lock().unwrap().len(), 2);
+                resume.recv_timeout(LIMIT).unwrap();
+                let retry = retried.recv_timeout(LIMIT).unwrap();
+                let reserved_again = s.inject_reserved();
+                release.recv_timeout(LIMIT).unwrap();
+                drop(disk);
+
+                let reply = clear.join().unwrap();
+                assert!(!forced.join().unwrap());
+                let delivered = auto.join().unwrap();
+                crate::agent_write::test_wait_settled(&req);
+                assert!(
+                    retry.is_none() && !reserved_again && !delivered,
+                    "비우는 중 재예약"
+                );
+                assert_eq!(reply["result"]["cleared"], 2, "{reply}");
+                assert!(req.is_settled() && req.native_progress().proven_zero());
+                assert!(s.pending_queue.lock().unwrap().is_empty());
+            });
         });
     }
 

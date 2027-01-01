@@ -2810,6 +2810,8 @@ pub struct Surface {
     /// 같은 좌석의 이중 인계도 이것이 막는다(`pending_queue` 락 안에서 검사·설정).
     /// 락 순서: `pending_queue` → (`input_gate`) → `inject_reservation`(leaf).
     pub inject_reservation: Mutex<Option<InjectReservation>>,
+    /// 취소부터 배출까지 겹친 비우기·닫기 수. 저장하지 않는다.
+    pub(crate) queue_drains: AtomicU64,
     /// ★(0.14.52 · S-a) Queue hold after an agent-write terminal ([`QueueHold`]). Leaf lock.
     pub queue_hold: Mutex<Option<QueueHold>>,
     /// ★(0.14.52 · S-a) Receiver proof for this seat's agent writes; `None` = pass-through until the
@@ -3335,6 +3337,14 @@ pub enum EscRecount {
     Raised { from: i32 },
 }
 
+pub(crate) struct QueueDrain<'a>(&'a AtomicU64);
+
+impl Drop for QueueDrain<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 impl Surface {
     /// ★D-mac-5: OS 가 답한 이 좌석 claude 의 `CLAUDE_CONFIG_DIR`(공백 아닌 값만) — [`Surface::os_config_dir`].
     pub fn os_observed_config_dir(&self) -> Option<String> {
@@ -3393,6 +3403,15 @@ impl Surface {
             Some(r) if r.guard.abort_if_pending() => Vec::new(),
             Some(r) => r.ids.clone(),
         }
+    }
+
+    /// 취소한 예약이 롤백돼도 배출 전에는 새 예약이 들어오지 못한다.
+    pub(crate) fn begin_queue_drain(&self) -> QueueDrain<'_> {
+        let _q = self.pending_queue.lock().unwrap_or_else(|e| e.into_inner());
+        self.queue_drains.fetch_add(1, Ordering::AcqRel);
+        let drain = QueueDrain(&self.queue_drains);
+        self.cancel_inject_reservation();
+        drain
     }
 
     /// ★(0.14.31 · 성찰 Q2) `pending_queue` 락을 **여기서 잡고** 취소한다(예약 생성이 그 락
@@ -9038,6 +9057,7 @@ impl Daemon {
             // ★(0.14.31 · WP-5) 만료 큐·배달 간격 시계·stale 입력 관측 — 전부 빈 채로 출발.
             expired_queue: Mutex::new(std::collections::VecDeque::new()),
             inject_reservation: Mutex::new(None),
+            queue_drains: AtomicU64::new(0),
             queue_hold: Mutex::new(None),
             receiver_proof: Mutex::new(None),
             submit_assoc: Mutex::new(crate::submit_assoc::AssociationTable::default()),

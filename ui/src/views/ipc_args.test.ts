@@ -382,10 +382,11 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     surface.send_text·surface.send_key·queue.clear·queue.drop 갈래와 state.rs의 PTY 쓰기는 고치기 전 사본과 바이트가 같다.
   //   · ★1.1.32(w20-cysr-47-1231 · 의식적 재핀) queue.clear와 자력 종료에서 저장 대기 전에 미확정 예약을 취소한다. handlers.rs에 경합 시험 셋을 더했다.
   //     surface.send_text·surface.send_key 두 갈래와 state.rs의 PTY 쓰기·쓰기 확정 판정은 그대로다.
+  //   · ★1.1.32(w20-cysr-47 의 반박 · 의식적 재핀) 비우기·닫기가 끝날 때까지 재예약을 막는 좌석별 횟수와 롤백 경합 시험 하나. PTY 쓰기는 그대로다.
   const DAEMON_1119: Record<string, string> = {
     //   · ★1.1.32(w20-cysr-50-1231 · 의식적 재핀) state.rs 는 큐 저장 금지 판정과 결재 기록 결과를, handlers.rs 는 feed.reply 의 기록 실패 표시를 바꿨다(PTY 쓰기는 그대로).
-    "src/bin/cysd/handlers.rs": "f2aaedc0f84bfd5acfd2548f1dc3e816248ad0b2687af77c13df763cc3cd9a4b",
-    "src/bin/cysd/state.rs": "c5e08ac1008df3750bfc84ff3409613ed46ed06945f17632e7309977ba24a47e",
+    "src/bin/cysd/handlers.rs": "e2e4665bd01399a226ca345dbf5e798674b8d3656e04b69149dd4fcfb6d6e7ed",
+    "src/bin/cysd/state.rs": "d2b2694289a87b1ced57a25e838a24c2799165425f6d95a24b74fcbd2b506516",
   };
   it("카드의 답을 못 넣은 까닭 — 화면이 가르는 데 쓰는 글이 데몬의 거절 글에 그대로 있다(TICKET=cysr1129-join-1230)", () => {
     for (const said of ["좌석에 답을 넣지 못했다({why})", "좌석에 답을 넣으려 했으나 들어간 것을 확인하지 못했다"]) expect(rs("src/bin/cysd/handlers.rs")).toContain(said);

@@ -33112,7 +33112,17 @@ fn merge_audit_entry(
 /// 병합 대기 목록의 🛠 · ⚡ 줄에 적는 처방 — 제자리는 새 판의 글이고 고친 글은 `.user` 하나뿐이다. 되살리기가 맨 앞이고, 「내 것을 지킨다」 로 읽히지만
 /// 실은 새 판의 글로 굳히는 `--keep-mine` 은 여기 적지 않는다(파일 하나를 볼 때의 설명에는 뜻과 함께 있다).
 fn parked_copy_hint(rel: &str) -> String {
-    format!("cys pack-adopt {rel}(내 것 되살리기) | cys pack-merge --file {rel} [--to-local|--propose]")
+    let rel = pack_hint_arg(rel);
+    format!("cys pack-adopt {rel}\n     → cys pack-merge --file {rel} [--to-local|--propose]")
+}
+
+fn pack_hint_arg(arg: &str) -> String {
+    // PowerShell의 작은따옴표 안에서는 작은따옴표를 두 번 쓴다.
+    if cfg!(windows) && !arg.chars().all(|c| c.is_ascii_alphanumeric() || "./-_".contains(c)) {
+        format!("'{}'", arg.replace('\'', "''"))
+    } else {
+        approval_shell_quote(arg)
+    }
 }
 
 /// ★1.1.16(7d · 원작자 v0.15.1 8deb3f99 「T2j · RULINGS HM1」 재구현): `--to-local` 은 사용자본을 `~/.cys/local/<rel>` 에 둔다. 그 자리의
@@ -33579,7 +33589,8 @@ fn run_pack_merge(
                         );
                     }
                     if let Some(k) = kept {
-                        println!("   {user_desc}은 {} 에 남아 있습니다 — 되살리기: cys pack-adopt {rel} --from '{}'", k.display(), k.display());
+                        let hint = prior_copy_hint(&dir, &rel, &k, &prior_copy_manifest(&dir));
+                        println!("   {user_desc}은 {hint}");
                     }
                 }
                 0
@@ -33748,7 +33759,9 @@ fn preserve_prior_user_generation(
     if let (Ok(old), Some(parent)) = (std::fs::read(&prior), prior.parent()) {
         let mark = format!("{}.prev-", prior.file_name().unwrap_or_default().to_string_lossy());
         let same = std::fs::read_dir(parent).into_iter().flatten().flatten().find(|e| {
-            e.file_name().to_string_lossy().starts_with(&mark) && std::fs::read(e.path()).is_ok_and(|b| b == old)
+            e.file_name().to_string_lossy().starts_with(&mark)
+                && e.file_type().is_ok_and(|t| t.is_file())
+                && std::fs::read(e.path()).is_ok_and(|b| b == old)
         });
         if let Some(e) = same {
             return Ok(Some(e.path()));
@@ -33757,7 +33770,7 @@ fn preserve_prior_user_generation(
     let ts = unix_now();
     let mut dest = dir.join(format!("{rel}.user.prev-{ts}"));
     let mut n = 1u32;
-    while dest.exists() {
+    while dest.symlink_metadata().is_ok() {
         n += 1;
         dest = dir.join(format!("{rel}.user.prev-{ts}-{n}"));
     }
@@ -34000,6 +34013,82 @@ fn run_pack_revert_merge(dir: &std::path::Path, rel: &str, yes: bool) -> i32 {
     0
 }
 
+fn read_prior_text(path: &std::path::Path) -> Option<String> {
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn prior_copy_manifest(dir: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+    read_prior_text(&dir.join(cys::pack::INSTALL_MANIFEST))
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// 정리 뒤에는 revert-merge 원장의 예외도 사라진다. 지금 제자리가 새 판이고
+/// 복권한 글이 다음 스윕을 견딜 때만 --from 을 안내한다. 판독 불가도 수동 병합 쪽이다.
+fn prior_copy_hint(
+    dir: &std::path::Path,
+    rel: &str,
+    path: &std::path::Path,
+    manifest: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let place = path.to_string_lossy().replace(char::is_control, "�");
+    let location = format!("{place} 에 남아 있습니다");
+    let embed = cys::pack::PACK_ALL.iter().find(|(r, _)| *r == rel).map(|(_, c)| *c);
+    let can_adopt = embed.is_some_and(|em| {
+        if path.to_str() != Some(place.as_str())
+            || cys::pack::ownership_name_scoped(rel, dir) != "system"
+            || read_prior_text(&dir.join(rel)).as_deref() != Some(em)
+        {
+            return false;
+        }
+        let Some(source) = read_prior_text(path) else { return false };
+        // 검증된 조상이 있어도 Merge3와 Write 모두 --merge-after 없이는 거절된다.
+        let action = cys::pack::decide_file_action(
+            rel, em, true, Some(&source), manifest.get(rel).map(String::as_str),
+            false, cys::pack::pack_scope_of(dir), None,
+        );
+        matches!(action, cys::pack::FileAction::KeepDrift | cys::pack::FileAction::Keep { .. })
+    });
+    if can_adopt {
+        let rel = pack_hint_arg(rel);
+        let from = pack_hint_arg(&place);
+        format!("{location} — 되살리기\n     cys pack-adopt {rel} --from {from}")
+    } else {
+        format!("{location} — 두 글을 견줘 합치세요")
+    }
+}
+
+/// 원장 밖의 앞 세대도 보이되 --all 대상에는 넣지 않는다. 링크와 .pristine은 따라가지 않는다.
+fn prior_copy_hints(dir: &std::path::Path) -> Vec<String> {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut copies = Vec::new();
+    while let Some(folder) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(folder) else { continue };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            if kind.is_dir() && entry.file_name() != cys::pack::PRISTINE_DIR {
+                stack.push(path);
+            } else if kind.is_file() {
+                let Ok(relative) = path.strip_prefix(dir) else { continue };
+                let name = relative.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
+                let Some((rel, tail)) = name.rsplit_once(".user.prev-") else { continue };
+                if !rel.is_empty() && !tail.is_empty() && !tail.contains('/') {
+                    copies.push((rel.to_string(), path));
+                }
+            }
+        }
+    }
+    copies.sort();
+    let manifest = prior_copy_manifest(dir);
+    copies.into_iter().map(|(rel, path)| {
+        format!("  접어 둔 글 — {}", prior_copy_hint(dir, &rel, &path, &manifest))
+    }).collect()
+}
+
 /// ★T4(v2 §9): 사건 복구 원클릭 — 치유·충돌로 파킹된 내 수정본(.user)을 팩 제자리로 복권.
 /// 판정 시뮬(cys::pack::decide_file_action 직호출 — 재구현 금지)로 스윕 생존을 선검증:
 /// vendor 미전진(KeepDrift·Keep)=착수 · 전진(Merge3·Write)=기본 착수 거부 + --merge-after
@@ -34041,6 +34130,9 @@ fn run_pack_adopt(
         }
         if n == 0 {
             println!("복권 가능한 보존본 없음(원장 healed·conflicted ∧ <rel>.user 실재 기준)");
+        }
+        for hint in prior_copy_hints(&dir) {
+            println!("{hint}");
         }
         return 0;
     }
@@ -34725,7 +34817,7 @@ fn run_doctor_custom_report() -> i32 {
             let rel = p.strip_prefix(&dir).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
             if rel.contains(".user.adopted-") {
                 adopted_n += 1;
-            } else if rel.contains(".user.prev-") {
+            } else if rel.contains(".user.prev-") && entry.file_type().is_ok_and(|t| t.is_file()) {
                 prev_n += 1;
             } else if rel.ends_with(".user") {
                 users.push(rel);
@@ -52968,6 +53060,111 @@ Check the spelling of the name, or if a path was included, verify that the path 
             assert!(kept.exists(), "되살린 뒤에도 앞 세대는 남는다");
             let _ = std::fs::remove_dir_all(td.parent().unwrap());
         }
+    }
+
+    /// 전에는 원장을 지운 뒤에도 되돌린 병합과 재수정본에 거절될 --from 을 권했다.
+    #[test]
+    fn cysr_1131_34_revert_and_edits_need_comparison() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, rel, embed, captured, merged, _env) = t4_revert_state_fixture("34-revert");
+        assert_eq!(run_pack_merge(
+            Some(rel.clone()), false, true, false, false, false, true, false, false, false, None,
+        ), 0);
+        assert!(t4_ledger_kind(&td, &rel).is_none());
+        let manual = || {
+            let hints = prior_copy_hints(&td);
+            assert_eq!(hints.len(), 1);
+            let line = &hints[0];
+            assert!(line.contains(".user.prev-") && line.contains("두 글을 견줘 합치세요"), "{line}");
+            assert!(!line.contains("pack-adopt"), "{line}");
+        };
+        manual();
+        assert_eq!(std::fs::read_to_string(td.join(&rel)).unwrap(), captured);
+        for disk in [b"edited".as_slice(), &[0xff]] {
+            std::fs::write(td.join(&rel), disk).unwrap();
+            manual();
+            assert_eq!(std::fs::read(td.join(&rel)).unwrap(), disk);
+        }
+        std::fs::write(td.join(&rel), &embed).unwrap();
+        std::fs::write(td.join(cys::pack::INSTALL_MANIFEST), "{").unwrap();
+        manual();
+        assert_eq!(prev_texts(&td, &rel), [merged]);
+        let src = include_str!("cys.rs");
+        let end = src.split_once("if let Some(k) = kept {").unwrap().1.split_once("\n                    }").unwrap().0;
+        assert!(end.contains("prior_copy_hint(") && !end.contains("--from"));
+        let _ = std::fs::remove_dir_all(td.parent().unwrap());
+    }
+
+    /// 전에는 원장을 비우면 목록에서 접어 둔 글과 그 자리로 복권할 명령을 찾을 수 없었다.
+    #[test]
+    fn cysr_1131_34_list_after_keep_mine() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, rel, embed, _env) = t4_system_fixture("34-O'Brien pack");
+        std::fs::write(td.join(&rel), &embed).unwrap();
+        t4_manifest_set(&td, &rel, &embed);
+        let user = td.join(format!("{rel}.user"));
+        std::fs::write(&user, "my edit").unwrap();
+        t4_write_ledger(&td, &rel, serde_json::json!({"kind":"healed"}));
+        assert_eq!(run_pack_merge(
+            Some(rel.clone()), false, true, false, false, false, true, false, false, false, None,
+        ), 0);
+        let kept = std::fs::read_dir(user.parent().unwrap()).unwrap().flatten()
+            .map(|e| e.path()).find(|p| p.to_string_lossy().contains(".user.prev-")).unwrap();
+        let from = kept.to_str().unwrap();
+        let hints = prior_copy_hints(&td);
+        assert_eq!(hints.len(), 1);
+        assert!(hints[0].contains("접어 둔 글") && hints[0].contains(from));
+        let cmd = hints[0].lines().nth(1).unwrap().trim();
+        assert_eq!(cmd, format!("cys pack-adopt {} --from {}", pack_hint_arg(&rel), pack_hint_arg(from)));
+        #[cfg(not(windows))]
+        assert_eq!(cys::approval_tokenize(cmd).unwrap(), ["cys", "pack-adopt", rel.as_str(), "--from", from]);
+        // 읽을 수 없는 다른 세대도 자리는 보인다. --all 로 어느 쪽도 자동 복권하지 않는다.
+        let other = td.join(format!("{rel}.user.prev-1-2"));
+        std::fs::write(&other, [0xff]).unwrap();
+        let both = prior_copy_hints(&td);
+        assert_eq!(both.len(), 2);
+        assert!(both.iter().any(|h| h.contains(".user.prev-1-2") && !h.contains("--from")));
+        assert_eq!(run_pack_adopt(None, false, None, false, false), 0);
+        assert_eq!(run_pack_adopt(None, true, None, false, true), 0);
+        assert_eq!(std::fs::read_to_string(td.join(&rel)).unwrap(), embed);
+        assert_eq!(run_pack_adopt(Some(rel.clone()), false, Some(from.into()), false, true), 0);
+        assert_eq!(std::fs::read_to_string(td.join(&rel)).unwrap(), "my edit");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "my edit");
+        let src = include_str!("cys.rs");
+        let tail = src.split_once("복권 가능한 보존본 없음").unwrap().1.split_once("return 0;").unwrap().0;
+        assert!(tail.contains("prior_copy_hints(&dir)"));
+        let _ = std::fs::remove_dir_all(td.parent().unwrap());
+    }
+
+    /// 전에는 작은따옴표에서 인자가 끊어졌고 되살리기와 병합 명령이 한 줄이었다.
+    #[test]
+    fn cysr_1131_34_quote_restore_paths() {
+        let rel = "hooks/O'Brien x.sh";
+        let hint = parked_copy_hint(rel);
+        assert_eq!(hint.lines().count(), 2);
+        #[cfg(windows)]
+        assert_eq!(pack_hint_arg(rel), "'hooks/O''Brien x.sh'");
+        #[cfg(not(windows))]
+        assert_eq!(cys::approval_tokenize(hint.lines().next().unwrap()).unwrap(), ["cys", "pack-adopt", rel]);
+        assert_eq!(hint.matches(pack_hint_arg(rel).as_str()).count(), 2);
+    }
+
+    /// 전에는 같은 내용을 가리키는 링크를 보관본으로 세어 유일한 일반 파일을 남기지 않았다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1131_34_link_is_not_a_saved_copy() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (td, rel, _, _env) = t4_system_fixture("34-link");
+        let user = td.join(format!("{rel}.user"));
+        let link = td.join(format!("{rel}.user.prev-1"));
+        std::fs::write(&user, "mine").unwrap();
+        std::os::unix::fs::symlink(&user, &link).unwrap();
+        assert!(prior_copy_hints(&td).is_empty());
+        let kept = preserve_prior_user_generation(&td, &rel, None).unwrap().unwrap();
+        assert!(kept.symlink_metadata().unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "mine");
+        assert_eq!(prior_copy_hints(&td).len(), 1);
+        let _ = std::fs::remove_dir_all(td.parent().unwrap());
     }
 
     /// 적색→녹색(같은 티켓): 목록의 처방은 되살리기가 맨 앞이고, 고친 글을 접어 두는 `--keep-mine` 을 권하지 않는다.

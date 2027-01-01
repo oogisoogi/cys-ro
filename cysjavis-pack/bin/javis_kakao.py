@@ -22,7 +22,9 @@ exit: 0 됨 · 1 내부 오류 · 2 사용 오류 · 3 아직(보내는 중 · �
   · 이름이 글자까지 같은 방이 꼭 하나일 때만 보낸다. 비슷한 이름을 골라 주지 않는다.
   · 입력칸에 쓰시던 글이 있거나 카톡이 맨 앞이면 건드리지 않는다.
   · 카톡의 단추나 표가 아는 꼴과 다르면 누르지 않고 멈춘다. 이 컴퓨터의 카톡 판에서 「나와의 채팅」 으로 통과한 갈래만 다른 방에 보낸다.
-  · 기록(ledger.jsonl)에는 방 이름 · 글 · 파일 이름을 남기지 않는다. 일감 파일(방 이름 · 파일 경로)은 1시간 뒤 지운다.
+  · 기록(ledger.jsonl)에는 방 이름 · 글 · 파일 이름을 남기지 않는다. 일감 파일(방 이름 · 파일 이름 · 보내기 앞의 경로)은
+    이 컴퓨터에만 있고, 한 시간이 지나면 다음에 이 도구를 부를 때 지운다.
+  · 남는 한계: 그림 줄에는 이름이 없어, 우리 그림이 안 생긴 바로 그때 사용자가 휴대전화로 같은 방에 그림을 올리면 가리지 못한다.
   · 윈도우는 아직 안 된다 — 된다고 말하지 않는다.
 카톡의 꼴은 2026-12-30 ~ 2027-01-02 맥 실측이다(올라간 줄에만 「공유」 단추 · 올라가는 줄과 실패한 줄은 늘 방의 맨 아래).
 """
@@ -1224,10 +1226,13 @@ PRESSED = {"yes": False, "wrote": False}   # 이번 것을 눌렀나 · 이번�
 
 
 def seen_times(rows, msg):
-    """그 줄들에서 우리가 보낸 이 글이 몇 번 보이나(카톡은 500자 넘는 글을 앞 499자로 잘라 보인다). 남이 보낸 줄과
-    어느 쪽인지 못 읽은 줄은 세지 않는다 → 못 보면 모름이 된다."""
-    want = squeeze(msg[:499] if len(msg) > 500 else msg)
-    return sum(any(want in squeeze(t) and side(x, t) == "나" for t in walk_text(x)) for x in rows)
+    """그 줄들에서 우리가 보낸 이 글이 몇 번 보이나(카톡은 500자 넘는 글을 앞 499자로 잘라 보인다). 남이 보낸 줄 ·
+    어느 쪽인지 못 읽은 줄 · 아직 가는 중이거나 실패 표시가 붙은 줄은 세지 않는다 → 못 보면 모름이 된다."""
+    want, n = squeeze(msg[:499] if len(msg) > 500 else msg), 0
+    for x in rows:
+        t = walk_text(x)
+        n += any(squeeze(v).startswith(want) and side(x, v) == "나" for v in t) and not any(v.startswith(UPLOADING + BROKEN) for v in t)
+    return n
 
 
 def sunk(t):
@@ -1258,7 +1263,7 @@ def send_text(r, msg):
         r.still(msg)
         PRESSED["yes"] = True
         press(b[0])      # 나가도 오류 코드를 주는 때가 있다 → 판정은 방 줄로만
-    except Stop:
+    except (Stop, Cut):
         tidy(r, msg)
         raise
     for _ in range(32):
@@ -1343,12 +1348,13 @@ def unstage(c):
         up = os.open(HOME, os.O_RDONLY | os.O_DIRECTORY)
         fd = os.open(b, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=up)
         n = os.listdir(fd)
-        if _ident(os.fstat(fd)) != c["did"] or len(n) > 1:
+        mine = [x for x in n if x != ".DS_Store"]      # 사용자가 Finder 로 그 폴더를 열어 보면 생기는 것
+        if _ident(os.fstat(fd)) != c["did"] or len(mine) > 1:
             return False
-        if n:
-            if _ident(os.stat(n[0], dir_fd=fd, follow_symlinks=False)) != c.get("fid"):
-                return False
-            os.unlink(n[0], dir_fd=fd)
+        if mine and _ident(os.stat(mine[0], dir_fd=fd, follow_symlinks=False)) != c.get("fid"):
+            return False
+        for x in n:
+            os.unlink(x, dir_fd=fd)
         os.rmdir(b, dir_fd=up)
         _copies(drop=c["dir"])
         return True
@@ -1409,8 +1415,8 @@ def to_home(panel, where):
         quick(pop, 3)
         m = until(3, lambda: kids(pop, "AXMenu")) or []
         it = [x for x in (get(m[0], "AXChildren") or [] if m else []) if get(x, "AXTitle") == home]
-        if len(it) != 1 or hands() < .5:
-            raise Busy("person_typing") if it else Stop("layout_changed home=%d" % len(it))
+        if not it or hands() < .5:      # 홈이 둘 보이는 맥도 있다 — 이번 폴더의 이름이 무작위라 그 안에서만 고르므로 어느 쪽이든 된다
+            raise Busy("person_typing") if it else Stop("layout_changed home=0")
         quick(it[0])
         press(it[0])
     except BaseException:
@@ -1601,7 +1607,7 @@ def run(rooms, tell=lambda: None, wait_min=WAIT_MIN, halted=lambda: False):
             while j < len(its):
                 x = hot = its[j]
                 try:
-                    if halted():
+                    if CUT["cut"] or halted():
                         raise Cut("cut")
                     if name not in win:
                         app = app or Kakao()
@@ -1611,17 +1617,21 @@ def run(rooms, tell=lambda: None, wait_min=WAIT_MIN, halted=lambda: False):
                         win[name] = Room(app, name)
                     r = win[name]
                     x.touched = True
+                    PRESSED.update(yes=False, wrote=False)      # 앞의 것을 누른 표가 이번 것에 묻지 않게
                     tell()
                     if x.kind == "text":
-                        with open(x.path, "rb") as f:
-                            raw = f.read()
+                        try:
+                            with open(x.path, "rb") as f:
+                                raw = f.read()
+                        except OSError:
+                            raise Stop("copy_failed")
                         if hashlib.sha256(raw).hexdigest() != x.sha:
                             raise Stop("content_changed")
                         try:
                             send_text(r, raw.decode("utf-8").rstrip("\n"))
                         except Unknown as e:
                             x.state, x.why = "UNKNOWN", str(e)
-                            raise Stop("앞의 글이 모름")
+                            raise Stop("after_unknown")
                         x.state, x.why = "OK", "방 끝 줄에서 봄"
                     else:
                         x.copy = x.copy or stage(x)
@@ -1678,11 +1688,14 @@ def run(rooms, tell=lambda: None, wait_min=WAIT_MIN, halted=lambda: False):
     for z in _signals():
         signal.signal(z, signal.SIG_IGN)
     for name, its in rooms:
+        lost = False
         for x in its:
             if x.state == "OK" and x.kind != "text" and name not in looked:
                 x.state, x.why = "UNKNOWN", "올라간 꼴은 보았으나 끝에 다시 보지 못함"
             if x.state == "WAIT":
-                x.state, x.why = ("UNKNOWN", x.why or "올라간 증거를 못 봄") if x.at is not None else ("NOT_SENT", note or "before")
+                x.state, x.why = ("UNKNOWN", x.why or "올라간 증거를 못 봄") if x.at is not None else \
+                    ("NOT_SENT", "after_unknown" if lost else note or "before")
+            lost = lost or (x.state == "UNKNOWN" and x.at is None)      # 이것이 모름이라 뒤의 것을 안 보냄
             if x.copy and x.state in ("OK", "NOT_SENT") and unstage(x.copy):
                 x.copy = None
         try:
@@ -1838,7 +1851,7 @@ WHY = (
     ("layout_changed", "카카오톡의 화면이 제가 아는 꼴과 달라 누르지 않았습니다." + OLD_WAY),
     ("cut", "도중에 멈춰 보내지 않았습니다."),
     ("before", "앞의 것이 안 나가 함께 멈췄습니다."),
-    ("앞의 글", "앞의 것이 나갔는지 몰라 함께 멈췄습니다."),
+    ("after_unknown", "앞의 것이 나갔는지 몰라 함께 멈췄습니다."),
     ("front_unknown", "컴퓨터가 바빠 카카오톡이 답을 하지 못했습니다."),
     ("rows_unreadable", "컴퓨터가 바빠 카카오톡이 답을 하지 못했습니다."),
     ("list_moving", "새 글이 계속 들어와 채팅 목록을 다 읽지 못했습니다."),
@@ -1940,6 +1953,8 @@ def cmd_check(_a):
     g = gate()
     if g:
         return refuse(g)
+    sweep_jobs()
+    sweep_copies()
     try:
         k = look()
     except Stop as e:
@@ -2054,7 +2069,12 @@ def load_job(a):
 
 
 def no_plan():
-    return fail("no_plan", 2, "그 보내기 기록이 없습니다. 처음부터 다시 여쭙겠습니다.")
+    return fail("no_plan", 2, "그 물음의 기록이 없어 보내지 않았습니다. 처음부터 다시 여쭙겠습니다.")
+
+
+def no_record():
+    """결과를 물었는데 기록이 없음 = 나갔는지 모름. 다시 보내자고 하지 않는다."""
+    return fail("no_record", 4, "그 보내기의 기록이 남아 있지 않아 나갔는지 알 수 없습니다. 다시 보내지 말고 그 방을 직접 봐 주세요.")
 
 
 def cmd_send(a):
@@ -2089,7 +2109,7 @@ def cmd_send(a):
     if not job.move(lambda d: d["state"] == "planned", lambda d: d.update(state="sending", sent_at=wall())):
         if (job.data or {}).get("state") == "cancelled":
             return fail("cancelled", 5, "그만두라고 하셔서 보내지 않았습니다.")
-        return fail("already_used", 5, "이 허락으로는 이미 한 번 보냈습니다. 또 보내시려면 다시 여쭙겠습니다.")
+        return fail("already_used", 5, "이 허락은 이미 쓰였습니다. 앞의 결과부터 보고, 또 보내시려면 다시 여쭙겠습니다.")
     ledger(event="send", plan=d["id"], answer_sha256=hashlib.sha256(ans.encode("utf-8")).hexdigest())
     subprocess.Popen([sys.executable, "-I", "-B", os.path.abspath(__file__), "_work", "--plan", d["id"]], stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, **NOWIN)
@@ -2180,7 +2200,7 @@ def wait_result(job, secs):
         job.data = read_json(job.path)
         d = job.data
         if not d:
-            return no_plan()
+            return no_record()
         if d["state"] == "sending" and not job.working():
             job.bury()
             d = job.data or d
@@ -2195,14 +2215,15 @@ def wait_result(job, secs):
 
 
 def cmd_result(a):
+    sweep_jobs()
     job = load_job(a)
-    return wait_result(job, a.wait) if job else no_plan()
+    return wait_result(job, a.wait) if job else no_record()
 
 
 def cmd_cancel(a):
     job = load_job(a)
     if not job:
-        return no_plan()
+        return no_record()
     if job.move(lambda d: d["state"] == "planned", lambda d: d.update(state="cancelled")) or (job.data or {}).get("state") == "cancelled":
         return out({"ok": True, "state": "cancelled", "say": "알겠습니다. 보내지 않겠습니다."})
     if job.data and job.data["state"] == "sending":
@@ -2298,7 +2319,7 @@ def _work(job, me):
                         none(bad.why if bad.state == "NOT_SENT" and bad.why.startswith(WAITS + SLOW + ("cut",)) else "trial_failed")
                     for z in _signals():
                         signal.signal(z, on_signal)
-                if job.stop_asked():
+                if CUT["cut"] or job.stop_asked():
                     none("cut")
                 if all(x.state == "WAIT" for x in flat):
                     run(rooms, tell, halted=job.stop_asked)

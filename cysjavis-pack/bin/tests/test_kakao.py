@@ -291,6 +291,30 @@ class Halt(unittest.TestCase):
         s.assertIn("NOT_SENT b.png", o)
         s.assertNotIn("NOT_SENT a.pdf", o)
 
+    def test_after_unknown_says_so(s):
+        for bad_ in ("text", "file"):
+            w = World()
+            if bad_ == "text":
+                w.text = {"t.txt": M.Unknown("x")}
+                a = ("방1", "--text", "t.txt", "a.pdf")
+            else:
+                w.fail = {"b.png": M.Unknown("x")}
+                a = ("방1", "b.png", "a.pdf")
+            rc, o = go(w, *a)
+            s.assertIn("NOT_SENT a.pdf after_unknown", o)
+
+    def test_old_press_does_not_stain_next(s):
+        """앞의 파일을 누른 뒤 다음 글 파일을 못 읽음 → 그 글은 모름이 아니라 안 나감."""
+        w, real = World(), M.run
+
+        def run(rooms, **k):
+            rooms[0][1][1].path += "-없음"
+            return real(rooms, **k)
+        with patched({"run": run}):
+            rc, o = go(w, "방1", "a.pdf", "--text", "t.txt")
+        s.assertIn("NOT_SENT", o.splitlines()[1])
+        s.assertIn("copy_failed", o.splitlines()[1])
+
 
 class E:
     """가짜 접근성 요소."""
@@ -393,6 +417,29 @@ class Text(unittest.TestCase):
         w.after = lambda: w.tb.a["rows"].append(line("하나 더 주세요", 5))
         with s.assertRaises(M.Unknown):
             w.text("하나")
+
+    def test_marked_rows_are_not_sent(s):
+        """우리 글 줄에 「전송 실패」 나 「전송 중」 이 붙어 있음 → 보냈다고 하지 않는다 · 가는 중이다가 표시가 걷히면 보냄."""
+        for m in ("전송 실패", "전송 중"):
+            w = Win()
+            w.after = lambda w=w, m=m: w.tb.a["rows"][-1].kids[0].kids.append(E("AXStaticText", value=m))
+            with s.assertRaises(M.Unknown):
+                w.text("하나")
+        w = Win()
+        w.after = lambda: w.tb.a["rows"][-1].kids[0].kids.append(E("AXStaticText", value="전송 중"))
+        w.tick = lambda: w.now > 3 and len(w.tb.a["rows"]) > 3 and w.tb.a["rows"][-1].kids[0].kids.__delitem__(slice(1, None))
+        w.text("하나")
+
+    def test_cut_between_writing_and_press(s):
+        w = Win()
+
+        def tick():
+            if w.inp.a["value"]:
+                raise M.Cut("cut")
+        w.tick = tick
+        with s.assertRaises(M.Cut):
+            w.text("하나")
+        s.assertEqual((w.inp.a["value"], w.log), ("", []))
 
     def test_old_same_text_any_line(s):
         for k in range(1, 8):
@@ -582,6 +629,13 @@ class Sheet(unittest.TestCase):
         w.file()
         s.assertEqual(w.menus, 0)
 
+    def test_home_twice_in_menu(s):
+        w = Panel()
+        real = w.menu
+        w.pop.a["press"] = lambda: (real(), w.pop.kids[0].kids.append(E("AXMenuItem", title=w.home)))
+        w.file()
+        s.assertEqual(w.log.count("1개 전송"), 1)
+
     def test_no_home_in_menu(s):
         w = Panel()
         w.menu_has_home = False
@@ -707,6 +761,13 @@ class Copies(unittest.TestCase):
         for bad_ in (s.d, s.d + "/문서", "/"):
             s.assertFalse(M.unstage(dict(c, dir=bad_)))
 
+    def test_finder_leftover_removed(s):
+        c = M.stage(s.x)
+        with open(c["dir"] + "/.DS_Store", "w") as f:
+            f.write("x")
+        s.assertTrue(M.unstage(c))
+        s.assertEqual(s.dirs(), [])
+
     def test_old_copies_swept_after_a_day(s):
         c = M.stage(s.x)
         M.sweep_copies()
@@ -753,7 +814,7 @@ class Verbs(unittest.TestCase):
             def __init__(p, a, **k):
                 s.spawn = (a, k)
                 s.late or M.main(a[4:])
-        for k, v in dict(gate=lambda: None, look=Fake, Kakao=Fake, run=run, kakao_version=lambda pid: s.version, sleep=lambda x: None, _signals=lambda: []).items():
+        for k, v in dict(gate=lambda: None, look=Fake, Kakao=Fake, run=run, kakao_version=lambda pid: s.version, sleep=lambda x: None, _signals=lambda: [], CUT={"cut": False}).items():
             p = patched({k: v})
             p.__enter__()
             s.addCleanup(p.__exit__, None, None, None)
@@ -982,7 +1043,31 @@ class Verbs(unittest.TestCase):
 
     def test_bad_plan_ids(s):
         for i in ("../../x", "", "zz", "0" * 12):
-            s.assertEqual(s.call("result", "--plan", i)[1]["reason"], "no_plan")
+            for verb in ("result", "cancel"):
+                rc, o = s.call(verb, "--plan", i)
+                s.assertEqual((rc, o["reason"]), (4, "no_record"))
+                s.assertIn("다시 보내지 말고", o["say"])
+            s.assertEqual(s.send({"plan": i})[1]["reason"], "no_plan")
+
+    def test_signal_during_trial(s):
+        """시험이 잘 된 바로 뒤에 신호로 끊김 → 사람 방에는 안 간다."""
+        d = s.plan()
+        s.during = lambda rooms: M.CUT.update(cut=True)
+        rc, o = s.send(d)
+        s.assertEqual((rc, s.ran), (5, [(ME, "text")]), o)
+
+    def test_cancel_signals_the_living_worker(s):
+        """살아 있는 프로세스를 죽었다고 보지 않고, 그만두라면 그 번호에 신호를 보낸다."""
+        d = s.plan()
+        j = M.Job(d["plan"])
+        j.move(lambda x: True, lambda x: x.update(state="sending", sent_at=1, owner=4242))
+        hit = []
+        with j.hold(".alive", 0), unittest.mock.patch("os.kill", lambda *a: hit.append(a)):
+            s.assertEqual(s.call("result", "--plan", d["plan"], "--wait", "0")[1]["state"], "sending")
+            with patched({"clock": iter(range(0, 10 ** 6, 50)).__next__}):
+                s.assertEqual(s.call("cancel", "--plan", d["plan"])[1]["state"], "sending")
+        s.assertEqual(hit, [(4242, signal.SIGTERM)])
+        s.assertTrue(j.stop_asked())
 
     def test_ledger_has_no_names(s):
         s.send(s.plan("--room", "가짜방", "--text-file", s.file("t.txt", "비밀 글"), "--file", s.file("비밀.pdf")))

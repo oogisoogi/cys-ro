@@ -34312,6 +34312,9 @@ mod tests {
             assert_eq!(pq.entries.len(), 1);
             assert_eq!(pq.entries[0].origin, super::PARKED_EXPIRED_DIGEST_ORIGIN, "주차가 origin 표식을 잃었다");
             pq.entries[0].enqueued_at = crate::state::now_epoch() - crate::state::PARKED_QUEUE_TTL_SECS - 1.0;
+            // 1.1.32(w20-cysr-46) 만기는 보낸 때가 아니라 맡긴 때부터 잰다 → 맡긴 때도 옛날로(같은 시각이 됨).
+            let (id, at) = (pq.entries[0].id.clone(), pq.entries[0].enqueued_at);
+            map.since.insert(id, at);
         }
         let s3 = f2_claim(&daemon, "master", 995_966_u32);
         let q3 = f2_queue(&daemon, s3);

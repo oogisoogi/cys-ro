@@ -504,7 +504,7 @@ pub struct ParkedQueue {
 #[derive(Default)]
 pub struct ParkedQueues {
     by_role: HashMap<String, ParkedQueue>,
-    since: HashMap<String, f64>,
+    pub(crate) since: HashMap<String, f64>,
 }
 
 impl std::ops::Deref for ParkedQueues {

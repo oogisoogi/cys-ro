@@ -384,8 +384,8 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //     surface.send_text·surface.send_key 두 갈래와 state.rs의 PTY 쓰기·쓰기 확정 판정은 그대로다.
   const DAEMON_1119: Record<string, string> = {
     //   · ★1.1.32(w20-cysr-50-1231 · 의식적 재핀) state.rs 는 큐 저장 금지 판정과 결재 기록 결과를, handlers.rs 는 feed.reply 의 기록 실패 표시를 바꿨다(PTY 쓰기는 그대로).
-    "src/bin/cysd/handlers.rs": "9e51735f5f2f9f0c17129049e7c7fd6375b41fef4c6989557766ace136a8bead",
-    "src/bin/cysd/state.rs": "4fb7470f113476e901d71547fe146134413bb90d294aa4410f28527320e362e2",
+    "src/bin/cysd/handlers.rs": "f2aaedc0f84bfd5acfd2548f1dc3e816248ad0b2687af77c13df763cc3cd9a4b",
+    "src/bin/cysd/state.rs": "c5e08ac1008df3750bfc84ff3409613ed46ed06945f17632e7309977ba24a47e",
   };
   it("카드의 답을 못 넣은 까닭 — 화면이 가르는 데 쓰는 글이 데몬의 거절 글에 그대로 있다(TICKET=cysr1129-join-1230)", () => {
     for (const said of ["좌석에 답을 넣지 못했다({why})", "좌석에 답을 넣으려 했으나 들어간 것을 확인하지 못했다"]) expect(rs("src/bin/cysd/handlers.rs")).toContain(said);

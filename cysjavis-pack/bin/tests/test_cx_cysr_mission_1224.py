@@ -57,6 +57,18 @@ class Mission(IsolatedCase):
         self.assertIn("record: rc=0", r.stdout, r.stderr)
         return json.loads(self.path.read_text(encoding="utf-8"))
 
+    def test_short_stop_keeps_the_running_mission(self):
+        """「그만.」 은 하던 임무를 덮지 않는다 — 먼저 적은 Rust 가 세운 보류 표지도 남는다(1.1.33)."""
+        for said, kept in (("네, 잠깐. 그만.", True), ("그만.", True), ("멈춰!", True), ("네, 좋아. 진행", False), ("그만. 네, 감사합니다.", False)):
+            with self.subTest(said):
+                self.cli("record", payload={"prompt": self.prompt, "session_id": "c1"})
+                rec = json.loads(self.path.read_text(encoding="utf-8"))
+                rec["carry_hold"] = {"at": 1.0, "prompt_sha12": "x" * 12}
+                self.path.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+                self.cli("record", payload={"prompt": said, "session_id": "c1"})
+                got = json.loads(self.path.read_text(encoding="utf-8"))
+                self.assertEqual((got["mission"] == rec["mission"], bool(got.get("carry_hold"))), (kept, kept), got["mission"])
+
     def test_same_hook(self):
         for prefix, source in (("", "prompt"), ("너는 마스터이다. ", "declaration_residual")):
             with self.subTest(source=source):

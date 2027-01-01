@@ -1738,16 +1738,8 @@ def _is_ack(clause, detect, after_instruction=False, plain=False):
     return not (plain or after_instruction) and all(k in ACK_CLAUSES for k in _ack_pieces(clause, detect))
 
 
-def extract_mission(prompt, detect):
-    """프롬프트 → (임무 문자열 or None, 사유). **순수 함수**(부작용 0 · 로케일 비의존).
-
-    절 단위로 걸러낸다 — 문자 오프셋을 다루지 않으므로 javis_detect 의 200자 감지창에
-    갇히지 않는다(임무는 선언 뒤 어디에나 올 수 있다).
-      ① 선언절(DECL_KO/DECL_EN 매치) 제외      — "너는 마스터다" 자체는 임무가 아니다
-      ② 질의·인용절(QUESTION 매치) 제외        — "오늘 뭐부터 할까?" 는 **보고 요구**지 임무가 아니다
-      ③ ack 단독절 제외                        — "응"·"ok"
-      ④ 남은 문자수 < MISSION_MIN_CHARS → 임무 없음
-    """
+def _sift_clauses(prompt, detect):
+    """프롬프트를 절로 나눠 (남긴 절, 버린 절, 끝 부호를 뗀 글, 버린 맞장구에 멈춤 말이 있었나)로(Rust `sift_clauses`)."""
     clauses = split_clauses(drop_client_autocont_line(prompt), detect)  # ★1.1.22 v0152 선택
 
     def sift(plain):
@@ -1766,13 +1758,38 @@ def extract_mission(prompt, detect):
             kept.append(c)
         return kept, dropped
 
+    def strip_tails(kept):
+        return _WS.sub(" ", " ".join(re.sub(r"[\s%s~～,，、:：]+\Z" % re.escape(detect.CLAUSE_BOUNDARY), "", c) for c in kept)).strip()
+
     kept, dropped = sift(False)
     # 인사를 떼고 남은 지시가 한두 글자뿐이면(「네, 좋아. 진행」) 떼지 않은 원문을 적는다 = 1.1.32 와 같은 답. 멈춤 말이 섞였으면 그대로 둔다.
-    bare = _WS.sub(" ", " ".join(re.sub(r"[\s%s~～,，、:：]+\Z" % re.escape(detect.CLAUSE_BOUNDARY), "", c) for c in kept)).strip()
-    if (0 < len(bare) < MISSION_MIN_CHARS
-            and not any(k in PAUSE_WORDS for why, c in dropped if why == "ack절"
-                        for k in [_ack_key(c, detect)] + _ack_pieces(c, detect))):
+    bare = strip_tails(kept)
+    pause = any(k in PAUSE_WORDS for why, c in dropped if why == "ack절"
+                for k in [_ack_key(c, detect)] + _ack_pieces(c, detect))
+    if 0 < len(bare) < MISSION_MIN_CHARS and not pause:
         kept, dropped = sift(True)
+        pause = False
+        bare = strip_tails(kept)
+    return kept, dropped, bare, pause
+
+
+def is_short_stop(prompt, detect):
+    """오너의 짧은 정지 말인가(Rust `carry_hold_wanted`) — 「그만.」·「네, 잠깐. 그만.」. 임무로 적지 않고, Rust 가 세운 보류 표지를 그대로 둔다."""
+    _, _, bare, pause = _sift_clauses(prompt, detect)
+    return len(bare) < MISSION_MIN_CHARS and bool(pause or bare)
+
+
+def extract_mission(prompt, detect):
+    """프롬프트 → (임무 문자열 or None, 사유). **순수 함수**(부작용 0 · 로케일 비의존).
+
+    절 단위로 걸러낸다 — 문자 오프셋을 다루지 않으므로 javis_detect 의 200자 감지창에
+    갇히지 않는다(임무는 선언 뒤 어디에나 올 수 있다).
+      ① 선언절(DECL_KO/DECL_EN 매치) 제외      — "너는 마스터다" 자체는 임무가 아니다
+      ② 질의·인용절(QUESTION 매치) 제외        — "오늘 뭐부터 할까?" 는 **보고 요구**지 임무가 아니다
+      ③ ack 단독절 제외                        — "응"·"ok"
+      ④ 남은 문자수 < MISSION_MIN_CHARS → 임무 없음
+    """
+    kept, dropped, _, _ = _sift_clauses(prompt, detect)
     body = _WS.sub(" ", " ".join(kept)).strip()
     if len(body) < MISSION_MIN_CHARS:
         return None, ("잔여문 %d자 < 최소 %d자(제외: %s)"
@@ -2260,6 +2277,8 @@ def _record_step(parsed):
         return gate()[0]
     v = detect.detect(prompt)
     mission, reason = extract_mission(prompt, detect)
+    if mission and is_short_stop(prompt, detect):       # 같은 프롬프트를 먼저 적은 Rust 와 같은 답(1.1.33)
+        mission, reason = None, "짧은 정지 말(부호 뗀 잔여 1~2자) — 임무 아님(%s)" % reason
     if v.get("fire"):
         # 선언 = 세션 재개장. 잔여문이 없으면 **명시적으로 mission=null 을 박아** 직전 세션의
         # 임무가 새 부팅으로 새어 들어오지 않게 한다(사고의 '이전 세션 잔무' 경로 차단).

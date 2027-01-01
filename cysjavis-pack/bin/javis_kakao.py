@@ -354,8 +354,8 @@ def clean(raw):
 
 def shown_as(v, msg):
     """말풍선의 글 v 가 우리가 보낸 msg 인가. 카톡이 바꿔 보이는 것 둘만 봐준다(맥 실측): 「(하트)」 꼴의 이모티콘은 그림 글자
-    하나(U+FFFC)가 되고, 500자가 넘으면 앞 499자 뒤에 「…」 가 붙는다. 빈칸과 줄바꿈은 몇 개든 하나로 본다."""
-    v, m = " ".join((v or "").split()), " ".join(msg.split())
+    하나(U+FFFC)가 되고, 500자가 넘으면 앞 499자 뒤에 「…」 가 붙는다. 빈칸과 줄바꿈은 그대로 보인다."""
+    v, m = (v or "").strip(), msg.strip()
     cut = len(msg) > 500 and v.endswith("…")
     v = v[:-1].rstrip() if cut else v
     j = 0
@@ -367,7 +367,7 @@ def shown_as(v, msg):
             j += 1
         else:
             return False
-    return len(v) >= 300 if cut else j == len(m) and j > 0
+    return j >= 480 if cut else j == len(m) and j > 0
 
 
 def find(e, ok, depth):
@@ -1303,10 +1303,11 @@ def send_text(r, msg):
     for _ in range(32):
         sleep(.25)
         try:
-            r1 = r.lines()
-        except OSError:
+            r1, left = r.lines(), r.value()
+        except (OSError, Stop):
             continue
-        if len(r1) > len(r0) and seen_times(r1[base:], msg) > before:
+        # 우리 글이 입력칸에 그대로면 단추가 안 먹은 것 — 그때 다른 기기에서 온 비슷한 글을 우리 것으로 보지 않는다
+        if left != msg and len(r1) > len(r0) and seen_times(r1[base:], msg) > before:
             return
     raise Unknown("방 끝 줄에 글이 안 보임")
 
@@ -1868,8 +1869,8 @@ WHY = (
     ("cut", "도중에 멈춰 보내지 않았습니다."),
     ("before", "앞의 것이 안 나가 함께 멈췄습니다."),
     ("after_unknown", "앞의 것이 나갔는지 몰라 함께 멈췄습니다."),
-    ("front_unknown", "컴퓨터가 바빠 카카오톡이 답을 하지 못했습니다."),
-    ("rows_unreadable", "컴퓨터가 바빠 카카오톡이 답을 하지 못했습니다."),
+    ("front_unknown", "컴퓨터가 바쁜지 카카오톡이 답을 하지 않아 보내지 않았습니다. 잠시 뒤에 다시 해 보겠습니다."),
+    ("rows_unreadable", "컴퓨터가 바쁜지 카카오톡이 답을 하지 않아 보내지 않았습니다. 잠시 뒤에 다시 해 보겠습니다."),
     ("list_moving", "새 글이 계속 들어와 채팅 목록을 다 읽지 못했습니다."),
 )
 
@@ -1962,8 +1963,9 @@ def stop_out(e):
 def look():
     """누르지 않고 보는 조건."""
     k = Kakao()
-    if until(10, lambda: get(k.app, "AXFrontmost") is not None, .5) is None:
-        raise Stop("no_answer")      # 허용은 켜져 있다는데 카톡에 못 묻는 맥이 있다
+    if until(20, lambda: get(k.app, "AXFrontmost") is not None, .5) is None:
+        # -25211 = 접근성이 막혀 있음(허용은 켜졌다는데 카톡에 못 묻는 맥). 그 밖은 카톡이나 맥이 바빠 답을 못 한 것
+        raise Stop("no_answer" if read(k.app, "AXFrontmost")[0] == -25211 else "front_unknown")
     if "로그인" in k.titles():
         raise Stop("logged_out")
     bar = [get(m, "AXTitle") for m in get(get(k.app, "AXMenuBar"), "AXChildren") or []]

@@ -432,13 +432,16 @@ class Text(unittest.TestCase):
         no = s.assertFalse
         ok(M.shown_as("와 \ufffc 와 https://a.b/c?d=1&e=2  \n\n끝", "와 (하트) 와 https://a.b/c?d=1&e=2  \n\n끝"))
         ok(M.shown_as("(하트)", "(하트)"))
-        no(M.shown_as("a bc", "ab c"))
+        for a, b in (("a bc", "ab c"), ("a b", "a\nb"), ("a  b", "a b")):
+            no(M.shown_as(a, b))
         no(M.shown_as("와 \ufffc", "와 하트"))
         no(M.shown_as("하나 둘", "하나"))
         no(M.shown_as("하나", "하나 둘"))
         no(M.shown_as("", ""))
         long_ = "긴 글 (하트) " * 80
         ok(M.shown_as(("긴 글 \ufffc " * 80)[:400] + "…", long_))
+        no(M.shown_as("가" * 300 + "…", "가" * 300 + "나" * 300))
+        ok(M.shown_as("가" * 300 + "나" * 199 + "…", "가" * 300 + "나" * 300))
         no(M.shown_as("긴 글…", long_))
         no(M.shown_as("딴 글 " * 120 + "…", long_))
 
@@ -452,6 +455,19 @@ class Text(unittest.TestCase):
         w = Win()
         w.after = lambda: w.tb.a["rows"][-1].kids[0].kids.append(E("AXStaticText", value="전송 중"))
         w.tick = lambda: w.now > 3 and len(w.tb.a["rows"]) > 3 and w.tb.a["rows"][-1].kids[0].kids.__delitem__(slice(1, None))
+        w.text("하나")
+
+    def test_dead_button_and_same_words_from_my_phone(s):
+        """단추가 안 먹어 우리 글이 입력칸에 그대로인데 휴대전화에서 똑같은 글이 옴 → 모름. 입력칸이 늦게 비면 기다렸다 보냄."""
+        w = Win()
+        w.works = False
+        w.after = lambda: w.tb.a["rows"].append(line("하나"))
+        with s.assertRaises(M.Unknown):
+            w.text("하나")
+        w = Win()
+        w.works = False
+        w.after = lambda: w.tb.a["rows"].append(line("하나"))
+        w.tick = lambda: w.now > 3 and w.inp.a.update(value="")
         w.text("하나")
 
     def test_same_start_from_my_phone(s):
@@ -1257,9 +1273,10 @@ class Look(unittest.TestCase):
         for k, reason, word in ((dict(trusted=lambda: False), "no_accessibility", "손쉬운 사용에서 cysr 을 켜"), (dict(locked=lambda: True), "screen_locked", "잠겨"),
                                 (dict(kakao_pids=lambda: []), "kakao_not_running", "꺼져 있습니다"), (dict(kakao_pids=lambda: [7, 8]), "kakao_multiple", "하나만"),
                                 (dict(wins=("로그인",)), "logged_out", "로그인해"), (dict(bar=("KakaoTalk", "File", "Window")), "not_korean", "한국어가 아니어서"),
-                                (dict(front=None), "no_answer", "껐다 켜")):
+                                (dict(front=None, read=lambda e, a: (-25211, None)), "no_answer", "껐다 켜"),
+                                (dict(front=None, read=lambda e, a: (-25204, None)), "front_unknown", "잠시 뒤에")):
             rc, o = s.check(**k)
-            s.assertEqual((rc, o["ok"], o["reason"]), (5, False, reason))
+            s.assertEqual((rc, o["ok"], o["reason"]), (3 if reason == "front_unknown" else 5, False, reason))
             s.assertIn(word, o["say"])
             s.assertEqual(o.get("next_action"), "open-settings accessibility" if reason.startswith("no_a") else None)
 

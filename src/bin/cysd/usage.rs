@@ -1507,6 +1507,11 @@ pub fn spawn_usage_collector(daemon: Arc<Daemon>) {
     });
 }
 
+#[cfg(test)]
+pub(crate) fn collect_once(daemon: &Arc<Daemon>) {
+    collect_tick(daemon, &mut HashMap::new(), &mut HashMap::new(), &mut ExternalTails::default());
+}
+
 fn collect_tick(
     daemon: &Arc<Daemon>,
     tails: &mut HashMap<u64, TailState>,

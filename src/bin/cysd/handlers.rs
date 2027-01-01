@@ -29447,15 +29447,12 @@ mod tests {
         assert_eq!(r3_1_pin(&daemon, own).as_deref(), Some(R3_B), "판독 불가 등록 뒤에는 종전 동작(핀 유지)이어야 한다");
     }
 
-    /// 수집기를 진짜로 한 번 돌린다(등록 경로를 따라가 핀을 옮기고 저장하는 자리).
+    /// 수집의 한 차례(등록 경로를 따라가 핀을 옮기고 저장하는 자리). 수집기를 띄우면 그 줄이 시험 뒤에도 남아 진짜 대화 폴더를 훑는다.
     fn cysr_1133_collect_once(daemon: &Arc<Daemon>) {
-        let _poll = cys::pack::EnvGuard::set("CYS_USAGE_POLL_SECS", "1");
         let _outside = cys::pack::EnvGuard::set("CYS_USAGE_EXTERNAL_SECS", "0"); // 이 맥의 진짜 대화 폴더를 훑지 않는다
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(async {
-            crate::usage::spawn_usage_collector(daemon.clone());
-            tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
-        });
+        let _in = rt.enter();
+        crate::usage::collect_once(daemon);
     }
 
     /// 앞 판은 좌석에서 `claude -p` 를 한 번 부르면 수치 · 60% 통보 · 복원 번호가 모두 보조의 것이 됐다.

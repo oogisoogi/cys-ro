@@ -16719,7 +16719,7 @@ fn run_boot(cwd: Option<String>, as_json: bool) -> i32 {
                         }
                     }
                     // 번호 좌석을 거두면 아래 기동이 사용자가 닫은 worker 를 다시 연다.
-                    let numbered = recover_role != role && restore_role_matches(role, recover_role);
+                    let numbered = recover_role != *role && restore_role_matches(role, recover_role);
                     if !numbered {
                         println!("· {agent}: node-recover 실패 — reclaim 에스컬레이션(파괴·hold-first 판정 내장)");
                         escalate_reclaim(role);
@@ -51106,9 +51106,9 @@ Check the spelling of the name, or if a path was included, verify that the path 
         let mut short = CycleShort::default();
         for attempt in 1..=3 {
             cycle_keep_before(&state, role, &a, &mut short);
-            let before = cycle_sizes_before(&a, &short);
+            let before = cycle_sizes_before(&a, &short).unwrap();
             std::fs::write(&a[0], "끝").unwrap();
-            let shrank = cycle_save_shrank(&before, &kept);
+            let shrank = cycle_save_shrank(&before, &kept).unwrap();
             assert_eq!(shrank.len(), 1);
             short.refusals += 1;
             assert_eq!(cycle_shrank_refuse(short.refusals, &shrank, &kept), attempt < 3);
@@ -51118,7 +51118,7 @@ Check the spelling of the name, or if a path was included, verify that the path 
         std::fs::write(&b[0], "b").unwrap();
         cycle_keep_before(&state, role, &b, &mut next);
         assert_eq!(std::fs::read_to_string(kept(&a[0])).unwrap(), long);
-        next.was = cycle_sizes_before(&b, &next);
+        next.was = cycle_sizes_before(&b, &next).unwrap();
         next.refusals = 1;
         std::fs::write(&b[0], "바뀜").unwrap();
         cycle_keep_before(&state, role, &[a[0].clone(), b[0].clone()], &mut next);
@@ -51140,21 +51140,21 @@ Check the spelling of the name, or if a path was included, verify that the path 
         let at = Some(1_800_000_000.125);
         let mut old = cycle_short_for(&path, 7, at);
         cycle_keep_before(&state, role, &own, &mut old);
-        old.was = cycle_sizes_before(&own, &old);
+        old.was = cycle_sizes_before(&own, &old).unwrap();
         old.refusals = 1;
         cys::atomic_write_json(&path, &old).unwrap();
         std::fs::write(&own[0], "새 글").unwrap();
         for time in [at, None] {
             let same = cycle_short_for(&path, 7, time);
             assert_eq!((same.refusals, &same.was, same.created_at_bits), (1, &old.was, old.created_at_bits));
-            assert_eq!(cycle_save_shrank(&cycle_sizes_before(&own, &same), &kept).len(), 1);
+            assert_eq!(cycle_save_shrank(&cycle_sizes_before(&own, &same).unwrap(), &kept).unwrap().len(), 1);
         }
         for (sid, time) in [(8, at), (7, Some(1_800_000_000.126))] {
             let mut new = cycle_short_for(&path, sid, time);
             assert!(new.refusals == 0 && new.was.is_empty());
             cycle_keep_before(&state, role, &own, &mut new);
             assert_eq!(std::fs::read_to_string(kept(&own[0])).unwrap(), "새 글");
-            assert!(cycle_save_shrank(&cycle_sizes_before(&own, &new), &kept).is_empty());
+            assert!(cycle_save_shrank(&cycle_sizes_before(&own, &new).unwrap(), &kept).unwrap().is_empty());
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -51189,7 +51189,7 @@ Check the spelling of the name, or if a path was included, verify that the path 
         std::fs::write(&own[0], &long).unwrap();
         let mut short = cycle_short_for(&path, 7, Some(1.0));
         cycle_keep_before(&state, role, &own, &mut short);
-        short.was = cycle_sizes_before(&own, &short);
+        short.was = cycle_sizes_before(&own, &short).unwrap();
         short.refusals = 2;
         cys::atomic_write_json(&path, &short).unwrap();
         std::fs::remove_dir(&copy).unwrap();
@@ -51199,10 +51199,10 @@ Check the spelling of the name, or if a path was included, verify that the path 
         assert!(retry.unavailable.contains(&copy));
         cycle_keep_before(&state, role, &own, &mut retry);
         let kept = |_: &str| copy.clone();
-        let shrank = cycle_save_shrank(&retry.was, &kept);
+        let shrank = cycle_save_shrank(&retry.was, &kept).unwrap();
         assert!(cycle_shrank_refuse(3, &shrank, &kept));
         std::fs::write(&own[0], long).unwrap();
-        assert!(cycle_save_shrank(&retry.was, &kept).is_empty());
+        assert!(cycle_save_shrank(&retry.was, &kept).unwrap().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

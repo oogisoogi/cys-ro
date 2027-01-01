@@ -294,7 +294,8 @@ if [ "$ROLE_RC" -ne 0 ]; then
   # cannot-judge: 데몬 미응답(124=데드라인 초과)·cys 부재(127) 등. 발화하지 않는다 —
   # 남의 pane에서 마스터 부트를 터뜨리는 것이 판정 보류보다 나쁘다(fail-closed).
   echo "[cys-hook] role-bootstrap: surface-role 판정 불가(rc=$ROLE_RC) — 무발화(fail-closed)" >&2
-  cys_hook_fail role-bootstrap "$ROLE_RC" surface-role   # ★D9-b 파일 기록
+  # ★D9-b 파일 기록. first- = 앞 질문(cys hook)의 끝 코드: 124 면 cys·데몬이 두 번 내리 답하지 못한 것, 다른 값이면 둘째만 늦은 것(1.1.33 · 기기 안 기록만).
+  cys_hook_fail role-bootstrap "$ROLE_RC" "surface-role:first-$CYS_HOOK_RC"
   CYS_UNJUDGED_RC="$ROLE_RC"
 else
 MYROLE="$(printf '%s' "$MYROLE_RAW" | head -1 | tr -d '[:space:]')"

@@ -82,7 +82,7 @@ def go(w,*a,files=('a.pdf','b.png','c.mp4','d.pdf','e.png'),wait=10):
         for t,f in list(w.later):
             if w.now>=t: w.later.remove((t,f)); f(w)
     fake=dict(cells=lambda x,d=7:[c for c in x if c[0]!='단추'],shared=lambda x:B in x,side=lambda x,n:'남' if isinstance(x,Left) else None if isinstance(x,Odd) else '나',hands=lambda:w.hands(w) if callable(w.hands) else w.hands,
-        Kakao=App,Room=Room,send_text=text,send_file=send_file,stage=lambda x:(w.staged.append(x.name),{'name':x.name})[1],unstage=lambda c:(w.left.append(c['name']),True)[1],now_min=lambda:600,clock=lambda:w.now,sleep=sl,CUT={'cut':False},_signals=lambda:[])
+        Kakao=App,Room=Room,send_text=text,send_file=send_file,stage=lambda x:(w.staged.append(x.name),{'name':x.name})[1] if x.name not in getattr(w,'nostage',()) else {}['x'],unstage=lambda c:(w.left.append(c['name']),True)[1],now_min=lambda:600,clock=lambda:w.now,sleep=sl,CUT={'cut':False,'ask':lambda:False})
     o=io.StringIO()
     try:
         with patched(fake), contextlib.redirect_stdout(o): M.run(rooms,wait_min=wait); rc=finish(rooms,'')
@@ -284,7 +284,10 @@ class Halt(unittest.TestCase):
     def test_no_press_after_stop_is_asked(s):
         """첫 것을 누른 뒤 그만두라는 말이 디스크에 남음 → 뒤 것과 다음 방은 안 누른다 · 누른 것은 모름까지만."""
         w, real = World(), M.run
-        with patched({"run": lambda rooms, **k: real(rooms, halted=lambda: len(w.pressed) >= 1, **k)}):
+        def run(rooms, **k):
+            M.CUT["ask"] = lambda: len(w.pressed) >= 1
+            return real(rooms, **k)
+        with patched({"run": run}):
             rc, o = go(w, "방1", "a.pdf", "d.pdf", "--", "방2", "b.png")
         s.assertEqual([x for _, x in w.pressed], ["a.pdf"], o)
         s.assertIn("NOT_SENT d.pdf", o)
@@ -314,6 +317,10 @@ class Halt(unittest.TestCase):
             rc, o = go(w, "방1", "a.pdf", "--text", "t.txt")
         s.assertIn("NOT_SENT", o.splitlines()[1])
         s.assertIn("copy_failed", o.splitlines()[1])
+        w = World()
+        w.nostage = ("d.pdf",)
+        rc, o = go(w, "방1", "a.pdf", "d.pdf")
+        s.assertIn("ITEM 1.2 NOT_SENT", o)
 
 
 class E:
@@ -430,14 +437,17 @@ class Text(unittest.TestCase):
         w.tick = lambda: w.now > 3 and len(w.tb.a["rows"]) > 3 and w.tb.a["rows"][-1].kids[0].kids.__delitem__(slice(1, None))
         w.text("하나")
 
+    def test_same_start_from_my_phone(s):
+        """우리 글은 안 나갔는데 내가 휴대전화로 같은 말로 시작하는 글을 보냄 → 보냈다고 하지 않는다."""
+        w = Win()
+        w.shows = False
+        w.after = lambda: w.tb.a["rows"].append(line("하나 그리고 더"))
+        with s.assertRaises(M.Unknown):
+            w.text("하나")
+
     def test_cut_between_writing_and_press(s):
         w = Win()
-
-        def tick():
-            if w.inp.a["value"]:
-                raise M.Cut("cut")
-        w.tick = tick
-        with s.assertRaises(M.Cut):
+        with patched({"CUT": {"cut": False, "ask": lambda: bool(w.inp.a["value"])}}), s.assertRaises(M.Cut):
             w.text("하나")
         s.assertEqual((w.inp.a["value"], w.log), ("", []))
 
@@ -710,6 +720,33 @@ class Sheet(unittest.TestCase):
             w.file()
 
 
+    def test_stop_asked_at_any_step(s):
+        """그만두라는 말이 몇째 물음에 오든: 안 눌렀으면 멈춤(시트를 닫음) · 「열기」 나 「전송」 을 눌렀으면 안 나감이라 하지 않음."""
+        kinds = set()
+        for direct in (False, True):      # True = 확인 시트 없이 「열기」 에서 바로 올라가는 꼴
+            for at in range(1, 12):
+                w, c = Panel(), [0]
+                if direct:
+                    w.panel.kids[2].a["press"] = lambda w=w: w.shut()
+
+                def ask(c=c, at=at):
+                    c[0] += 1
+                    return c[0] >= at
+                with patched({"CUT": {"cut": False, "ask": ask}}):
+                    try:
+                        w.file()
+                        got = "눌림"
+                    except M.Cut:
+                        got = "멈춤"
+                    except M.Unknown:
+                        got = "모름"
+                pressed = "1개 전송" in w.log or (direct and "OKButton" in w.log)
+                s.assertEqual(got == "멈춤", not pressed, (direct, at, w.log))
+                s.assertEqual([k for k in w.win.kids if k.role == "AXSheet"], [], (direct, at))
+                kinds.add((direct, got))
+        s.assertEqual(kinds, {(False, "멈춤"), (False, "눌림"), (True, "멈춤"), (True, "모름"), (True, "눌림")})
+
+
 class Copies(unittest.TestCase):
     def setUp(s):
         s.d = tempfile.mkdtemp()
@@ -800,7 +837,7 @@ class Verbs(unittest.TestCase):
             shutil.rmtree(p) if os.path.isdir(p) else os.unlink(p)
         s.ran, s.end, s.during = [], {}, None
 
-        def run(rooms, tell=lambda: None, wait_min=0, halted=lambda: False):
+        def run(rooms, tell=lambda: None, wait_min=0, app=None):
             if s.during:
                 s.during(rooms)
             for name, its in rooms:
@@ -814,7 +851,7 @@ class Verbs(unittest.TestCase):
             def __init__(p, a, **k):
                 s.spawn = (a, k)
                 s.late or M.main(a[4:])
-        for k, v in dict(gate=lambda: None, look=Fake, Kakao=Fake, run=run, kakao_version=lambda pid: s.version, sleep=lambda x: None, _signals=lambda: [], CUT={"cut": False}).items():
+        for k, v in dict(gate=lambda: None, look=Fake, Kakao=Fake, run=run, kakao_version=lambda pid: s.version, sleep=lambda x: None, _signals=lambda: [], CUT={"cut": False, "ask": lambda: False}).items():
             p = patched({k: v})
             p.__enter__()
             s.addCleanup(p.__exit__, None, None, None)
@@ -961,7 +998,7 @@ class Verbs(unittest.TestCase):
         s.assertEqual((rc, o["state"]), (3, "sending"))
 
     def test_error_inside_is_not_called_unsent(s):
-        def boom(rooms, tell=None, wait_min=0, halted=None):
+        def boom(rooms, tell=None, wait_min=0, app=None):
             rooms[0][1][0].touched = True
             raise ValueError("x")
         with patched({"run": boom}):
@@ -1043,11 +1080,9 @@ class Verbs(unittest.TestCase):
 
     def test_bad_plan_ids(s):
         for i in ("../../x", "", "zz", "0" * 12):
-            for verb in ("result", "cancel"):
-                rc, o = s.call(verb, "--plan", i)
+            for rc, o in (s.call("result", "--plan", i), s.call("cancel", "--plan", i), s.send({"plan": i})):
                 s.assertEqual((rc, o["reason"]), (4, "no_record"))
                 s.assertIn("다시 보내지 말고", o["say"])
-            s.assertEqual(s.send({"plan": i})[1]["reason"], "no_plan")
 
     def test_signal_during_trial(s):
         """시험이 잘 된 바로 뒤에 신호로 끊김 → 사람 방에는 안 간다."""
@@ -1056,8 +1091,8 @@ class Verbs(unittest.TestCase):
         rc, o = s.send(d)
         s.assertEqual((rc, s.ran), (5, [(ME, "text")]), o)
 
-    def test_cancel_signals_the_living_worker(s):
-        """살아 있는 프로세스를 죽었다고 보지 않고, 그만두라면 그 번호에 신호를 보낸다."""
+    def test_cancel_tells_the_living_worker(s):
+        """살아 있는 프로세스를 죽었다고 보지 않고, 그만두라면 표지를 남긴다(번호로 신호를 보내지 않음)."""
         d = s.plan()
         j = M.Job(d["plan"])
         j.move(lambda x: True, lambda x: x.update(state="sending", sent_at=1, owner=4242))
@@ -1066,7 +1101,7 @@ class Verbs(unittest.TestCase):
             s.assertEqual(s.call("result", "--plan", d["plan"], "--wait", "0")[1]["state"], "sending")
             with patched({"clock": iter(range(0, 10 ** 6, 50)).__next__}):
                 s.assertEqual(s.call("cancel", "--plan", d["plan"])[1]["state"], "sending")
-        s.assertEqual(hit, [(4242, signal.SIGTERM)])
+        s.assertEqual(hit, [])
         s.assertTrue(j.stop_asked())
 
     def test_ledger_has_no_names(s):
@@ -1080,9 +1115,49 @@ class Verbs(unittest.TestCase):
             if n.endswith((".json", ".jsonl")):
                 s.assertEqual(os.stat(STATE + "/" + n).st_mode & 0o077, 0, n)
 
+    def test_trial_outcome_is_told(s):
+        for st, word in (("UNKNOWN", "글 나갔는지 모름"), ("FAILED", "글 실패")):
+            s.end = {(ME, "text"): (st, "x sheet_left")}
+            rc, o = s.send(s.plan())
+            s.assertIn("「나와의 채팅」 시험: " + word, o["say"])
+            s.assertIn("「취소」 를 눌러 주세요", o["say"])
+        s.end = {}
+        s.assertNotIn("시험:", s.send(s.plan())[1]["say"])
+
+    def test_same_words_shown_and_sent(s):
+        raw = "\ufeff\r\n  들여 쓴 첫 줄\r\n둘째 줄  \r\n\r\n".encode("utf-8")
+        s.assertEqual(M.clean(raw), "들여 쓴 첫 줄\n둘째 줄")
+        with open(s.d + "/w.txt", "wb") as f:
+            f.write(raw)
+        s.assertIn("글 「들여 쓴 첫 줄\n둘째 줄」", s.plan("--me", "--text-file", s.d + "/w.txt")["say"])
+
+    def test_cancelled_job_keeps_no_paths(s):
+        d = s.plan()
+        s.call("cancel", "--plan", d["plan"])
+        with open(M.job_path(d["plan"]), encoding="utf-8") as f:
+            s.assertNotIn(s.d, f.read())
+
+    def test_living_or_half_old_job_not_swept(s):
+        """표지와 잠금만 오래되고 일감은 방금 바뀐 것 · 오래됐어도 프로세스가 산 것은 하나도 안 지운다."""
+        d = s.plan()
+        j = M.Job(d["plan"])
+        j.ask_stop()
+        os.utime(j.side(".stop"), (1, 1))
+        M.sweep_jobs()
+        s.assertTrue(j.stop_asked())
+        with j.hold(".alive", 0):
+            for e in (".json", ".alive", ".stop"):
+                os.utime(j.side(e), (1, 1))
+            M.sweep_jobs()
+            s.assertTrue(j.stop_asked() and os.path.exists(j.path))
+        M.sweep_jobs()
+        s.assertEqual([n for n in os.listdir(STATE) if d["plan"] in n], [])
+
     def test_jobs_swept(s):
         d = s.plan()
-        os.utime(M.job_path(d["plan"]), (1, 1))
+        for n in os.listdir(STATE):
+            if d["plan"] in n:
+                os.utime(os.path.join(STATE, n), (1, 1))
         s.plan()
         s.assertFalse(os.path.exists(M.job_path(d["plan"])))
 
@@ -1152,13 +1227,20 @@ class Gate(unittest.TestCase):
                     s.assertEqual(M.main(a), 5)
             s.assertEqual(o.getvalue().count(w), 3)
 
-    def test_second_signal_does_not_break_cleanup(s):
+    def test_signal_only_raises_a_flag(s):
         if os.name == "nt":
             s.skipTest("맥 전용")
-        code = ("import importlib.util,os,signal,time\ns=importlib.util.spec_from_file_location('k',%r); M=importlib.util.module_from_spec(s); s.loader.exec_module(M)\n"
-                "signal.signal(15,M.on_signal)\ntry: os.kill(os.getpid(),15); time.sleep(1)\nexcept M.Cut:\n"
-                "    try: os.kill(os.getpid(),15); time.sleep(.2); print('CLEAN' if M.CUT['cut'] else 'NO')\n    except M.Cut: print('BROKEN')\n") % T
-        s.assertEqual(subprocess.run([sys.executable, "-c", code], capture_output=True, text=True).stdout.strip(), "CLEAN")
+        with patched({"CUT": {"cut": False, "ask": lambda: False}}):
+            old = signal.signal(signal.SIGTERM, M.on_signal)
+            try:
+                for _ in range(2):
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    time.sleep(.01)      # 튀어나오면 여기서 시험이 깨진다
+            finally:
+                signal.signal(signal.SIGTERM, old)
+            s.assertTrue(M.stopping())
+            with s.assertRaises(M.Cut):
+                M.checkpoint()
 
     def test_sizes(s):
         for t, n, w in (("3바이트", 3, True), ("1.2MB", 1200000, True), ("1.2 MB", 1258291, True), ("9MB", 3, False), ("글", 3, None)):

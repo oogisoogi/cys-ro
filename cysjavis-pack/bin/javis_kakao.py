@@ -94,7 +94,20 @@ class Unknown(Exception):
 
 
 class Cut(BaseException):
-    """밖에서 끊음(TERM · INT · HUP) — 띄운 시트와 메뉴를 닫고 끝낸다."""
+    """그만두라는 말(cancel 의 표지 · TERM · INT · HUP)을 보고 멈춤. 아무 데서나 튀어나오지 않고 checkpoint() 에서만 난다
+    — 누르는 일과 그것을 적는 일 사이에 끼어들면 나간 것을 안 나갔다고 말하게 되므로."""
+
+
+CUT = {"cut": False, "ask": lambda: False}
+
+
+def stopping():
+    return CUT["cut"] or CUT["ask"]()
+
+
+def checkpoint():
+    if stopping():
+        raise Cut("cut")
 
 
 # ───────────────────────── 맥 접근성 손(시험은 이것들만 가짜로 바꾼다) ─────────────────────────
@@ -334,6 +347,11 @@ def same(a, b):
     return nfc(a or "") == nfc(b or "")
 
 
+def clean(raw):
+    """글 파일의 바이트 → 보여 드리고 보내는 글(둘이 같아야 하므로 한 자리에서만 만든다)."""
+    return raw.decode("utf-8-sig").replace("\r\n", "\n").strip()
+
+
 def squeeze(s):
     return "".join((s or "").split())
 
@@ -502,6 +520,7 @@ class Kakao:
 
     def calm(s):
         """카톡이 맨 앞이면 사람이 쓰는 중으로 보고 건드리지 않는다."""
+        checkpoint()
         if locked():
             raise Stop("screen_locked")
         f = get(s.app, "AXFrontmost")
@@ -972,7 +991,8 @@ class Room:
         return kids(s.w, "AXSheet")
 
     def still(s, draft=""):
-        """누르기 앞마다: 안 잠김 · 카톡이 맨 앞이 아님 · 같은 방 창이 꼭 하나 · 입력칸이 그대로."""
+        """누르기 앞마다: 그만두라는 말이 없음 · 안 잠김 · 카톡이 맨 앞이 아님 · 같은 방 창이 꼭 하나 · 입력칸이 그대로."""
+        checkpoint()
         if locked():
             raise Stop("screen_locked")
         f = get(s.app, "AXFrontmost")
@@ -1229,9 +1249,12 @@ def seen_times(rows, msg):
     """그 줄들에서 우리가 보낸 이 글이 몇 번 보이나(카톡은 500자 넘는 글을 앞 499자로 잘라 보인다). 남이 보낸 줄 ·
     어느 쪽인지 못 읽은 줄 · 아직 가는 중이거나 실패 표시가 붙은 줄은 세지 않는다 → 못 보면 모름이 된다."""
     want, n = squeeze(msg[:499] if len(msg) > 500 else msg), 0
+
+    def ours(v):
+        return squeeze(v).startswith(want) if len(msg) > 500 else squeeze(v) == want
     for x in rows:
         t = walk_text(x)
-        n += any(squeeze(v).startswith(want) and side(x, v) == "나" for v in t) and not any(v.startswith(UPLOADING + BROKEN) for v in t)
+        n += any(ours(v) and side(x, v) == "나" for v in t) and not any(v.startswith(UPLOADING + BROKEN) for v in t)
     return n
 
 
@@ -1543,16 +1566,13 @@ def send_file(r, x):
 
 
 # ───────────────────────── 한 묶음 보내기 ─────────────────────────
-CUT = {"cut": False}
-
-
-def run(rooms, tell=lambda: None, wait_min=WAIT_MIN, halted=lambda: False):
+def run(rooms, tell=lambda: None, wait_min=WAIT_MIN, app=None):
     """[(방 이름, [Item…])] 을 차례대로 모두 보낸 다음, 올라갔는지는 끝에 한꺼번에 본다. Item 들의 state 를 채운다.
     하나가 안 눌리면 그 방의 뒤 것은 안 보낸다 · 다른 방은 이어 간다."""
-    app, opened, win, looked, note = None, {}, {}, set(), ""
+    opened, win, looked, note = {}, {}, set(), ""
 
     def settle(rs, end):
-        while not CUT["cut"]:
+        while not stopping():
             left = 0
             for name, its in rs:
                 if any(x.state == "WAIT" and x.at is not None for x in its):
@@ -1576,7 +1596,7 @@ def run(rooms, tell=lambda: None, wait_min=WAIT_MIN, halted=lambda: False):
             if not was:
                 continue
             while rows is None:
-                if CUT["cut"]:
+                if stopping():
                     return
                 try:
                     rows = win[name].fresh(min(x.k0 for x in sent), {nfc(x.name) for x in sent})
@@ -1607,8 +1627,7 @@ def run(rooms, tell=lambda: None, wait_min=WAIT_MIN, halted=lambda: False):
             while j < len(its):
                 x = hot = its[j]
                 try:
-                    if CUT["cut"] or halted():
-                        raise Cut("cut")
+                    checkpoint()
                     if name not in win:
                         app = app or Kakao()
                         if name not in app.titles() and hands() < OPEN_IDLE:
@@ -1628,7 +1647,7 @@ def run(rooms, tell=lambda: None, wait_min=WAIT_MIN, halted=lambda: False):
                         if hashlib.sha256(raw).hexdigest() != x.sha:
                             raise Stop("content_changed")
                         try:
-                            send_text(r, raw.decode("utf-8").rstrip("\n"))
+                            send_text(r, clean(raw))
                         except Unknown as e:
                             x.state, x.why = "UNKNOWN", str(e)
                             raise Stop("after_unknown")
@@ -1645,16 +1664,14 @@ def run(rooms, tell=lambda: None, wait_min=WAIT_MIN, halted=lambda: False):
                 except Stop as e:
                     why = str(e)
                     if x.state == "WAIT":
-                        if CUT["cut"]:
-                            why = "cut" + (" sheet_left" if "sheet_left" in why else "")
                         x.touched = False
                         tell()
-                        if not CUT["cut"] and why.startswith(SLOW):
+                        if why.startswith(SLOW):
                             slow = slow or clock()
                             if clock() - slow < 60:
                                 sleep(2)
                                 continue
-                        elif not CUT["cut"] and why.startswith(WAITS):
+                        elif why.startswith(WAITS):
                             if clock() < late:
                                 sleep(2)
                                 continue
@@ -1665,7 +1682,7 @@ def run(rooms, tell=lambda: None, wait_min=WAIT_MIN, halted=lambda: False):
                         x.state, x.why = "UNKNOWN", "누르는 사이 오류 %s" % type(e).__name__
                     else:
                         slow = slow or clock()
-                        if clock() - slow < 60 and not CUT["cut"]:
+                        if clock() - slow < 60:
                             sleep(2)
                             continue
                         x.state, x.why = "NOT_SENT", "rows_unreadable"
@@ -1674,19 +1691,14 @@ def run(rooms, tell=lambda: None, wait_min=WAIT_MIN, halted=lambda: False):
                     x.state, x.why = "UNKNOWN" if hit else "NOT_SENT", "error %s" % type(e).__name__
                 break
             hot = None
-            if CUT["cut"]:
-                note = "cut"
             if note:
                 break
         settle(rooms, clock() + UPLOAD_MAX)
         again()
     except (Exception, Cut) as e:
-        CUT["cut"] = CUT["cut"] or isinstance(e, Cut)
         if hot is not None and hot.state == "WAIT" and hot.touched:
-            hot.state, hot.why = ("UNKNOWN", "누르는 사이 끊김") if PRESSED["yes"] else ("NOT_SENT", "cut")
+            hot.state, hot.why = ("UNKNOWN", "누르는 사이 끊김") if PRESSED["yes"] else ("NOT_SENT", str(e) if isinstance(e, Cut) else "error")
         note = note or "cut"
-    for z in _signals():
-        signal.signal(z, signal.SIG_IGN)
     for name, its in rooms:
         lost = False
         for x in its:
@@ -1711,10 +1723,7 @@ def _signals():
 
 
 def on_signal(*_):
-    for z in _signals():
-        signal.signal(z, signal.SIG_IGN)      # 둘째 신호가 시트 닫기를 끊지 않게
-    CUT["cut"] = True
-    raise Cut("cut")
+    CUT["cut"] = True      # 표지만 세운다(멈추는 곳은 checkpoint)
 
 
 # ───────────────────────── 기록 · 일감 ─────────────────────────
@@ -1772,13 +1781,16 @@ def sweep_jobs():
         names = os.listdir(state_dir())
     except OSError:
         return
-    for n in names:
-        if re.fullmatch(r"job-[0-9a-f]{12}\.(json|lock|alive|stop)", n):
-            try:
-                if wall() - os.path.getmtime(_p(n)) > JOB_KEEP:
-                    os.unlink(_p(n))
-            except OSError:
-                pass
+    ids = {m[1] for m in (re.fullmatch(r"job-([0-9a-f]{12})\.(?:json|lock|alive|stop)", n) for n in names) if m}
+    for i in ids:      # 일감마다 통째로 — 표지나 잠금만 먼저 지우면 산 일감이 그만두라는 말을 잃는다
+        mine = [_p(n) for n in names if n.startswith("job-%s." % i)]
+        try:
+            if all(wall() - os.path.getmtime(f) > JOB_KEEP for f in mine) and not Job(i).working():
+                for f in mine + [_p("job-%s.alive" % i)]:
+                    if os.path.exists(f):
+                        os.unlink(f)
+        except OSError:
+            pass
 
 
 def tool_sha():
@@ -1878,6 +1890,9 @@ def human(n):
     return "%d바이트" % n
 
 
+NICE = {"text": "글", "image": "작은 그림", "file": "작은 파일"}
+
+
 def call_item(x):
     return "글" if x["kind"] == "text" else {"image": "그림", "video": "동영상", "file": "파일"}[x["kind"]] + " 「%s」" % x["name"]
 
@@ -1903,11 +1918,15 @@ def result_say(job):
             say.append("안 나갔습니다 — %s. %s" % (names["NOT_SENT"], why_say(by["NOT_SENT"][0]["why"])))
         parts.append("%s: %s" % (call_room(r), " ".join(say)))
         all_ += its
+    tried = job.get("tried") or []
+    if any(x["state"] != "OK" for x in tried):
+        word = {"OK": "보냄", "FAILED": "실패", "UNKNOWN": "나갔는지 모름", "NOT_SENT": "안 나감"}
+        parts.append("먼저 해 본 「나와의 채팅」 시험: %s." % ", ".join("%s %s" % (NICE[x["kind"]], word[x["state"]]) for x in tried))
     st = {x["state"] for x in all_}
     rc = 0 if st == {"OK"} else 4 if st & {"UNKNOWN", "FAILED"} else 5
     if rc == 5 and st == {"NOT_SENT"} and all_[0]["why"].startswith(WAITS):
         rc = 3
-    if any("sheet_left" in x["why"] for x in all_):
+    if any("sheet_left" in x["why"] for x in all_ + tried):
         parts.append("카카오톡의 그 방에 「열기」 나 「전송」 을 묻는 창이 남아 있으면 「취소」 를 눌러 주세요.")
     return " ".join(parts), rc == 0, rc, [{"room": i, "kind": x["kind"], "state": x["state"], "why": x["why"]}
                                           for i, r in enumerate(job["rooms"], 1) for x in r["items"]]
@@ -1989,11 +2008,11 @@ def fill_item(x):
         if x["kind"] == "text":
             with open(p, "rb") as f:
                 raw = f.read()
-            t = raw.decode("utf-8")
-            if not t.strip():
+            t = clean(raw)
+            if not t:
                 return "보낼 글이 비어 있습니다."
             x["size"], x["sha"] = len(raw), hashlib.sha256(raw).hexdigest()      # 보여 드리는 글과 지문이 같은 것에서 나오게
-            x["text"] = t.strip()
+            x["text"] = t
             return None
     except UnicodeDecodeError:
         return "글 파일을 읽지 못했습니다(UTF-8 이 아닙니다)."
@@ -2056,7 +2075,7 @@ def cmd_plan(a):
     say = " 그리고 ".join(lines) + "을(를) 보냅니다."
     if lack:
         say += " 이 컴퓨터의 지금 카카오톡에서는 처음이라, 먼저 「나와의 채팅」 에 시험으로 %s을(를) 한 번 보내 보고 잘 되면 이어서 보냅니다." % \
-               ", ".join(t for w, t in (("text", "글"), ("image", "작은 그림"), ("file", "작은 파일")) if w in lack)
+               ", ".join(NICE[w] for w in NICE if w in lack)
     if any(x["kind"] != "text" for r in rooms for x in r["items"]) or "file" in lack:
         say += " 파일을 고르는 동안 카카오톡의 「열기」 창이 몇 초 보입니다."
     write_json(job_path(job["id"]), job)
@@ -2068,12 +2087,8 @@ def load_job(a):
     return job if job.data else None
 
 
-def no_plan():
-    return fail("no_plan", 2, "그 물음의 기록이 없어 보내지 않았습니다. 처음부터 다시 여쭙겠습니다.")
-
-
 def no_record():
-    """결과를 물었는데 기록이 없음 = 나갔는지 모름. 다시 보내자고 하지 않는다."""
+    """그 번호의 기록이 없거나 못 읽음 = 이미 나갔는지 모름. 어느 동사에서든 다시 보내자고 하지 않는다."""
     return fail("no_record", 4, "그 보내기의 기록이 남아 있지 않아 나갔는지 알 수 없습니다. 다시 보내지 말고 그 방을 직접 봐 주세요.")
 
 
@@ -2083,7 +2098,7 @@ def cmd_send(a):
         return refuse(g)
     job = load_job(a)
     if not job:
-        return no_plan()
+        return no_record()
     try:
         with open(a.answer_file, encoding="utf-8") as f:
             ans = f.read()
@@ -2176,7 +2191,7 @@ class Job:
             return d["state"] == "sending" and not s.working() and (d.get("owner") or wall() - d["sent_at"] > START_WAIT)
 
         def close(d):
-            for r in d["rooms"]:
+            for r in d["rooms"] + [{"items": d.get("tried") or []}]:
                 for x in r["items"]:
                     if x.get("state", "WAIT") == "WAIT":
                         x["state"], x["why"] = ("UNKNOWN", "도중에 끊김") if x.get("touched") else ("NOT_SENT", "cut")
@@ -2185,9 +2200,9 @@ class Job:
         return s.move(dead, close)
 
 
-def finish_job(d, **more):
+def finish_job(d, state="done", **more):
     """끝난 일감 — 결과를 말하는 데 필요 없는 것(파일 경로 · 지문)은 지운다."""
-    d.update(more, state="done")
+    d.update(more, state=state)
     for r in d["rooms"]:
         for x in r["items"]:
             x.pop("path", None)
@@ -2201,8 +2216,8 @@ def wait_result(job, secs):
         d = job.data
         if not d:
             return no_record()
-        if d["state"] == "sending" and not job.working():
-            job.bury()
+        if d["state"] == "sending":
+            job.bury()          # 죽은 것일 때만 닫힌다(그 안에서 잠금을 쥐고 본다)
             d = job.data or d
         if d["state"] == "done":
             say, ok, rc, items = result_say(d)
@@ -2224,15 +2239,10 @@ def cmd_cancel(a):
     job = load_job(a)
     if not job:
         return no_record()
-    if job.move(lambda d: d["state"] == "planned", lambda d: d.update(state="cancelled")) or (job.data or {}).get("state") == "cancelled":
+    if job.move(lambda d: d["state"] == "planned", lambda d: finish_job(d, "cancelled")) or (job.data or {}).get("state") == "cancelled":
         return out({"ok": True, "state": "cancelled", "say": "알겠습니다. 보내지 않겠습니다."})
     if job.data and job.data["state"] == "sending":
-        job.ask_stop()          # 신호가 안 먹는 때(시험을 마무리하는 동안)에도 다음 것을 누르기 앞에 본다
-        if job.data.get("owner") and job.working():
-            try:
-                os.kill(job.data["owner"], signal.SIGTERM)
-            except OSError:
-                pass
+        job.ask_stop()          # 표지 하나로만 말한다(프로세스 번호로 신호를 보내면 번호가 다시 쓰일 때 남을 끊는다)
     return wait_result(job, 60)
 
 
@@ -2270,6 +2280,7 @@ def cmd_work(a):
     for z in _signals():
         signal.signal(z, on_signal)
     me = os.getpid()
+    CUT["ask"] = job.stop_asked
     with alive:
         if not job.move(lambda d: d["state"] == "sending" and not d.get("owner"), lambda d: d.update(owner=me)):
             return 2
@@ -2281,15 +2292,13 @@ def _work(job, me):
     rooms = [(r["name"], [Item(x["kind"], x["path"], x["sha"], x["size"]) for x in r["items"]]) for r in d["rooms"]]
     flat = [x for _, its in rooms for x in its]
 
-    def put(d, done=False):
-        for (_, its), r in zip(rooms, d["rooms"]):
-            for x, y in zip(its, r["items"]):
-                y.update(state=x.state, why=x.why, touched=x.touched)
-        if done:
-            finish_job(d, secs=round(clock() - t0, 1))
-
-    def tell(done=False):
-        if not job.move(lambda d: d["state"] == "sending" and d.get("owner") == me, lambda d: put(d, done)):
+    def tell(more=lambda d: None):
+        def put(d):
+            for (_, its), r in zip(rooms, d["rooms"]):
+                for x, y in zip(its, r["items"]):
+                    y.update(state=x.state, why=x.why, touched=x.touched)
+            more(d)
+        if not job.move(lambda d: d["state"] == "sending" and d.get("owner") == me, put):
             raise Cut("cut")      # 이 일감이 내 것이 아니게 됨 → 더 누르지 않는다
 
     def none(why):
@@ -2311,18 +2320,19 @@ def _work(job, me):
                     trial_dir = _p("trial-%s" % d["id"])
                     os.makedirs(trial_dir, mode=0o700)
                     its = trial_items(d["trial"], trial_dir)
-                    run([(k.my_name(), its)], halted=job.stop_asked)
+
+                    def told(d):
+                        d["tried"] = [{"kind": x.kind, "state": x.state, "why": x.why, "touched": x.touched} for x in its]
+                    run([(k.my_name(), its)], lambda: tell(told), app=k)
                     if all(x.state == "OK" for x in its):
                         prove(d["kakao"], [x.kind for x in its])
                     else:
                         bad = next(x for x in its if x.state != "OK")
                         none(bad.why if bad.state == "NOT_SENT" and bad.why.startswith(WAITS + SLOW + ("cut",)) else "trial_failed")
-                    for z in _signals():
-                        signal.signal(z, on_signal)
-                if CUT["cut"] or job.stop_asked():
+                if stopping():
                     none("cut")
                 if all(x.state == "WAIT" for x in flat):
-                    run(rooms, tell, halted=job.stop_asked)
+                    run(rooms, tell, app=k)      # 시험한 바로 그 카톡에(그사이 카톡이 다시 떴으면 답이 없어 멈춘다)
                     if len(rooms) == 1 and d["rooms"][0]["me"] and all(x.state == "OK" for x in flat):
                         prove(d["kakao"], {need_way(x.kind) for x in flat if x.kind != "video"})
     except Stop as e:
@@ -2334,9 +2344,7 @@ def _work(job, me):
     finally:
         if trial_dir:
             shutil.rmtree(trial_dir, ignore_errors=True)
-    for z in _signals():
-        signal.signal(z, signal.SIG_IGN)
-    tell(done=True)
+    tell(lambda d: finish_job(d, secs=round(clock() - t0, 1)))
     states = [x.state for x in flat]
     ledger(event="done", plan=d["id"], secs=round(clock() - t0, 1), trial=len(d["trial"]), **{s: states.count(s) for s in sorted(set(states))})
     return 0

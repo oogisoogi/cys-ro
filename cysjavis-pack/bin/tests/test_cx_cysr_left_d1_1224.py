@@ -148,6 +148,10 @@ class Preflight(Scratch):
         path = self.root / "settings.json"
         path.write_bytes(b'{"mine":1}')
         before = path.read_bytes()
+        # 윈도우에서는 셸 찾기가 끼므로 명령 글자는 정해 준다(여기서 보는 것은 잠금뿐).
+        cmd = patch.object(pf, "_cys_hook_cmd", return_value="sh appbuild-gate.sh")
+        cmd.start()
+        self.addCleanup(cmd.stop)
         for wire, limit in ((True, pf.WIRE_LOCK_TIMEOUT_S), (False, 10.0)):
             check = pf.Preflight(fix=True, skips=[], wire_only=wire)
             real, waits = pf._settings_lock, []

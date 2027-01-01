@@ -7140,7 +7140,7 @@ async fn ensure_daemon_on(
     // cysd 를 되살리는 주 통로였다(부트 재시도 루프·재시작·drain 사이드카가 모두 여기로 온다).
     // fail-open 판정(TTL·pid 생존)이라 리셋이 비정상 종료해도 다음 기동은 정상이다.
     if reset_in_progress() {
-        return Err("완전 초기화가 진행 중 — 엔진을 켜지 않고 기다린다(끝난 뒤 앱을 다시 실행하라)".into());
+        return Err("완전 초기화가 진행 중 — 데몬 기동을 보류한다(완료 후 앱을 다시 실행하라)".into());
     }
     // ★X-1: launchd 가 cysd 를 적재 중이면 형제 spawn 전에 kickstart 로 위임한다(CLI connect() 와
     // 대칭 — src/bin/cys.rs). 종전엔 앱이 곧장 형제 cysd 를 띄워 launchd-cysd 와 시동 잠금을
@@ -14267,7 +14267,7 @@ exit 0
             assert!(st.3 >= Duration::from_millis(3900) && st.3 < Duration::from_millis(5000), "dead (stale) took {:?}", st.3);
             assert_eq!(
                 (rs.0.clone(), rs.1, rs.2),
-                (Err("완전 초기화가 진행 중 — 엔진을 켜지 않고 기다린다(끝난 뒤 앱을 다시 실행하라)".to_string()), 0, 1),
+                (Err("완전 초기화가 진행 중 — 데몬 기동을 보류한다(완료 후 앱을 다시 실행하라)".to_string()), 0, 1),
                 "dead + reset in progress: the base refusal, no spawn"
             );
             assert_eq!(reset.accepted(), 0);

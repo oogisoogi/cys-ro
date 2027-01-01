@@ -5,8 +5,8 @@ import { readdirSync, readFileSync } from "node:fs";
 
 // 이 저장소의 타입 검사에는 Bun 전역과 readdirSync 의 recursive 가 없다.
 declare const Bun: { Transpiler: new (o: { loader: string }) => { transformSync(s: string): string } };
-const tree = readdirSync as unknown as (dir: string, o: { recursive: true }) => string[];
-const SRC = new URL("./", import.meta.url).pathname;
+const tree = readdirSync as unknown as (dir: URL, o: { recursive: true }) => string[];
+const SRC = new URL("./", import.meta.url);
 // 화면에 내면 안 되는 낱말의 목록 자체(글이 아니라 거르개).
 const FILTER = { file: "restorebrief.ts", line: '"데몬",' };
 
@@ -16,7 +16,7 @@ test("화면 코드의 글에 「데몬」 0 · 훑는 눈이 살아 있다", ()
   expect(words("// 데몬\nexport const a = '데몬'; /* 데몬 */").length).toBe(1);
   const files = tree(SRC, { recursive: true }).map((f) => f.replace(/\\/g, "/")).filter((f) => f.endsWith(".ts") && !f.includes(".test."));
   expect(files.length).toBeGreaterThan(50);
-  const hits = files.flatMap((f) => words(readFileSync(SRC + f, "utf8")).map((l) => `${f}: ${l.slice(0, 160)}`));
+  const hits = files.flatMap((f) => words(readFileSync(new URL(f, SRC), "utf8")).map((l) => `${f}: ${l.slice(0, 160)}`));
   expect(hits).toEqual([`${FILTER.file}: ${FILTER.line}`]);
 });
 

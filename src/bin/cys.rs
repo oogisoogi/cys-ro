@@ -65454,6 +65454,28 @@ mod b360_tests {
         for f in [&file, &other] { std::fs::write(f, vec![b'b'; 1290]).unwrap(); }
         let (rc, err, _, cleared, _) = c1132_cycle(&pack, &file, &extra, true, false, c1132_saves(vec![b'c'; 1300]));
         assert!(rc == 84 && cleared == 0 && err.contains("12000 → 1300") && err.contains("12000 → 1290"), "읽은 크기가 기준에 안 남았다: {rc} {cleared} {err}");
+        // 거꾸로: 좌석이 잘라 저장한 바로 그때 곁의 파일이 막혀 멈추면, 잘린 크기가 새 기준이 되지 않는다(원문의 사본도 그대로).
+        let pack = R2cPack::new();
+        let (file, other) = (pack.dir.join("WORKER_TODO.md"), pack.dir.join("ZZ_NOTES.md"));
+        let first = vec![b'a'; 12_000];
+        std::fs::write(&file, &first).unwrap();
+        std::fs::write(&other, "x").unwrap();
+        let extra = ["--save-file", other.to_str().unwrap()];
+        let lock = other.clone();
+        let (rc, err, _, cleared, _) = c1132_cycle(&pack, &file, &extra, true, true, move |at, f| if at == "return" {
+            let (f, lock) = (f.to_path_buf(), lock.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                let _ = std::fs::remove_file(&lock);
+                std::fs::create_dir(&lock).unwrap(); // 읽을 수 없는 자리
+                c1132_write(&f, &[b'b'; 1200]);
+            });
+        });
+        assert!(rc == 84 && cleared == 0 && err.contains("save-nocopy"), "{rc} {cleared} {err}");
+        std::fs::remove_dir(&other).unwrap();
+        let (rc, err, _, cleared, _) = c1132_cycle(&pack, &file, &extra, true, true, c1132_saves(vec![b'c'; 1300]));
+        assert!(rc == 84 && cleared == 0 && err.contains("12000 → 1300"), "{rc} {cleared} {err}");
+        assert!(c1132_kept(&pack).iter().any(|(_, b)| *b == first));
     }
 
     /// LIMITS 8: 거두기가 같은 사본을 두 번 읽어, 둘째만 막히면 가장 큰 글을 크기 0 으로 보고 지웠다. 한 번 읽으면 못 읽음(안 건드림)과 온전함뿐이다.

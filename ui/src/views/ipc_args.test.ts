@@ -385,10 +385,11 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   · ★1.1.32(w20-cysr-47 의 반박 · 의식적 재핀) 비우기·닫기가 끝날 때까지 재예약을 막는 좌석별 횟수와 롤백 경합 시험 하나. PTY 쓰기는 그대로다.
   //   · ★1.1.32(w20-cysr-49 의 반박 · 의식적 재핀) state.rs 에 글이 바뀐 것만 세는 세대(draft_gen)를 더하고, handlers.rs 는 빈 좌석 회수의 안내 한 줄만 바꿨다. PTY 쓰기는 그대로다.
   //   · ★1.1.32(w20-cysr-50 의 반박 · 의식적 재핀) 발신자에게 답하는 저장 여부(queue_entry_durable)를 안쪽 표식의 판정과 갈랐다. PTY 쓰기는 그대로다.
+  //   · ★1.1.32(codex-burn52-0101 · 의식적 재핀) state.rs 는 그 두 함수의 설명 글만 바뀌었다(코드 줄 0).
   const DAEMON_1119: Record<string, string> = {
     //   · ★1.1.32(w20-cysr-50-1231 · 의식적 재핀) state.rs 는 큐 저장 금지 판정과 결재 기록 결과를, handlers.rs 는 feed.reply 의 기록 실패 표시를 바꿨다(PTY 쓰기는 그대로).
     "src/bin/cysd/handlers.rs": "9acd36e931d906d62ca35774a1cefc5b30defbee575136eb67c9e836188fe0a2",
-    "src/bin/cysd/state.rs": "c9f6f726585a6080b78dda43ad6df80928b895c5c84370ad3d4f2f4737fe87ce",
+    "src/bin/cysd/state.rs": "289d09f12385b31243dbffabf5a3215329508359e18521fc16861b92b21daf9a",
   };
   it("카드의 답을 못 넣은 까닭 — 화면이 가르는 데 쓰는 글이 데몬의 거절 글에 그대로 있다(TICKET=cysr1129-join-1230)", () => {
     for (const said of ["좌석에 답을 넣지 못했다({why})", "좌석에 답을 넣으려 했으나 들어간 것을 확인하지 못했다"]) expect(rs("src/bin/cysd/handlers.rs")).toContain(said);

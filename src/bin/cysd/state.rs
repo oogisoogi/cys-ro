@@ -8346,8 +8346,8 @@ impl Daemon {
     }
 
     /// 큐 WAL 이 **디스크에 반영됐는가**(마지막 `persist_queue_state` 가 끝까지 성공했는가).
-    /// watchdog 재시도와 「이미 처리했다」 표식(경보 인계 · 만료 통지)의 판정이 이 사실을 읽는다. 원본을 지키려고 쓰기를 멈춘 동안은 밀린 쓰기가 없으므로 참이다 —
-    /// 여기서 거짓이라 하면 그 표식이 서지 않아, 받은 경보와 지운 만료 통지가 되풀이해 들어온다. 발신자에게 답할 때는 [`Self::queue_entry_durable`].
+    /// watchdog 재시도와 「이미 통지했다」 표식(만료 통지)의 판정이 이 사실을 읽는다. 원본을 지키려고 쓰기를 멈춘 동안은 밀린 쓰기가 없으므로 참이다 —
+    /// 여기서 거짓이라 하면 그 표식이 서지 않아, 지운 만료 통지가 되풀이해 들어온다. 발신자에게 답할 때와 경보의 원본을 놓을 때는 [`Self::queue_entry_durable`].
     pub fn queue_wal_durable(&self) -> bool {
         !self.queue_persist_dirty.load(Ordering::Acquire)
     }

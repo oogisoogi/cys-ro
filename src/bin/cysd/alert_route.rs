@@ -2413,7 +2413,10 @@ pub fn reconcile_admitted(daemon: &Arc<Daemon>, now: Now) -> usize {
     if handoffs.is_empty() {
         return 0;
     }
-    let wal_durable = daemon.queue_wal_durable();
+    // ★1.1.32(TICKET=codex-burn52-0101): 원본을 놓는 근거는 「글이 파일에 있다」 다. 쓰기를 멈춘 동안에는 아무 글도 파일에 없으므로 큐가 쥔 것은 기다리고,
+    //   **이번 실행이 실은 것**이 큐를 떠나면 소비로 읽는다(안 그러면 받은 경보가 되풀이된다 · w20-cysr-50).
+    let wal_durable = daemon.queue_entry_durable();
+    let blocked = daemon.queue_wal_write_blocked.load(Ordering::SeqCst);
     // ★(triage X4) 복원이 불완전한 세대에서는 **복원된** 표식의 "큐에 없다" 를 소비로 읽지 않는다.
     //   이 세대가 만든 표식은 해당하지 않는다 — 그 항목은 실제로 이 메모리 큐를 지나갔다.
     let restore_incomplete = daemon.queue_restore_incomplete.load(Ordering::Acquire);
@@ -2433,7 +2436,7 @@ pub fn reconcile_admitted(daemon: &Arc<Daemon>, now: Now) -> usize {
                 acked += 1;
             }
             QueueHold::Held | QueueHold::Unknown => {}
-            QueueHold::Absent if admit_durable && !(from_restore && restore_incomplete) => {
+            QueueHold::Absent if (admit_durable && !(from_restore && restore_incomplete)) || (blocked && !from_restore) => {
                 state_lock(daemon).ack_admitted(&key);
                 acked += 1;
             }
@@ -3185,7 +3188,7 @@ fn commit_routed(
     from_pending: bool,
     budget: BudgetDurability,
 ) {
-    let durable = daemon.queue_wal_durable();
+    let durable = daemon.queue_entry_durable();
     state_lock(daemon).mark_admitted(&item.key, entry_id, durable);
     persist_pending(daemon, now, true);
     if durable {
@@ -5101,6 +5104,38 @@ mod drills {
             "승인 뒤에도 원본이 남아 다음 배차에서 중복된다"
         );
         assert_eq!(depth(&daemon, cso), 1, "승인이 큐 항목을 건드렸다");
+    }
+
+    /// ★1.1.32(TICKET=codex-burn52-0101 · rv-b50-cysr 굵음 4) 고침 전에는 대기 파일 쓰기를 멈춘 동안 경보의 원본을 적재하자마자 지워, 배달 전에 다시 켜지면
+    /// 그 경보가 어디에도 없었다. 원본을 남기되, 이번에 큐를 지나간 것은 다시 싣지 않는다(w20-cysr-50 의 되풀이).
+    #[test]
+    fn cysr_1132_52_alert_survives_a_restart_while_the_queue_file_is_blocked() {
+        let daemon = drill_daemon("blocked-handoff");
+        let cso = seat(&daemon, "cso");
+        let now = after_grace(&daemon);
+        daemon.queue_wal_write_blocked.store(true, Ordering::SeqCst);
+        handle_event(&daemon, &ev("context.threshold", Some(42), json!({"role": "worker", "context_pct": 62, "threshold": 60})), now);
+        assert_eq!(depth(&daemon, cso), 1, "전제: 메모리 큐에는 들어간다");
+        reconcile_admitted(&daemon, now);
+        let (key, entry) = {
+            let st = daemon.alert_route.lock().unwrap();
+            let (k, p) = st.pending.iter().next().expect("배달 전인데 원본이 없다 — 지금 꺼지면 경보가 사라진다");
+            (k.clone(), (p.admitted_as.clone(), p.admit_durable))
+        };
+        assert!(entry.0.is_some() && !entry.1, "파일에 안 남은 적재를 남았다고 적었다: {entry:?}");
+        // 다시 켠 데몬 = 표식은 파일에서 · 큐는 비었음 → 다시 싣게 표식을 지우고 원본은 남긴다.
+        daemon.alert_route.lock().unwrap().mark_restored_admission(&key);
+        let queued: Vec<_> = daemon.get_surface(cso).unwrap().pending_queue.lock().unwrap().drain(..).collect();
+        reconcile_admitted(&daemon, now);
+        assert!(daemon.alert_route.lock().unwrap().pending.get(&key).is_some_and(|p| p.admitted_as.is_none()), "다시 켠 뒤 경보가 사라졌다");
+        // 이번 실행에서 실은 것이 큐를 떠났다 = 배달됐다 → 원본을 놓는다(같은 경보가 되풀이되지 않는다).
+        {
+            let mut st = daemon.alert_route.lock().unwrap();
+            st.restored_admissions.remove(&key);
+            st.mark_admitted(&key, &queued[0].id, false);
+        }
+        reconcile_admitted(&daemon, now);
+        assert!(!daemon.alert_route.lock().unwrap().pending.contains_key(&key), "받은 경보가 다시 들어온다");
     }
 
     /// ★[codex blocking B1/B2] **디스크를 넘지 못한 적재는 재기동이 다시 적재한다.**

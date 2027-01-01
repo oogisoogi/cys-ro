@@ -394,9 +394,10 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   //   · ★1.1.33(TICKET=cysr1133-e-0102 · 의식적 재핀) handlers.rs 는 surface.list 에 가산 키 `shell`(CYS_SHELL) 하나와 그 단언. 입력 갈래와 state.rs 는 그대로다.
   //   · ★1.1.33(TICKET=codex-burn55-0102 · 의식적 재핀) handlers.rs 는 좌석 깊이를 에이전트 세대와 함께 두는 것과 그 시험 · 시험용 수집 한 차례 · 견본 경로, 그리고 위 `shell` 키를 합친 것이다. state.rs 는 그대로다.
   //     surface.send_text·surface.send_key·queue.clear·queue.drop 갈래는 1.1.32(36425ddca)와 바이트가 같다.
+  //   · ★1.1.33(TICKET=codex-burn55-0102 · rv-b55-1133 · 의식적 재핀) handlers.rs 는 끝남을 알린 좌석의 등록을 다음 세대의 깊이로 적는 한 줄과 그 시험뿐이다. 입력 갈래 넷과 state.rs 는 그대로다.
   const DAEMON_1119: Record<string, string> = {
     //   · ★1.1.32(w20-cysr-50-1231 · 의식적 재핀) state.rs 는 큐 저장 금지 판정과 결재 기록 결과를, handlers.rs 는 feed.reply 의 기록 실패 표시를 바꿨다(PTY 쓰기는 그대로).
-    "src/bin/cysd/handlers.rs": "63891b4b97345bd099bcef68b027a696abfa38b9a0f1d3e5e4fa23c7b2f055f7",
+    "src/bin/cysd/handlers.rs": "b78e616a0f310f86941d8be801e72edf0691cb2978dd7a790496cf5bba55b4fd",
     "src/bin/cysd/state.rs": "d6ab7e7d4c9761933f1d6c3aaa4fd511ad4244e9bec3c4569315d0589a9e4a73",
   };
   it("카드의 답을 못 넣은 까닭 — 화면이 가르는 데 쓰는 글이 데몬의 거절 글에 그대로 있다(TICKET=cysr1129-join-1230)", () => {

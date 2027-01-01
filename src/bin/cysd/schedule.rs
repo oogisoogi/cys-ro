@@ -1171,13 +1171,21 @@ fn mem_last_fired() -> &'static std::sync::Mutex<HashMap<String, i64>> {
     MEM.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+// 틱과 되돌리기가 같은 임시 파일을 쓰며, 늦은 틱 저장은 지운 기록을 되살릴 수 있다.
+static STATE_WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn mem_merge_into(state: &mut ScheduleState) -> bool {
     let mut changed = false;
     if let Ok(m) = mem_last_fired().lock() {
         for (k, v) in m.iter() {
             // 메모리가 더 최신이면 그것이 진실이다(디스크 쓰기 실패분을 복원).
             let cur = state.last_fired.get(k).copied().unwrap_or(0);
-            if *v > cur {
+            if *v < 0 {
+                if cur == -*v {
+                    state.last_fired.remove(k);
+                    changed = true;
+                }
+            } else if *v > cur {
                 state.last_fired.insert(k.clone(), *v);
                 changed = true;
             }
@@ -1248,9 +1256,9 @@ struct JobResultEntry {
 
 /// ★결과 원장 — **프로세스 메모리 전용**(반박 D1 · 설계 §3 B2①).
 ///
-/// `schedule_state.json` 에 싣지 않는 이유: 그 파일의 writer 는 scheduler_tick 하나이고 고정 tmp
-/// 이름(`schedule_state.json.tmp`)을 잠금 없이 쓴다. `fire()` 는 별도 tokio 태스크(여러 개 동시)라
-/// 여기서 쓰면 두 번째 동시 writer 가 생기고, 섞이거나 잘린 파일 → 손상 격리 → 재시드 루프(어느
+/// `schedule_state.json` 에 싣지 않는 이유: 그 파일의 writer 는 scheduler_tick 과 원샷 되돌리기 둘뿐이고(`STATE_WRITER` 로 차례를
+/// 지킨다) 고정 tmp 이름(`schedule_state.json.tmp`)을 쓴다. `fire()` 는 별도 tokio 태스크(여러 개 동시)라
+/// 여기서 쓰면 동시 writer 가 또 생기고, 섞이거나 잘린 파일 → 손상 격리 → 재시드 루프(어느
 /// 잡도 영영 발화 안 함 · 앵커 ③)라는 이 모듈이 스스로 경고한 계급이 다시 열린다. `schedule list`
 /// 는 RPC(`schedule.status`)로 데몬 메모리를 읽으므로 메모리만으로 충분하다. 데몬 재시작 시 비는
 /// 것은 의도된 한계다(그때는 "재시작 이후 발화 없음" = `-` 로 보인다).
@@ -1472,7 +1480,7 @@ fn wait_for_restore(daemon: &Arc<Daemon>, job: &Job, due: i64, now_ts: i64) -> R
     let known = waiting.contains(&mark);
     let restoring = matches!(
         daemon.auto_restore_phase.load(Ordering::Relaxed),
-        crate::AUTO_RESTORE_RUNNING | crate::AUTO_RESTORE_RETRY_WAIT | crate::AUTO_RESTORE_HELD
+        crate::AUTO_RESTORE_RUNNING | crate::AUTO_RESTORE_RETRY_WAIT | crate::AUTO_RESTORE_HELD | crate::AUTO_RESTORE_LAST_WAIT
     );
     let launches = job.fresh || job.if_absent.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case("launch"));
     let late = now_ts - due;
@@ -1523,6 +1531,7 @@ fn scheduler_tick(daemon: &Arc<Daemon>) {
     prune_pace(&jobs); // ★1.1.24: 지워졌거나 꺼졌거나 대상에서 빠진 잡의 느림 기록을 걷는다(붙잡힘 알림이 영영 안 걷히지 않게 · codex R1 6번)
     let now = Local::now();
     let now_ts = now.timestamp();
+    let _writer = STATE_WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let loaded = load_state(daemon);
     let can_save = loaded.is_some();
     let mut state = loaded.unwrap_or_default();
@@ -1803,10 +1812,18 @@ fn requeue_oneshot_after_frozen_at(daemon: &Arc<Daemon>, path: &std::path::Path,
     })()
     .unwrap_or(false);
     if !ok {
-        // 상태 저장까지 실패했다면 다음 틱이 원본을 다시 보낸다. 뒤 회차의 기록은 건드리지 않는다.
+        let _writer = STATE_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        // 저장에 실패해도 다음 틱이 같은 회차의 기록만 걷을 수 있어야 한다.
         if let Ok(mut m) = mem_last_fired().lock() {
             if m.get(&job.id) == Some(&at) {
-                m.remove(&job.id);
+                m.insert(job.id.clone(), -at);
+            }
+        }
+        if let Some(mut state) = load_state(daemon) {
+            if mem_merge_into(&mut state) {
+                if let Err(e) = save_state(daemon, &state) {
+                    eprintln!("[cysd] schedule: 원샷 '{}' 발화 기록 되돌리기 실패({e})", job.id);
+                }
             }
         }
     }
@@ -7397,6 +7414,96 @@ mod h2_schedule_hold_tests {
                 j["at"] = json!(after);
                 assert_eq!(saved["jobs"], json!([j]));
             }
+        });
+    }
+
+    // 앞 판은 마지막 한 번을 기다리는 동안을 「복원 끝」 으로 읽어, 그 사이 만기가 된 글을 받을 자리 없이 지웠다.
+    #[test]
+    fn cysr_1133_last_wait() {
+        for (id, returns) in [("back-1133", true), ("absent-1133", false)] {
+            fixture(|d, _| {
+                d.auto_restore_phase.store(crate::AUTO_RESTORE_LAST_WAIT, Ordering::Relaxed);
+                let at = Local::now().timestamp() - 5;
+                write_wake(id, at, "[wake] A");
+                tick_and_drain(d, false);
+                assert_eq!(load_jobs()[0].at, Some(at));
+                assert!(!load_state(d).unwrap().last_fired.contains_key(id));
+                let master = returns.then(|| waiting_master(d));
+                if !returns {
+                    d.auto_restore_phase.store(crate::AUTO_RESTORE_DONE, Ordering::Relaxed);
+                }
+                tick_and_drain(d, false);
+                tick_and_drain(d, false);
+                assert!(load_jobs().is_empty());
+                if let Some(master) = master {
+                    assert_eq!(events(d, "schedule.fired").len(), 1);
+                    assert_wake_delivered(d, &master);
+                } else {
+                    let errors = events(d, "schedule.error");
+                    assert_eq!(errors.len(), 1);
+                    assert!(errors[0]["payload"]["error"].as_str().unwrap().contains("absent"));
+                }
+            });
+        }
+    }
+
+    // 앞 판은 메모리의 발화 기록만 지워, 디스크에 적힌 같은 시각이 재개 뒤의 발화를 영영 막았다.
+    #[test]
+    fn cysr_1133_pause_writable_state() {
+        fixture(|d, _| {
+            let master = waiting_master(d);
+            let _mask = HKnobGuard::set(&[("CYS_MACHINE_INJECT_HOLD_AXES", "modal")]);
+            let id = "pause-1133";
+            let at = Local::now().timestamp() - 5;
+            write_wake(id, at, "[wake] A");
+            let lock = ScheduleFileLock::acquire(&schedule_path()).unwrap();
+            tick_and_drain(d, true);
+            drop(lock);
+            assert_eq!(events(d, "schedule.oneshot_requeued")[0]["payload"]["ok"], false);
+            assert_eq!(load_jobs()[0].at, Some(at));
+            assert!(state_path(d).exists());
+            let mut state = load_state(d).unwrap();
+            assert!(!state.last_fired.contains_key(id));
+            state.last_fired.insert(id.into(), at + 1);
+            mem_merge_into(&mut state);
+            assert_eq!(state.last_fired[id], at + 1);
+            state.last_fired.insert(id.into(), at);
+            assert!(mem_merge_into(&mut state));
+            assert!(!state.last_fired.contains_key(id));
+            d.set_paused(false);
+            tick_and_drain(d, false);
+            tick_and_drain(d, false);
+            assert!(load_jobs().is_empty());
+            assert_eq!(events(d, "schedule.fired").len(), 1);
+            assert_wake_delivered(d, &master);
+        });
+    }
+
+    // 틱의 저장은 됐는데 되돌리는 순간의 저장만 실패(백신이 파일을 쥠 등)해도 다음 틱이 그 회차의 기록을 걷는다.
+    #[test]
+    fn cysr_1133_requeue_save_fails() {
+        fixture(|d, _| {
+            let master = waiting_master(d);
+            let id = "pause-save-1133";
+            let at = Local::now().timestamp() - 5;
+            write_wake(id, at, "[wake] A");
+            let wake = load_jobs()[0].clone();
+            let mut state = ScheduleState::default();
+            state.last_fired.insert(id.into(), at);
+            save_state(d, &state).unwrap();
+            mem_record(id, at);
+            let tmp = state_path(d).with_extension("json.tmp");
+            std::fs::create_dir(&tmp).unwrap();
+            let lock = ScheduleFileLock::acquire(&schedule_path()).unwrap();
+            requeue_oneshot_after_frozen_at(d, &schedule_path(), &wake);
+            drop(lock);
+            std::fs::remove_dir(tmp).unwrap();
+            assert_eq!(load_state(d).unwrap().last_fired[id], at);
+            tick_and_drain(d, false);
+            tick_and_drain(d, false);
+            assert!(load_jobs().is_empty());
+            assert_eq!(events(d, "schedule.fired").len(), 1);
+            assert_wake_delivered(d, &master);
         });
     }
 

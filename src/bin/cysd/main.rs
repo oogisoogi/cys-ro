@@ -2114,12 +2114,13 @@ pub const AUTO_RESTORE_RUNNING: u8 = 1;
 pub const AUTO_RESTORE_RETRY_WAIT: u8 = 2;
 pub const AUTO_RESTORE_DONE: u8 = 3;
 pub const AUTO_RESTORE_HELD: u8 = 4;
+pub const AUTO_RESTORE_LAST_WAIT: u8 = 5;
 
 pub fn auto_restore_phase_str(v: u8) -> &'static str {
     match v {
         AUTO_RESTORE_RUNNING => "running",
         AUTO_RESTORE_RETRY_WAIT => "retry_wait",
-        AUTO_RESTORE_DONE => "done",
+        AUTO_RESTORE_DONE | AUTO_RESTORE_LAST_WAIT => "done",
         AUTO_RESTORE_HELD => "held",
         _ => "off",
     }
@@ -2891,8 +2892,9 @@ fn loop_auto_restore(
             .map(|(_, v)| std::path::PathBuf::from(v))
             .or_else(|| std::env::var_os("PHOENIX_CYS").filter(|v| !v.is_empty()).map(std::path::PathBuf::from))
             .unwrap_or_else(|| std::path::PathBuf::from("cys"));
-        // 기다리는 동안은 「복원 끝」 — 편성이 최대 1시간 묶이지 않는다. 실제로 한 번 더 돌 때만 「복원 중」.
-        daemon.auto_restore_phase.store(AUTO_RESTORE_DONE, std::sync::atomic::Ordering::Relaxed);
+        // 기다리는 동안은 바깥에 「복원 끝」 으로 말한다 — 편성이 최대 1시간 묶이지 않는다. 실제로 한 번 더 돌 때만 「복원 중」.
+        // 없는 자리로 가는 예약만 이 값을 보고 기다린다(1.1.33 · 한 번짜리 예약이 받을 자리가 없어 사라지던 것).
+        daemon.auto_restore_phase.store(AUTO_RESTORE_LAST_WAIT, std::sync::atomic::Ordering::Relaxed);
         eprintln!("[cysd] auto-restore 두 번 실패(exit={last:?}) — {}분마다 cys 확인 {}번까지 · 정상이면 한 번 더", LAST_CHANCE_EVERY.as_secs() / 60, LAST_CHANCE_PROBES);
         let extra = last_chance_with(
             |i| {
@@ -6612,12 +6614,13 @@ mod auto_restore_tests {
         let src = include_str!("main.rs");
         let a = src.find("fn loop_auto_restore(").unwrap();
         let body = &src[a..a + src[a..].find("\n}\n").unwrap()];
-        for needle in ["let runs = loop_auto_restore_with(", "last_chance_wanted(runs, last)", "\"CYS_RESTORE_LAST_CHANCE\"", "store(AUTO_RESTORE_DONE", "last_chance_with(",
+        for needle in ["let runs = loop_auto_restore_with(", "last_chance_wanted(runs, last)", "\"CYS_RESTORE_LAST_CHANCE\"", "store(AUTO_RESTORE_LAST_WAIT", "last_chance_with(",
                        "std::env::var_os(\"PHOENIX_CYS\")", "probe_cys_version(&cys, &env,"] {
             assert!(body.contains(needle), "되살리기에 {needle} 없음");
         }
-        let done = body.find("store(AUTO_RESTORE_DONE").unwrap();
-        assert!(done < body.find("last_chance_with(").unwrap(), "기다리기 전에 「복원 끝」 이어야 편성이 안 묶인다");
+        let wait = body.find("store(AUTO_RESTORE_LAST_WAIT").unwrap();
+        assert!(wait < body.find("last_chance_with(").unwrap());
+        assert_eq!(auto_restore_phase_str(super::AUTO_RESTORE_LAST_WAIT), "done", "편성이 기다리면 안 된다");
         let extra = &body[body.find("last_chance_with(").unwrap()..];
         assert_eq!(extra.matches("wait_restore_run_free(").count(), 1, "마지막 한 번도 앞선 복원을 기다린다(codex R1 3번)");
     }

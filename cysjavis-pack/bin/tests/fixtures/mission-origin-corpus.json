@@ -1195,6 +1195,51 @@
    "expect": {"mission": null}
   },
   {
+   "name": "ME-ack-then-short-go",
+   "text": "네, 좋아. 진행",
+   "expect": {"mission": "네, 좋아. 진행"}
+  },
+  {
+   "name": "ME-ack-then-short-commit",
+   "text": "고맙습니다! 커밋",
+   "expect": {"mission": "고맙습니다! 커밋"}
+  },
+  {
+   "name": "ME-ack-then-short-continue",
+   "text": "수고하셨습니다. 계속",
+   "expect": {"mission": "수고하셨습니다. 계속"}
+  },
+  {
+   "name": "ME-ack-then-short-mark",
+   "text": "네, 좋아. 진행.",
+   "expect": {"mission": "네, 좋아. 진행."}
+  },
+  {
+   "name": "ME-short-then-ack-pieces",
+   "text": "진행. 네, 감사합니다.",
+   "expect": {"mission": "진행. 네, 감사합니다."}
+  },
+  {
+   "name": "ME-ack-then-short-stop-as-before",
+   "text": "네, 좋아. 그만",
+   "expect": {"mission": "네, 좋아. 그만"}
+  },
+  {
+   "name": "ME-ack-then-two-tokens",
+   "text": "네, 좋아. 1 2",
+   "expect": {"mission": "1 2"}
+  },
+  {
+   "name": "ME-old-ack-then-short-as-before",
+   "text": "좋아. 진행",
+   "expect": {"mission": null}
+  },
+  {
+   "name": "ME-pause-pieces-then-short",
+   "text": "네, 잠깐. 그만",
+   "expect": {"mission": null}
+  },
+  {
    "name": "ME-ack-closing-well-done",
    "text": "수고하셨습니다!",
    "expect": {"mission": null}

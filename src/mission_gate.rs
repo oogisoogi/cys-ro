@@ -1837,6 +1837,54 @@ fn is_ack_word(s: &str) -> bool {
     ACK_CLAUSES.contains(&ack_key(s).as_str())
 }
 
+/// 1.1.33 에 더한 인사 셋 — 인사를 떼고 남은 지시가 한두 글자뿐이면 이 셋도 떼지 않고 원문대로 적는다(python `ACK_ADDED`).
+const ACK_ADDED: [&str; 3] = ["고맙습니다", "수고하셨습니다", "수고하셨어요"];
+
+/// 끝 부호를 뗀 이 절을 맞장구로 버리나(python `_is_ack`). 여러 조각짜리는 앞에 지시가 없을 때만 — 지시 뒤의 「아니, 잠깐」 은 그 지시를 거두는
+/// 말일 수 있어 원문대로 남긴다. `plain` = 1.1.32 까지의 규칙(조각을 안 보고, 뒤에 더한 인사 셋도 안 뗌).
+fn drops_as_ack(ack: &str, after_instruction: bool, plain: bool) -> bool {
+    if ack.is_empty() || is_ack_word(ack) {
+        return !(plain && ACK_ADDED.contains(&ack_key(ack).as_str()));
+    }
+    !plain && !after_instruction && is_ack_clause(ack)
+}
+
+/// 프롬프트를 절로 나눠 (남긴 절, 버린 까닭, 버린 맞장구에 멈춤 말이 있었나)로 — 임무 추출과 보류 표지가 **같은 것**을 본다.
+/// 인사를 떼고 남은 지시가 한두 글자뿐이면(「네, 좋아. 진행」) 떼지 않은 원문을 돌려준다 = 1.1.32 와 같은 답. 멈춤 말이 섞였으면 그대로 둔다.
+fn sift_clauses(prompt: &str) -> (Vec<String>, Vec<&'static str>, bool) {
+    let clauses = split_clauses(drop_client_autocont_line(prompt)); // ★1.1.22 v0152 선택: 첫 줄 클라이언트 「이어서」 글은 뗀다
+    let pass = |plain: bool| {
+        let (mut kept, mut dropped, mut pause) = (Vec::new(), Vec::new(), false);
+        for c in &clauses {
+            if crate::declaration::is_declaration_clause(c) {
+                dropped.push("선언절");
+            } else if crate::declaration::is_question_clause(c) {
+                dropped.push("질의·인용절");
+            } else {
+                // 질의 판정 뒤 비교용으로만 끝 부호를 뗀다(부호뿐인 절은 버림 · 지시문은 그대로).
+                let ack = strip_ack_tail(c);
+                if drops_as_ack(ack, !kept.is_empty(), plain) {
+                    pause |= std::iter::once(ack).chain(ack_pieces(ack)).any(is_pause_word);
+                    dropped.push("ack절");
+                } else {
+                    kept.push(c.clone());
+                }
+            }
+        }
+        (kept, dropped, pause)
+    };
+    let out = pass(false);
+    if !out.2 && (1..MISSION_MIN_CHARS).contains(&bare_len(&out.0)) {
+        return pass(true);
+    }
+    out
+}
+
+/// 남긴 절의 글자 수(절마다 끝 부호를 떼고 셈).
+fn bare_len(kept: &[String]) -> usize {
+    collapse_ws(&kept.iter().map(|c| strip_ack_tail(c)).collect::<Vec<_>>().join(" ")).chars().count()
+}
+
 /// 멈추라는 말(「대기」·「잠깐」)인가.
 fn is_pause_word(s: &str) -> bool {
     matches!(ack_key(s).as_str(), "대기" | "잠깐")
@@ -1902,26 +1950,7 @@ pub struct MissionExtract {
 ///   ③ ack 단독절 제외 — "응"·"ok"
 ///   ④ 남은 문자수 < [`MISSION_MIN_CHARS`] → 임무 없음
 pub fn extract_mission(prompt: &str) -> MissionExtract {
-    let mut kept: Vec<String> = Vec::new();
-    let mut dropped: Vec<&'static str> = Vec::new();
-    for c in split_clauses(drop_client_autocont_line(prompt)) { // ★1.1.22 v0152 선택: 첫 줄 클라이언트 「이어서」 글은 뗀다
-        if crate::declaration::is_declaration_clause(&c) {
-            dropped.push("선언절");
-            continue;
-        }
-        if crate::declaration::is_question_clause(&c) {
-            dropped.push("질의·인용절");
-            continue;
-        }
-        // 파이썬 extract_mission 과 같은 규칙: 질의 판정 뒤 비교용으로만 끝 부호를 뗀다(부호뿐인 절은 버림 · 지시문은 그대로).
-        let ack = strip_ack_tail(&c);
-        // 여러 조각짜리 맞장구는 앞에 지시가 없을 때만 버린다 — 지시 뒤의 「아니, 잠깐」 은 그 지시를 거두는 말일 수 있어 원문대로 남긴다.
-        if ack.is_empty() || is_ack_word(ack) || (kept.is_empty() && is_ack_clause(ack)) {
-            dropped.push("ack절");
-            continue;
-        }
-        kept.push(c);
-    }
+    let (kept, dropped, _) = sift_clauses(prompt);
     let body = collapse_ws(&kept.join(" "));
     let n = body.chars().count();
     if n < MISSION_MIN_CHARS {
@@ -2285,22 +2314,9 @@ pub fn carry_apply(rec: &LedgerRecord, step: &CarryStep, ev: &CarryEvidence) -> 
 /// ack 비교와 길이 판정을 다시 한다 — 「응.」 = 맞장구(거짓) · 「그만.」·「멈춰!」·「그만」 = 참 · 「그만할까?」 = 질의(거짓) ·
 /// 「그만해」 = 3자(거짓 · 그 말이 임무로 적힌다). 임무 추출([`extract_mission`])은 무변경.
 pub fn carry_hold_wanted(prompt: &str) -> bool {
-    let mut kept: Vec<String> = Vec::new();
-    let mut pause = false;
-    for c in split_clauses(drop_client_autocont_line(prompt)) {
-        if crate::declaration::is_declaration_clause(&c) || crate::declaration::is_question_clause(&c) {
-            continue;
-        }
-        let t = strip_ack_tail(&c);
-        // 「대기」·「잠깐」 은 임무는 아니지만 맞장구도 아니다 — 멈추라는 말이므로 재시작 때 앞 임무를 이어받지 않게 표지를 세운다.
-        //   맞장구에 붙어 와도(「네, 잠깐」) 같다.
-        if is_ack_clause(t) {
-            pause |= std::iter::once(t).chain(ack_pieces(t)).any(is_pause_word);
-        } else if !t.is_empty() {
-            kept.push(t.to_string());
-        }
-    }
-    let n = collapse_ws(&kept.join(" ")).chars().count();
+    // 「대기」·「잠깐」 은 임무는 아니지만 맞장구도 아니다 — 멈추라는 말이므로 재시작 때 앞 임무를 이어받지 않게 표지를 세운다(맞장구에 붙어 와도 같다).
+    let (kept, _, pause) = sift_clauses(prompt);
+    let n = bare_len(&kept);
     n < MISSION_MIN_CHARS && (pause || n > 0)
 }
 
@@ -3762,6 +3778,9 @@ mod win_resume_a2_tests {
             ("네, 잠깐", true), ("네 대기.", true), ("아니, 잠깐!", true), ("네, 감사합니다.", false), ("네, 잠깐만요 이것부터", false),
             // 멈추라는 말을 거듭해도 멈춤이다(codex 1회차 막음) · 뒤에 지시가 오면 그 지시가 임무다.
             ("네, 잠깐. 대기.", true), ("네, 잠깐. 그만", true), ("잠깐. 대기!", true), ("네, 잠깐. 문서부터 고쳐", false),
+            // 670 의 굵음: 인사 뒤의 한두 글자 지시는 멈춤이 아니다(1.1.32 처럼 원문이 임무) · 지시 뒤의 인사도 같다 · 짧은 말만 오면 종전대로 표지.
+            ("네, 좋아. 진행", false), ("고맙습니다! 커밋", false), ("수고하셨습니다. 계속", false), ("네, 좋아. 진행.", false),
+            ("진행. 네, 감사합니다.", false), ("좋아. 진행", true), ("네, 감사합니다. 잠깐", true), ("수고하셨습니다! 대기", true),
             ("응", false), ("응.", false), ("네!", false), ("ㅇㅋ~", false), ("ok.", false),
             ("그만할까?", false), ("멈출까?", false), ("그만해", false), ("릴리스 게이트를 통과시켜라", false), ("", false),
             ("너는 마스터다.", false), ("너는 마스터다. 그만", true),

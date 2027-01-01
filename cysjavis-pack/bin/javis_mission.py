@@ -1712,18 +1712,30 @@ def split_clauses(text, detect):
     return [c for c in (s.strip() for s in out) if c]
 
 
-def _is_ack(clause, detect, after_instruction=False):
-    """맞장구·인사뿐인 절인가(Rust `is_ack_clause` 와 같은 규칙) — 통째로, 또는 쉼표·빈칸으로 나눈 조각이 모두.
+# 1.1.33 에 더한 인사 셋. 인사를 떼고 남은 지시가 한두 글자뿐이면 이 셋도 떼지 않고 원문대로 적는다(extract_mission).
+ACK_ADDED = frozenset(["고맙습니다", "수고하셨습니다", "수고하셨어요"])
+PAUSE_WORDS = frozenset(["대기", "잠깐"])      # Rust `is_pause_word` 와 같다
+
+
+def _ack_key(s, detect):
+    return _WS.sub("", s).lower().rstrip(detect.CLAUSE_BOUNDARY + "~～,，、:：")
+
+
+def _ack_pieces(clause, detect):
+    return [k for k in (_ack_key(p, detect) for p in re.split(r"[\s,，、]+", clause)) if k]
+
+
+def _is_ack(clause, detect, after_instruction=False, plain=False):
+    """맞장구·인사뿐인 절인가(Rust `drops_as_ack` 와 같은 규칙) — 통째로, 또는 쉼표·빈칸으로 나눈 조각이 모두.
 
     조각 가운데 하나라도 아니면 지시로 본다("좋아, 배포해"). 부호뿐인 절·조각은 버린다.
     여러 조각짜리는 앞에 지시가 없을 때만 본다 — 지시 뒤의 「아니, 잠깐」 은 그 지시를 거두는 말일 수 있다(원문대로 남김).
+    plain = 1.1.32 까지의 규칙(조각을 안 보고, 뒤에 더한 인사 셋도 안 뗌).
     """
-    def key(s):
-        return _WS.sub("", s).lower().rstrip(detect.CLAUSE_BOUNDARY + "~～,，、:：")
-    if not key(clause) or key(clause) in ACK_CLAUSES:
-        return True
-    return not after_instruction and all(
-        key(p) in ACK_CLAUSES for p in re.split(r"[\s,，、]+", clause) if key(p))
+    key = _ack_key(clause, detect)
+    if not key or key in ACK_CLAUSES:
+        return not (plain and key in ACK_ADDED)
+    return not (plain or after_instruction) and all(k in ACK_CLAUSES for k in _ack_pieces(clause, detect))
 
 
 def extract_mission(prompt, detect):
@@ -1737,19 +1749,30 @@ def extract_mission(prompt, detect):
       ④ 남은 문자수 < MISSION_MIN_CHARS → 임무 없음
     """
     clauses = split_clauses(drop_client_autocont_line(prompt), detect)  # ★1.1.22 v0152 선택
-    kept, dropped = [], []
-    for c in clauses:
-        if detect.DECL_KO.search(c) or detect.DECL_EN.search(c):
-            dropped.append(("선언절", c))
-            continue
-        if detect.QUESTION.search(c):
-            dropped.append(("질의·인용절", c))
-            continue
-        # 질의 판정 뒤 비교용으로만 끝 부호를 뗀다. 부호뿐인 절은 버리고 지시문은 그대로 둔다.
-        if _is_ack(c, detect, bool(kept)):
-            dropped.append(("ack절", c))
-            continue
-        kept.append(c)
+
+    def sift(plain):
+        kept, dropped = [], []
+        for c in clauses:
+            if detect.DECL_KO.search(c) or detect.DECL_EN.search(c):
+                dropped.append(("선언절", c))
+                continue
+            if detect.QUESTION.search(c):
+                dropped.append(("질의·인용절", c))
+                continue
+            # 질의 판정 뒤 비교용으로만 끝 부호를 뗀다. 부호뿐인 절은 버리고 지시문은 그대로 둔다.
+            if _is_ack(c, detect, bool(kept), plain):
+                dropped.append(("ack절", c))
+                continue
+            kept.append(c)
+        return kept, dropped
+
+    kept, dropped = sift(False)
+    # 인사를 떼고 남은 지시가 한두 글자뿐이면(「네, 좋아. 진행」) 떼지 않은 원문을 적는다 = 1.1.32 와 같은 답. 멈춤 말이 섞였으면 그대로 둔다.
+    bare = _WS.sub(" ", " ".join(re.sub(r"[\s%s~～,，、:：]+\Z" % re.escape(detect.CLAUSE_BOUNDARY), "", c) for c in kept)).strip()
+    if (0 < len(bare) < MISSION_MIN_CHARS
+            and not any(k in PAUSE_WORDS for why, c in dropped if why == "ack절"
+                        for k in [_ack_key(c, detect)] + _ack_pieces(c, detect))):
+        kept, dropped = sift(True)
     body = _WS.sub(" ", " ".join(kept)).strip()
     if len(body) < MISSION_MIN_CHARS:
         return None, ("잔여문 %d자 < 최소 %d자(제외: %s)"

@@ -571,7 +571,11 @@ pub fn flush(outbox: &Path, t: &dyn Transport, base: &str, app_version: &str, no
                 lost.extend(dropped.into_iter().map(|(name, _)| name));
             }
             Outcome::Retry { .. } => pending += 1,
-            Outcome::Rejected { .. } | Outcome::Expired => {
+            o @ (Outcome::Rejected { .. } | Outcome::Expired) => {
+                // 글은 접수된 건이 기한을 넘김 = 남은 첨부를 포기한 것이다(창이 「끝내 못 보내면 알려 드립니다」 라고 말해 둠).
+                if o == Outcome::Expired && meta.server_id.is_some() {
+                    lost.extend(meta.files.into_iter().filter(|f| f.state == "pending").map(|f| f.name));
+                }
                 let _ = std::fs::remove_dir_all(&dir);
                 dropped += 1;
             }
@@ -1050,6 +1054,13 @@ mod tests {
         let v = flush(&ob, &fake, "https://h", "v", late);
         assert_eq!((&v["sent"], &v["lost_files"]), (&json!(1), &json!(["사진 0.JPG"])), "{v}");
         assert_eq!(flush(&ob, &fake, "https://h", "v", late + 600)["lost_files"], json!([]), "같은 알림이 또 뜬다");
+        // 오래 안 켜서 보관 기한을 넘긴 건도 남은 첨부의 이름을 알린다. 글도 못 간 건은 이름을 내지 않는다(「글은 잘 갔고」 가 거짓이 된다).
+        for (answers, want) in [(vec![resp(201, ACCEPT), resp(503, "")], json!(["사진 0.JPG"])), (vec![resp(503, "")], json!([]))] {
+            let dir = sealed(&ob, 1);
+            process(&dir, &Fake::new(answers), "https://h", "v", 1_000);
+            let v = flush(&ob, &Fake::new(vec![]), "https://h", "v", 1_000 + KEEP_PENDING_SECS + 1);
+            assert_eq!((&v["dropped"], &v["lost_files"]), (&json!(1), &want), "{v}");
+        }
         // 글도 못 간 건은 번호가 없다 = 앞의 말 그대로.
         let dir = sealed(&ob, 1);
         let net = HttpResp { status: None, body: String::new(), err: Some("network".into()) };

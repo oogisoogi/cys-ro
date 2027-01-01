@@ -634,18 +634,17 @@ pub fn surface_numbers_reopen(
     }
 }
 
-/// 찾는 말 → FTS5 MATCH 식. 통째를 구절로 감싸 구문 주입을 막는다(내부 `"` 는 두 번).
-/// ★1.1.33 N31: 화면 프로그램(claude 등)은 낱말 사이를 빈칸 글자 대신 **커서 이동**으로 그리는 일이 잦고, 색인에는 그 이동이 지워진
-/// 글(「Doyouwanttoproceed?」)이 들어 있다 → 빈칸이 든 말은 **빈칸을 뺀 꼴도 함께**(OR) 찾는다. 색인 꼴과 이미 쌓인 줄은 그대로다.
-/// 0건일 때만 다시 찾지 않는 까닭: 찾는 명령 자체가 화면에 남아 그 줄이 먼저 걸리기 쉽다. 뺀 꼴이 3자 미만이면 더하지 않는다(trigram).
-fn fts_match_expr(query: &str) -> String {
-    let phrase = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+/// 글 → FTS5 구절. 통째를 감싸 구문 주입을 막는다(내부 `"` 는 두 번).
+fn fts_phrase(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+/// ★1.1.33 N31: 빈칸을 뺀 꼴만 든 줄을 찾는 식(빈칸 없는 말 · 뺀 꼴이 trigram 하한 3자 미만 = None).
+/// 화면 프로그램(claude 등)은 낱말 사이를 빈칸 글자 대신 **커서 이동**으로 그리는 일이 잦고, 색인에는 그 이동이 지워진
+/// 글(「Doyouwanttoproceed?」)이 들어 있다. 색인 꼴과 이미 쌓인 줄은 그대로 두고 찾을 때만 한 번 더 본다.
+fn fts_glued_expr(query: &str) -> Option<String> {
     let glued: String = query.split_whitespace().collect();
-    if glued != query && glued.chars().count() >= 3 {
-        format!("{} OR {}", phrase(query), phrase(&glued))
-    } else {
-        phrase(query)
-    }
+    (glued != query && glued.chars().count() >= 3).then(|| format!("{} NOT {}", fts_phrase(&glued), fts_phrase(query)))
 }
 
 /// FTS 검색 (RPC recall.search). 쿼리는 phrase로 quoting해 FTS 구문 주입을 차단.
@@ -659,11 +658,23 @@ pub fn search(
     limit: u64,
 ) -> Result<Value, String> {
     let conn = open_db(&db_path(daemon)).map_err(|e| e.to_string())?;
+    search_conn(&conn, query, role, surface_id, days, limit)
+}
+
+/// [`search`] 본체 — 연 DB 를 받는다(시험이 같은 길을 지난다).
+fn search_conn(
+    conn: &Connection,
+    query: &str,
+    role: Option<String>,
+    surface_id: Option<u64>,
+    days: Option<f64>,
+    limit: u64,
+) -> Result<Value, String> {
     let use_fts = query.chars().count() >= 3;
     let mut sql;
     let mut params: Vec<Box<dyn rusqlite::ToSql>>;
     if use_fts {
-        let phrase = fts_match_expr(query);
+        let phrase = fts_phrase(query);
         sql = String::from(
             "SELECT l.ts, l.surface_id, l.role, l.title, l.line
              FROM lines l JOIN lines_fts f ON l.id = f.rowid
@@ -698,23 +709,41 @@ pub fn search(
         sql.push_str(&format!(" AND l.ts >= ?{}", params.len() + 1));
         params.push(Box::new(cutoff));
     }
-    sql.push_str(&format!(" ORDER BY l.ts DESC LIMIT {}", limit.min(500)));
-
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
-    let rows = stmt
-        .query_map(param_refs.as_slice(), |row| {
-            Ok(json!({
-                "ts": row.get::<_, f64>(0)?,
-                "surface_id": row.get::<_, i64>(1)?,
-                "role": row.get::<_, Option<String>>(2)?,
-                "title": row.get::<_, Option<String>>(3)?,
-                "line": row.get::<_, String>(4)?,
-            }))
-        })
-        .map_err(|e| e.to_string())?
-        .filter_map(|r| r.ok())
-        .collect::<Vec<_>>();
+    let limit = limit.min(500) as usize;
+    let run = |params: &[Box<dyn rusqlite::ToSql>], limit: usize| -> Result<Vec<(f64, Value)>, String> {
+        let mut stmt = conn
+            .prepare(&format!("{sql} ORDER BY l.ts DESC LIMIT {limit}"))
+            .map_err(|e| e.to_string())?;
+        let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+        let rows = stmt
+            .query_map(param_refs.as_slice(), |row| {
+                let ts = row.get::<_, f64>(0)?;
+                Ok((
+                    ts,
+                    json!({
+                        "ts": ts,
+                        "surface_id": row.get::<_, i64>(1)?,
+                        "role": row.get::<_, Option<String>>(2)?,
+                        "title": row.get::<_, Option<String>>(3)?,
+                        "line": row.get::<_, String>(4)?,
+                    }),
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(rows)
+    };
+    let mut rows = run(&params, limit)?;
+    // 친 그대로의 결과가 먼저다 — 남은 자리만 붙은 꼴로 채우므로 종전에 나오던 줄은 하나도 밀려나지 않는다.
+    if use_fts && rows.len() < limit {
+        if let Some(expr) = fts_glued_expr(query) {
+            params[0] = Box::new(expr);
+            rows.extend(run(&params, limit - rows.len())?);
+            rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+        }
+    }
+    let rows: Vec<Value> = rows.into_iter().map(|(_, v)| v).collect();
     let total: i64 = conn
         .query_row("SELECT COUNT(*) FROM lines", [], |r| r.get(0))
         .unwrap_or(0);
@@ -1282,7 +1311,7 @@ mod tests {
     /// escape가 빠지면 '"'가 포함된 쿼리가 FTS 구문으로 해석돼 에러나 의도치 않은 매칭을
     /// 일으킨다 — 3자+ 쿼리(trigram 적용)의 주입 차단 불변식.
     fn fts_search(conn: &Connection, query: &str) -> rusqlite::Result<Vec<String>> {
-        let phrase = fts_match_expr(query); // search() 와 같은 식
+        let phrase = fts_phrase(query);
         let mut stmt = conn.prepare(
             "SELECT l.line FROM lines l JOIN lines_fts f ON l.id = f.rowid
              WHERE lines_fts MATCH ?1 ORDER BY l.id",
@@ -1345,26 +1374,29 @@ mod tests {
     #[test]
     fn cysr_1133_n31_spaced_query_finds_glued_line() {
         let (path, conn) = temp_db(line!());
-        for l in ["Doyouwanttoproceed?", "회의록정리했습니다", "I do you want it", "unrelated line", "a b c"] {
+        for (i, l) in ["I do you want it", "Doyouwanttoproceed?", "회의록정리했습니다", "unrelated line", "a b c"].iter().enumerate() {
             conn.execute(
-                "INSERT INTO lines(ts,surface_id,role,title,line) VALUES (1.0,41,NULL,NULL,?1)",
-                rusqlite::params![l],
+                "INSERT INTO lines(ts,surface_id,role,title,line) VALUES (?1,41,NULL,NULL,?2)",
+                rusqlite::params![i as f64, l],
             )
             .unwrap();
         }
-        let f = |q: &str| fts_search(&conn, q).expect("구문 오류 없음");
-        assert_eq!(f("Do you want to proceed"), ["Doyouwanttoproceed?"]);
-        assert_eq!(f("회의록 정리"), ["회의록정리했습니다"]);
-        // 빈칸이 글자로 저장된 줄은 종전처럼 찾아지고, 붙은 줄이 더해진다.
-        assert_eq!(f("you want"), ["Doyouwanttoproceed?", "I do you want it"]);
-        // 대조: 빈칸 없는 말은 식이 글자까지 종전 그대로 · 뺀 꼴이 3자 미만이면 안 더함 · 없는 말은 0건.
-        assert_eq!(fts_match_expr("proceed"), "\"proceed\"");
-        assert_eq!(fts_match_expr("a b"), "\"a b\"");
-        assert_eq!(f("a b"), ["a b c"]);
-        assert!(f("want nothing").is_empty());
-        // 뺀 꼴에서도 따옴표는 구문이 되지 못한다.
-        assert_eq!(fts_match_expr("x\" OR \"unrelated"), "\"x\"\" OR \"\"unrelated\" OR \"x\"\"OR\"\"unrelated\"");
-        assert!(f("x\" OR \"unrelated").is_empty());
+        let f = |q: &str, limit: u64| -> Vec<String> {
+            let v = search_conn(&conn, q, None, Some(41), None, limit).expect("구문 오류 없음");
+            v["matches"].as_array().unwrap().iter().map(|m| m["line"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(f("Do you want to proceed", 20), ["Doyouwanttoproceed?"]);
+        assert_eq!(f("회의록 정리", 20), ["회의록정리했습니다"]);
+        // 빈칸이 글자로 저장된 줄에 붙은 줄이 더해진다(새것 먼저) · 자리가 모자라면 친 그대로의 줄이 남는다(codex 지적).
+        assert_eq!(f("you want", 20), ["Doyouwanttoproceed?", "I do you want it"]);
+        assert_eq!(f("you want", 1), ["I do you want it"]);
+        // 대조: 빈칸 없는 말 · 뺀 꼴이 3자 미만 = 한 번만 찾음 · 없는 말 = 0건 · 따옴표는 구문이 되지 못한다.
+        assert_eq!(fts_glued_expr("proceed"), None);
+        assert_eq!(fts_glued_expr("a b"), None);
+        assert_eq!(f("a b", 20), ["a b c"]);
+        assert_eq!(f("proceed", 20), ["Doyouwanttoproceed?"]);
+        assert!(f("want nothing", 20).is_empty());
+        assert!(f("x\" OR \"unrelated", 20).is_empty());
         drop(conn);
         let _ = std::fs::remove_file(&path);
     }

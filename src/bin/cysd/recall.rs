@@ -634,6 +634,20 @@ pub fn surface_numbers_reopen(
     }
 }
 
+/// 찾는 말 → FTS5 MATCH 식. 통째를 구절로 감싸 구문 주입을 막는다(내부 `"` 는 두 번).
+/// ★1.1.33 N31: 화면 프로그램(claude 등)은 낱말 사이를 빈칸 글자 대신 **커서 이동**으로 그리는 일이 잦고, 색인에는 그 이동이 지워진
+/// 글(「Doyouwanttoproceed?」)이 들어 있다 → 빈칸이 든 말은 **빈칸을 뺀 꼴도 함께**(OR) 찾는다. 색인 꼴과 이미 쌓인 줄은 그대로다.
+/// 0건일 때만 다시 찾지 않는 까닭: 찾는 명령 자체가 화면에 남아 그 줄이 먼저 걸리기 쉽다. 뺀 꼴이 3자 미만이면 더하지 않는다(trigram).
+fn fts_match_expr(query: &str) -> String {
+    let phrase = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let glued: String = query.split_whitespace().collect();
+    if glued != query && glued.chars().count() >= 3 {
+        format!("{} OR {}", phrase(query), phrase(&glued))
+    } else {
+        phrase(query)
+    }
+}
+
 /// FTS 검색 (RPC recall.search). 쿼리는 phrase로 quoting해 FTS 구문 주입을 차단.
 /// trigram 토크나이저는 3자 미만에 항상 빈 결과 — 짧은 쿼리는 LIKE 스캔으로 폴백한다.
 pub fn search(
@@ -649,7 +663,7 @@ pub fn search(
     let mut sql;
     let mut params: Vec<Box<dyn rusqlite::ToSql>>;
     if use_fts {
-        let phrase = format!("\"{}\"", query.replace('"', "\"\""));
+        let phrase = fts_match_expr(query);
         sql = String::from(
             "SELECT l.ts, l.surface_id, l.role, l.title, l.line
              FROM lines l JOIN lines_fts f ON l.id = f.rowid
@@ -1268,7 +1282,7 @@ mod tests {
     /// escape가 빠지면 '"'가 포함된 쿼리가 FTS 구문으로 해석돼 에러나 의도치 않은 매칭을
     /// 일으킨다 — 3자+ 쿼리(trigram 적용)의 주입 차단 불변식.
     fn fts_search(conn: &Connection, query: &str) -> rusqlite::Result<Vec<String>> {
-        let phrase = format!("\"{}\"", query.replace('"', "\"\""));
+        let phrase = fts_match_expr(query); // search() 와 같은 식
         let mut stmt = conn.prepare(
             "SELECT l.line FROM lines l JOIN lines_fts f ON l.id = f.rowid
              WHERE lines_fts MATCH ?1 ORDER BY l.id",
@@ -1323,6 +1337,34 @@ mod tests {
         // 3 chars 멀티바이트는 FTS 경로 + trigram이 실제로 잡는다 (대조군)
         assert!(use_fts("출력완"));
 
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// ★1.1.33 N31: 낱말 틈이 커서 이동으로 그려져 붙어 저장된 줄도 화면에 보인 그대로(빈칸 있는 말)로 찾아진다.
+    #[test]
+    fn cysr_1133_n31_spaced_query_finds_glued_line() {
+        let (path, conn) = temp_db(line!());
+        for l in ["Doyouwanttoproceed?", "회의록정리했습니다", "I do you want it", "unrelated line", "a b c"] {
+            conn.execute(
+                "INSERT INTO lines(ts,surface_id,role,title,line) VALUES (1.0,41,NULL,NULL,?1)",
+                rusqlite::params![l],
+            )
+            .unwrap();
+        }
+        let f = |q: &str| fts_search(&conn, q).expect("구문 오류 없음");
+        assert_eq!(f("Do you want to proceed"), ["Doyouwanttoproceed?"]);
+        assert_eq!(f("회의록 정리"), ["회의록정리했습니다"]);
+        // 빈칸이 글자로 저장된 줄은 종전처럼 찾아지고, 붙은 줄이 더해진다.
+        assert_eq!(f("you want"), ["Doyouwanttoproceed?", "I do you want it"]);
+        // 대조: 빈칸 없는 말은 식이 글자까지 종전 그대로 · 뺀 꼴이 3자 미만이면 안 더함 · 없는 말은 0건.
+        assert_eq!(fts_match_expr("proceed"), "\"proceed\"");
+        assert_eq!(fts_match_expr("a b"), "\"a b\"");
+        assert_eq!(f("a b"), ["a b c"]);
+        assert!(f("want nothing").is_empty());
+        // 뺀 꼴에서도 따옴표는 구문이 되지 못한다.
+        assert_eq!(fts_match_expr("x\" OR \"unrelated"), "\"x\"\" OR \"\"unrelated\" OR \"x\"\"OR\"\"unrelated\"");
+        assert!(f("x\" OR \"unrelated").is_empty());
         drop(conn);
         let _ = std::fs::remove_file(&path);
     }

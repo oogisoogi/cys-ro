@@ -4298,10 +4298,10 @@ def _bd_judge(command, cwd):
         except Exception as e:      # noqa: BLE001 — 까닭을 적어 막는 쪽으로 넘긴다
             box.append((None, type(e).__name__))
 
-    t = threading.Thread(target=run, daemon=True)
     try:
+        t = threading.Thread(target=run, daemon=True)
         t.start()
-    except RuntimeError:            # 스레드를 못 띄우는 컴퓨터 — 시한 없이 이 자리에서 잰다(1.1.32 와 같음)
+    except Exception:               # noqa: BLE001 — 스레드를 못 띄우는 컴퓨터(한도 · 모자란 기억) — 시한 없이 이 자리에서 잰다(1.1.32 와 같음)
         run()
     else:
         t.join(BD_MAX_SECS)

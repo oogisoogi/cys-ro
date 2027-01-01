@@ -939,6 +939,11 @@ jobs:
           CYS_PACK_DIR="$(mktemp -d)" cargo test --lib pack::tests::cysr_1129_ -- --test-threads=1
           cargo_filter_count --bin cys tests::cysr_1129_
           CYS_PACK_DIR="$(mktemp -d)" RUST_MIN_STACK=8388608 cargo test --bin cys tests::cysr_1129_ -- --test-threads=1
+          # ★1.1.32(TICKET=codex-burn52-0101): 순환의 저장 앞 사본 — 파일 잠금 · 이름 바꾸기 · 고친 때가 윈도우에서 다르다.
+          cargo_filter_count --bin cys tests::cysr_1131_35_
+          CYS_PACK_DIR="$(mktemp -d)" RUST_MIN_STACK=8388608 cargo test --bin cys tests::cysr_1131_35_ -- --test-threads=1
+          cargo_filter_count --bin cys tests::cysr_1132_5
+          CYS_PACK_DIR="$(mktemp -d)" RUST_MIN_STACK=8388608 cargo test --bin cys tests::cysr_1132_5 -- --test-threads=1
 
       # ★1.1.24(TICKET=cysr-1124-integ1-1217 · master#1ff2fffc) cysd 감독자 축이 잡 win-health-cysd 로 옮겨 가, 이 잡에서 `--bin cysd`
       #   시험 바이너리를 처음 만드는 자리가 아래 U cells(3분 시한)가 된다 — 그 시한 밖에서 미리 컴파일한다(실행 0).

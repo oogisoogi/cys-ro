@@ -8590,6 +8590,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             let usage_stale_secs = crate::accounts::account_alert_stale_secs();
             // ★0.14.45 좌석별 계정(`account`) — 같은 신원 표에서 만든다(추가 파일 IO 0 · surfaces 락 밖).
             let seat_accounts = crate::accounts::seat_account_map(daemon, &usage_view);
+            let pane_shell = cys::env_compat("CYS_SHELL");
             let surfaces = daemon.surfaces.lock().unwrap();
             let mut list: Vec<Value> = surfaces
                 .values()
@@ -8618,6 +8619,8 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                         //   앱은 「같은 크기 재전송 0」 기억과 이 값이 다르면(바깥 `cys resize` 등) 기억을 버리고 다시 맞춘다. 순수 additive.
                         "size": surface_size_wire(s),
                         "cmd": s.cmd,
+                        // ★1.1.33 N33: 사용자가 CYS_SHELL 로 바꾼 좌석 셸(가산 키 · null = OS 기본) — 윈도우 화면이 경로를 PowerShell 식으로 넣어도 되는지 본다.
+                        "shell": &pane_shell,
                         "cwd": s.cwd,
                         "live_cwd": live_cwd,
                         "pid": s.pid,
@@ -42464,6 +42467,7 @@ mod v116_num_rpc_tests {
         assert_eq!(s.display_no, Some(50));
         let list = call(&d, "surface.list", json!({}));
         assert_eq!(list["result"]["surfaces"][0]["display_no"], json!(50));
+        assert_eq!(list["result"]["surfaces"][0]["shell"], json!(cys::env_compat("CYS_SHELL"))); // 1.1.33 N33 가산 키
         let org = call(&d, "org.status", json!({}));
         let row = org["result"]["surfaces"]
             .as_array()

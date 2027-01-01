@@ -181,7 +181,7 @@ describe("1.1.30 G4 — 대화 화면의 파일 목록 메뉴가 안 보이는 �
     const cw = { id: 1, socket: "/t/base", tree: { type: "pane", sid: 3 } };
     const f = load(["ftContextMenu", "injectRawToPane", "paneShownNow", "visibleSids"], {
       viewsBoot: { registry: { current: view } }, current: () => cw, panes: new Map([[paneKey(3, "/t/base"), rt]]), paneKey, seatModels: new Map(), collectSids: sids, focusedSid: 3,
-      seatVisible: () => true, cdLine: (p: string) => `cd '${p}'`, navigator: { userAgent: "Mac" }, setTimeout: () => 0, invoke: async (c: string, a: Any) => void (c === "send_input" && sent.push(a.data)),
+      seatVisible: () => true, cdLine: (p: string) => `cd '${p}'`, paneShell: null, navigator: { userAgent: "Mac" }, setTimeout: () => 0, invoke: async (c: string, a: Any) => void (c === "send_input" && sent.push(a.data)),
       injectPathsToPane: (r: Any, p: string[]) => f.injectRawToPane(r, p.join(" ")), showCtxMenu: (_x: number, _y: number, m: Any[]) => void items.push(...m), toast: (_k: string, name: string, detail: string) => void said.push(`${name}: ${detail}`),
     });
     f.ftContextMenu({ clientX: 0, clientY: 0 }, "/w/폴더", true);

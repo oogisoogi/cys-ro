@@ -74,6 +74,15 @@ describe("1.1.33 N33 — 윈도우 셸 창에 넣는 경로의 $ · 백틱 · [ 
   it("끌어 놓기 인자 = $ · 백틱만 홑따옴표 · 대괄호만 있으면 종전 꼴", () => {
     expect(shellQuoteJoin(["C:\\$old\\a.txt", "C:\\[공유] b.txt"], true)).toBe("'C:\\$old\\a.txt' \"C:\\[공유] b.txt\"");
   });
+  it("CYS_SHELL 을 cmd · bash 로 바꾼 창은 어느 글자든 종전 그대로 · PowerShell 은 경로로 적혀도 알아봄", () => {
+    for (const sh of ["cmd.exe", "C:\\Windows\\System32\\cmd.exe", "CMD", "C:/Program Files/Git/bin/bash.exe"]) {
+      expect(cdLine("C:\\[a] $b", true, sh)).toBe('cd "C:\\[a] $b"');
+      expect(shellQuoteJoin(["C:\\$b"], true, sh)).toBe('"C:\\$b"');
+    }
+    for (const sh of [null, undefined, "powershell.exe", "C:\\Program Files\\PowerShell\\7\\pwsh.exe"]) {
+      expect(cdLine("C:\\$b", true, sh)).toBe("cd -LiteralPath 'C:\\$b'");
+    }
+  });
   it("맥 · 리눅스는 어느 글자든 종전 그대로", () => {
     for (const p of ["/a/$old", "/a/[공유] 자료", "/a/it's"]) {
       expect(cdLine(p, false)).toBe(`cd ${shellQuotePosix(p)}`);

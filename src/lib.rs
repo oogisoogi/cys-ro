@@ -8278,6 +8278,7 @@ mod spawn_policy_tests {
         // 1.1.24 통합(TICKET=cysr-1124-integ2-1217 · exec-hold d4c55c97b): 되살리기 「마지막 한 번」 의 `cys --version` 탐침 1곳(probe_cys_version) —
         //   `c.hide_console()`(HideConsole · 윈 창 숨김)을 단다 · 붙잡히면 자기 스레드째 버려 두는 짧은 탐침이라 생사 등급 결정이 없다.
         ("src/bin/cysd/main.rs", 2),
+        ("src/bin/cysd/queue_45_tests.rs", 1), // 1.1.31 w20-cysr-45 — 시험이 되찾기 명령을 /bin/sh 로 실제로 돌려 본다(유닉스 전용 · 제품 스폰 0)
         ("src/bin/cysd/native_publication_transition_tests.rs", 2),
         ("src/bin/cysd/pty_admission_tests.rs", 1),
         ("src/bin/cysd/schedule.rs", 3),

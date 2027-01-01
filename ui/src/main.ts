@@ -8,7 +8,7 @@ import { deptRegistryUnreadableNote, readDeptRegistry } from "./deptreg";
 import { RESTORE_UNCONFIRMED_TOAST_ID, followupConfirmedToast, followupEndToast, restoreDoneMaySweep, restoreDoneToast, restoreEventIsStale } from "./restoredone";
 import { imeStep, initialImeState, isHangulText, type ImeEvent } from "./ime";
 import { attachPreedit } from "./preedit";
-import { shellQuote } from "./shellquote";
+import { cdLine, shellQuote } from "./shellquote";
 import { sanitizePaste } from "./pastesafe";
 import { autoArrange, arrangeWithoutRoles, defaultLeftShare, LEFT_CHROME_FALLBACK_PX, migrateCsoSeat, migrateOldDefaultShare, type ArrangeChange, type LeftShareMode } from "./formation";
 import { baseName, insertionText, isStreaming, splitPath, classifyPathCheck, pathCheckToast } from "./ftdrop";
@@ -8055,7 +8055,7 @@ function ftContextMenu(e: MouseEvent, full: string, isDir: boolean) {
         //   (ChatGPT 1R #4) 그리고 메뉴를 만든 작업공간(sock)이 지금 작업공간이어야 한다 — 다른 데몬의 같은 번호 좌석에 넣지 않는다.
         const rt = focusedSid != null && cw && (cw.socket ?? undefined) === (sock ?? undefined) && seatVisible(cw, focusedSid) ? panes.get(paneKey(focusedSid, sock)) : undefined;
         if (!rt) return toast("watchdog", "삽입 대상 없음", "포커스된 pane이 없습니다");
-        void injectRawToPane(rt, `cd ${shellQuote(full, /Windows/i.test(navigator.userAgent))}`);
+        void injectRawToPane(rt, cdLine(full, /Windows/i.test(navigator.userAgent)));
       },
     });
   }

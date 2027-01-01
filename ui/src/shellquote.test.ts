@@ -2,7 +2,7 @@
 //
 // PTY로 타이핑되는 경로가 셸에서 '단일 인자'로 복원되는지 — 공백·작은따옴표·한글·다중 파일·Windows 큰따옴표.
 import { describe, it, expect } from "bun:test";
-import { shellQuotePosix, shellQuoteWindows, shellQuote, shellQuoteJoin } from "./shellquote";
+import { shellQuotePosix, shellQuoteWindows, shellQuote, shellQuoteJoin, cdLine } from "./shellquote";
 
 describe("shellQuotePosix — 작은따옴표 감싸기", () => {
   it("공백 경로", () => {
@@ -52,5 +52,32 @@ describe("shellQuoteJoin — 다중 파일 공백 연결", () => {
   });
   it("Windows 다중", () => {
     expect(shellQuoteJoin(["C:\\a b.png", "C:\\c.txt"], true)).toBe('"C:\\a b.png" "C:\\c.txt"');
+  });
+});
+
+describe("1.1.33 N33 — 윈도우 셸 창에 넣는 경로의 $ · 백틱 · [ ] 가 풀리지 않는다", () => {
+  it("보통 경로(공백 · 한글 · 작은따옴표)는 종전 글자 그대로", () => {
+    for (const p of ["C:\\plain", "C:\\한글 폴더", "C:\\it's"]) {
+      expect(cdLine(p, true)).toBe(`cd "${p}"`);
+      expect(shellQuoteJoin([p], true)).toBe(`"${p}"`);
+    }
+  });
+  it("cd = -LiteralPath + 홑따옴표", () => {
+    expect(cdLine("C:\\[공유] 자료", true)).toBe("cd -LiteralPath 'C:\\[공유] 자료'");
+    expect(cdLine("C:\\$old", true)).toBe("cd -LiteralPath 'C:\\$old'");
+    expect(cdLine("C:\\a`tb", true)).toBe("cd -LiteralPath 'C:\\a`tb'");
+  });
+  it("홑따옴표를 닫는 글자(곧은 것 · 굽은 것)는 두 번 적는다", () => {
+    expect(cdLine("C:\\it's $x", true)).toBe("cd -LiteralPath 'C:\\it''s $x'");
+    expect(shellQuoteJoin(["C:\\a’b$(1)"], true)).toBe("'C:\\a’’b$(1)'");
+  });
+  it("끌어 놓기 인자 = $ · 백틱만 홑따옴표 · 대괄호만 있으면 종전 꼴", () => {
+    expect(shellQuoteJoin(["C:\\$old\\a.txt", "C:\\[공유] b.txt"], true)).toBe("'C:\\$old\\a.txt' \"C:\\[공유] b.txt\"");
+  });
+  it("맥 · 리눅스는 어느 글자든 종전 그대로", () => {
+    for (const p of ["/a/$old", "/a/[공유] 자료", "/a/it's"]) {
+      expect(cdLine(p, false)).toBe(`cd ${shellQuotePosix(p)}`);
+      expect(shellQuoteJoin([p], false)).toBe(shellQuotePosix(p));
+    }
   });
 });

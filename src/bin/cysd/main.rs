@@ -78,6 +78,8 @@ mod seat_proc;
 mod severity;
 mod skillrun;
 mod state;
+#[cfg(any(windows, test))]
+mod step_down;
 mod submit_assoc;
 // (조각 6b · TICKET=cysr-1116-s6-1119) 팀별 기계 장치 — 대기열 몫·도우미 상한·정지 스위치·【진행】 묶음(P2-DESIGN §16-2).
 mod team;
@@ -1336,8 +1338,8 @@ async fn async_main() {
     // ★W1(조기 단일 인스턴스 게이트): 소켓 경로 확정 직후·pack 설치보다 먼저 단일 인스턴스 게이트를
     // 통과시킨다. 목적 — 락/싱글턴 경쟁의 **패자**가 상태를 오염시키는 부트 부수효과 전에 죽게 하는 것.
     // (게이트 뒤 부수효과: Daemon::new 의 operator.token 디스크 덮어쓰기·feed.jsonl compaction, 워치독·
-    //  스케줄러·오피스 브리지 spawn, pack install, daemon.started 발행 등.) ★리뷰어1 F2: 패자의 잔여
-    // 부수효과는 상태디렉터리 mkdir/chmod 0o700(멱등·무해)뿐 — operator.token·feed.jsonl 등 상태 파일과
+    //  스케줄러·오피스 브리지 spawn, pack install, daemon.started 발행 등.) ★리뷰어1 F2: 패자는
+    // 상태디렉터리 준비·윈도우 step-down.ask 외에 operator.token·feed.jsonl 등 상태 파일과
     // 프로세스 spawn 은 무접촉이다. 과거엔 락 획득을 accept_loop 진입까지 미뤄 패자가 부수효과 전량을
     // 실행한 뒤에야 죽었다 → launchd KeepAlive 재기동 폭주 시 패자가 매번 operator.token 을 덮어써 라이브
     // 데몬 메모리 토큰과 불일치 → GUI 승인 Feed 우회가 무력화되어 Allow 전멸.
@@ -1401,11 +1403,14 @@ async fn async_main() {
             Err(e) => {
                 // ★리뷰어1 F3: 구 panic!(exit 101) → exit(1) 통일 — 즉사 의미는 동일하되 종료코드를
                 // unix 패자(acquire_startup_lock 의 exit(1))와 일치화한다.
+                step_down::request(&state::state_dir(&socket_path));
                 eprintln!("error: another cysd already owns the pipe {pipe_name}: {e}");
                 std::process::exit(1);
             }
         }
     };
+    #[cfg(windows)]
+    let pipe_started = std::time::SystemTime::now();
     // ★(1.1.21 · TICKET=cysr-win-cysd-stderr-1126) 로그 회전은 게이트를 이긴 데몬만(패자가 승자의 cysd.log 를 밀어내지 않게) — 기동 직후 1회 + 10분마다.
     #[cfg(windows)]
     winlog::spawn_rotation_if_attached();
@@ -1505,6 +1510,8 @@ async fn async_main() {
         Err(e) => eprintln!("[cysd] pack journal recovery task failed — pack auto-install skipped this boot: {e}"),
     }
     let daemon = Daemon::new(socket_path.clone());
+    #[cfg(windows)]
+    step_down::start(Arc::clone(&daemon), pipe_started);
     governance::settle_resuming_rows(&daemon); // 좌석을 하나도 다시 세우기 앞
     // ★T4 좌석 입양(노브 `CYS_SEATKEEP_ADOPT=1` · 끔 = 아무것도 안 함) — 시작 잠금을 쥔 뒤 · watchdog·accept·자동 복원 **전**(T0 §3 순서):
     //   살아 있는 seatkeep 좌석을 같은 번호·역할로 다시 등록해, 뒤의 자동 복원이 그 역할을 「가동 중」으로 보고 건너뛰게 한다.
@@ -3494,7 +3501,7 @@ async fn pipe_listener(
     mut server: tokio::net::windows::named_pipe::NamedPipeServer,
 ) {
     loop {
-        match server.connect().await {
+        match step_down::connect(&server).await {
             Ok(()) => {
                 // 접속 완료된 클라이언트를 먼저 서빙한다 — 재생성(recreate)을 앞에 두면 재생성이
                 // 실패를 반복하는 비정상 상태에서 '이미 accept 된' 클라이언트까지 무기한 기아가

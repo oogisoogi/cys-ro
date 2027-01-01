@@ -11,6 +11,7 @@ import io
 import ntpath
 import os
 import sys
+import threading
 import time
 import types
 
@@ -102,6 +103,9 @@ def promises(ns):
     def broken(*_):
         raise TypeError("일부러 낸 오류")
 
+    def no_thread(_):
+        raise RuntimeError("can't start new thread")
+
     real = ns["_bd_big_delete"], ns["_bd_big_delete_more"]
     held = []
     for name in ("_bd_big_delete", "_bd_big_delete_more"):
@@ -109,6 +113,14 @@ def promises(ns):
         held.append("끝까지 읽지 못해" in ask("rm -rf ~/work/app") and not ask("ls ~"))
         ns["_bd_big_delete"], ns["_bd_big_delete_more"] = real
     yield "error_blocks", all(held)
+    start = threading.Thread.start
+    threading.Thread.start = no_thread          # 스레드를 못 띄우는 컴퓨터에서도 훅이 죽지 않고 그 자리에서 잰다
+    try:
+        yield "no_thread", bool(ask("rm -rf ~")) and not ask("rm -rf ~/work/app")
+    except RuntimeError:
+        yield "no_thread", False
+    finally:
+        threading.Thread.start = start
     ns["_bd_big_delete_more"], ns["BD_MAX_SECS"] = (lambda *_: time.sleep(20)), 0.3
     yield "timeout_blocks", "끝까지 읽지 못해" in ask("rm -rf ~/work/app") and not ask("ls ~")
 
@@ -124,7 +136,7 @@ def main():
     for name, ok in promises(ns):
         bad += not ok
         print("%s cysr_1133_nt_%s" % ("PASS" if ok else "FAIL", name))
-    print("cysr_1133_nt: %d/%d 실패" % (bad, len(ROWS) + 3))
+    print("cysr_1133_nt: %d/%d 실패" % (bad, len(ROWS) + 4))
     return int(bool(bad))
 
 

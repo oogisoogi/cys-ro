@@ -3591,6 +3591,7 @@ def emit_deny(reason):
 BD_CACHES = (".cache", ".cargo", ".rustup", ".npm", ".codex", "Library/Caches")
 BD_MEMORY = (".cys", ".claude")     # 제거 안내(docs/INSTALL.md)의 `rm -rf ~/.cys …` 는 사람이 자기 창에서 치는 명령(INST-DENY-03) — 역할 없는 창은 이 훅이 보지 않는다
 BD_WORD = re.compile(r"\brm\b")
+BD_WHOLE = re.compile(r"\brm\b(?:\\\n|[^\n;&|])*?\s['\"]?-(?:[A-Za-z]*[rR]|-recursive)")     # 폴더째 지우는 옵션이 붙은 rm
 BD_ALL_NAMES = ("*", ".*", "**", ".[!.]*", ".[^.]*", ".??*", "{*,.*}", "{.*,*}")   # 「안의 것 전부」 를 뜻하는 마지막 칸
 BD_KEYWORDS = {"export", "local", "readonly"}
 BD_OPENERS = {"if", "while", "until"}
@@ -3991,7 +3992,7 @@ def _bd_big_delete_more(command, places, env, whole=None, depth=0):
     whole = whole or command
     prepared, err = cso_prepare(_bd_mark(heredoc_blank(command)[0]))
     tokens = None if err else _tokenize(prepared)
-    if tokens is None and BD_WORD.search(command):          # 숨은 글자 · 안 닫힌 따옴표 — 못 읽은 것을 「안 걸림」 이라 하지 않는다
+    if tokens is None and BD_WHOLE.search(_bd_mark(command)):   # 숨은 글자 · 안 닫힌 따옴표 — 못 읽은 것을 「안 걸림」 이라 하지 않는다(주석 · 커밋 글의 낱말과 `git rm` 은 통째 지우기가 아니다)
         raise ValueError("unreadable")
     if not tokens:
         return None
@@ -4298,8 +4299,12 @@ def _bd_judge(command, cwd):
             box.append((None, type(e).__name__))
 
     t = threading.Thread(target=run, daemon=True)
-    t.start()
-    t.join(BD_MAX_SECS)
+    try:
+        t.start()
+    except RuntimeError:            # 스레드를 못 띄우는 컴퓨터 — 시한 없이 이 자리에서 잰다(1.1.32 와 같음)
+        run()
+    else:
+        t.join(BD_MAX_SECS)
     return box[0] if box else (None, "timeout")
 
 

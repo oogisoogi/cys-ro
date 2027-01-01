@@ -147,6 +147,11 @@ fn set_seat_depth(s: &crate::state::Surface, depth: usize, misses: u8) {
     seat_depths().lock().unwrap().insert((s.pid, s.created_at.to_bits()), (now, depth, misses));
 }
 
+/// 이 좌석에 cys 가 새 에이전트를 띄운다 — 다음 세대의 것으로 미리 적힌 깊이는 감시가 못 본 채 끝난 에이전트의 것일 수 있어 버리고 다시 배운다.
+pub(crate) fn forget_seat_depth(s: &crate::state::Surface) {
+    seat_depths().lock().unwrap().remove(&(s.pid, s.created_at.to_bits()));
+}
+
 /// 좌석의 대화보다 깊은 발신 = 좌석 안에서 띄운 보조 claude. 기준을 모르거나 사슬을 못 읽으면 보조가 아니다(앞과 같음) — 기준을 1 로 어림하면
 /// 데몬만 다시 뜬 껍데기 좌석의 본 대화를 버리고, 그 뒤로 배울 길도 막힌다.
 fn is_seat_helper(s: &crate::state::Surface, lineage: Option<(usize, bool)>) -> bool {
@@ -14360,8 +14365,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             surface.agent_seen.store(false, Ordering::Relaxed);
             surface.agent_exit_notified.store(false, Ordering::Relaxed);
             surface.bump_agent_epoch(); // ★(0.14.52 · S-a C5b) a new agent incarnation
-            // ★1.1.33 다음 세대의 것으로 미리 적힌 깊이는 감시가 못 본 채 끝난 에이전트의 것일 수 있다 — 새 에이전트에게서 다시 배운다.
-            seat_depths().lock().unwrap().remove(&(surface.pid, surface.created_at.to_bits()));
+            forget_seat_depth(&surface);
             drop(display_write);
             // ★(R3SH-4) 새 에이전트가 이 좌석에 앉는다 — 앞 에이전트의 사이클 창 표지(quiescing)는 이 에이전트의 것이 아니다.
             //   남겨 두면 H1 이 새 에이전트의 각성 지시(`send --queued`)까지 최대 600s 막는다(injected_unverified → '계속 실패').
@@ -29603,19 +29607,27 @@ mod tests {
     #[test]
     fn cysr_1133_relaunch_forgets_an_unseen_agents_depth() {
         let daemon = isolated_daemon();
-        let pid = Some(994_374);
-        let sid = r3_1_seat(&daemon, "worker-1", R3_A, 994_374);
-        let s = daemon.get_surface(sid).unwrap();
-        s.agent_exit_notified.store(true, Ordering::Relaxed);
-        crate::usage::clear_lineage_seam::set(Some(Some(1)));
-        usage_register_src(&daemon, sid, &r3_1_path(R3_B), Some("startup"), pid);
-        let req = Request { id: json!(1), method: "surface.set_meta".into(), params: json!({"surface_id": sid, "agent": "claude", "agent_bin": "claude"}) };
-        let Reply::Single(r) = dispatch(&daemon, req, None) else { panic!("set_meta 답") };
-        assert_eq!(r["ok"], json!(true), "전제: {r}");
-        for (depth, stem) in [(2, R3_C), (3, R3_N)] {
-            crate::usage::clear_lineage_seam::set(Some(Some(depth)));
-            usage_register_src(&daemon, sid, &r3_1_path(stem), Some("startup"), pid);
-            assert_eq!(*s.registered_transcript.lock().unwrap(), Some(r3_1_path(R3_C)), "깊이 {depth}");
+        for (n, own_pane) in [(994_374, true), (994_375, false)] {
+            let sid = r3_1_seat(&daemon, &format!("worker-{n}"), R3_A, n);
+            let s = daemon.get_surface(sid).unwrap();
+            s.agent_exit_notified.store(true, Ordering::Relaxed);
+            crate::usage::clear_lineage_seam::set(Some(Some(1)));
+            usage_register_src(&daemon, sid, &r3_1_path(R3_B), Some("startup"), Some(n));
+            if own_pane {
+                let req = Request { id: json!(1), method: "surface.set_meta".into(), params: json!({"surface_id": sid, "agent": "claude", "agent_bin": "claude"}) };
+                let Reply::Single(r) = dispatch(&daemon, req, None) else { panic!("set_meta 답") };
+                assert_eq!(r["ok"], json!(true), "전제: {r}");
+            } else {
+                // 다른 창의 `cys boot` 는 set_meta 가 거절된다(같은 메타) — 기동 줄을 칠 때의 시계 풀기와, 감시가 되살아남을 본 세대 올림만 온다.
+                crate::governance::rearm_release_clock(&daemon, &s);
+                assert!(s.agent_exit_notified.swap(false, Ordering::Relaxed));
+                s.bump_agent_epoch();
+            }
+            for (depth, stem) in [(2, R3_C), (3, R3_N)] {
+                crate::usage::clear_lineage_seam::set(Some(Some(depth)));
+                usage_register_src(&daemon, sid, &r3_1_path(stem), Some("startup"), Some(n));
+                assert_eq!(*s.registered_transcript.lock().unwrap(), Some(r3_1_path(R3_C)), "제 창 {own_pane} · 깊이 {depth}");
+            }
         }
         crate::usage::clear_lineage_seam::set(None);
     }

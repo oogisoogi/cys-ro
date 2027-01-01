@@ -730,6 +730,7 @@ pub(crate) fn rearm_release_clock(daemon: &Arc<Daemon>, s: &Arc<crate::state::Su
         *s.agent_dead_since.lock().unwrap() = None;
         return;
     }
+    crate::handlers::forget_seat_depth(s); // ★1.1.33 다른 창에서 되살리면 set_meta 가 거절돼 거기서는 못 버린다
     let _roles = daemon.roles.lock().unwrap();
     let _srole = s.role.lock().unwrap();
     *s.agent_dead_since.lock().unwrap() = None;

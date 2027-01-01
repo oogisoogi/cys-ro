@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import { buildSeatRows, type SeatInput } from "./seatrows";
 import { BOARD_KEY, boardCounts, boardVariant, limitLine, limitTitle, nextSeat, resetDayTime } from "./statusboard";
-import { accountLimitRows, boardAcctTitle, chatLimitRows, paintBoard } from "./statusboard";
+import { accountLimitRows, boardAcctTitle, chatLimitRows, limitOrWaiting, paintBoard } from "./statusboard";
 import { MASTER_ACCT_NOTE } from "./masteracct";
 import { readFileSync } from "node:fs";
 
@@ -247,6 +247,30 @@ describe("계정별 한도 줄 — 계정 둘 이상이면 계정마다 한 줄"
 
 // (TICKET=cysr-1122-ui-board-1202 E#5 · UXBENCH-1201 #5 = 오르카 v1.4.282 Activity inbox 아이디어 · 목록 화면은 기각) 「대기」를 누르면
 //   「확인」(끝났는데 아직 안 본 자리) 꼬리표 좌석부터 — 차례만 바꾼다(같은 무리 안 순서 = 종전 부서 순 → 줄 순 그대로).
+// TICKET=cysr1133-c-0101 P9: 이전에 로그인했던 계정의 사용량이 지금 계정과 나란히(또는 지금 계정의 값인 것처럼) 나왔다.
+describe("이전 로그인 계정은 상황판 · 한 줄 · 대화 화면 머리 어디에도 값을 내지 않는다", () => {
+  const now = 1_800_000_000;
+  const acct = (id: string, pct: number, o: Record<string, unknown>): any => ({ provider: "claude", account_id: id, updated_at: now - 5, source: "oauth", rate: [{ label: "7d", used_pct: pct, resets_at: now + 86_400 }], ...o });
+  const old = acct("old", 99, { in_use: false, current_profiles: [], profiles: [".claude-3"] });
+  const cur = acct("cur", 10, { in_use: true, current_profiles: [".claude-2"], profiles: [".claude-2"] });
+
+  test("표에는 지금 계정만 · 하나가 되어 한 줄로 바뀌어도 그 줄은 지금 계정의 10%", () => {
+    for (const list of [[old, cur], [cur, old]]) {
+      expect(accountLimitRows(list, now).map((r) => [r.name, r.pct])).toEqual([["claude-2", 10]]);
+      expect(limitOrWaiting(list, now)?.pct).toBe(10);
+      expect(chatLimitRows(list, now).map((r) => r.pct)).toEqual([10]);
+    }
+  });
+  test("쓰는 중이면 폴더를 못 찾았어도 남는다 · 폴더를 모르는 옛 데몬의 행도 남는다", () => {
+    const busy = { ...old, in_use: true };
+    const unknown = acct("u", 40, { profiles: [".claude-4"] });
+    expect(accountLimitRows([busy, unknown, cur], now).map((r) => r.pct)).toEqual([99, 40, 10]);
+  });
+  test("이전 로그인뿐이면 값이 없다(남의 99% 를 내 것처럼 보이지 않는다)", () => {
+    expect([accountLimitRows([old], now), limitOrWaiting([old], now), chatLimitRows([old], now)]).toEqual([[], null, []]);
+  });
+});
+
 describe("1122 E#5 대기 차례 = 「확인」 먼저", () => {
   test("확인 꼬리표 좌석이 앞 · 무리 안은 종전 순서 · 다른 상태 목록은 그대로", () => {
     const a = buildSeatRows([s(1, { dot: "waiting" }), s(2, { dot: "done" }), s(3, { dot: "waiting", statusState: "done" })]);

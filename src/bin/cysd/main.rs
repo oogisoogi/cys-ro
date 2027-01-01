@@ -3083,12 +3083,16 @@ fn wait_restore_run_free(held: impl Fn() -> bool, cap: std::time::Duration, poll
     true
 }
 
-/// 저장된 목록에는 있는데 지금 살아 있지 않은 역할(사람이 닫은 자리 제외 · 이름순).
+/// 저장된 목록에는 있는데 지금 살아 있지 않은 역할(사람이 닫은 자리 제외 · 이름순). 프로그램이 죽고 셸만 남은 창도 못 돌아온 것이다.
 fn roles_not_back(daemon: &std::sync::Arc<Daemon>) -> Vec<String> {
     let live = daemon.roles.lock().unwrap().clone();
     let closed = daemon.tombstones.lock().unwrap().clone();
     let saved = governance::load_saved_topology(daemon).0;
-    let mut out: Vec<String> = saved.as_array().into_iter().flatten().filter_map(|e| e["role"].as_str()).filter(|r| !live.contains_key(*r) && !closed.contains(*r)).map(String::from).collect();
+    let mut out: Vec<String> = saved.as_array().into_iter().flatten().filter_map(|e| e["role"].as_str())
+        .filter(|r| !closed.contains(*r) && live.get(*r).is_none_or(|&sid| {
+            daemon.get_surface(sid).is_some_and(|s| governance::agent_seat_vacant_now(&s))
+        }))
+        .map(String::from).collect();
     out.sort();
     out
 }
@@ -3107,13 +3111,18 @@ fn others_seen_back(daemon: &std::sync::Arc<Daemon>, prior: &std::collections::H
 }
 
 type HeldSeat = (String, Option<u64>, String);
-fn restore_label(role: &str) -> &'static str {
-    match role {
+fn restore_label(role: &str) -> String {
+    let label = match role {
         "master" => "총괄",
         "cso" => "운영 관리",
         r if r.starts_with("worker") => "작업",
         r if r.starts_with("reviewer") => "검토",
         _ => "도우미",
+    };
+    match role.rsplit_once('-') {
+        // 길이를 막는 까닭 = 일회용 이름(cso-fresh-1800000123)의 시각은 창의 번호가 아니다.
+        Some((_, n)) if (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()) => format!("{label} {n}"),
+        _ => label.to_owned(),
     }
 }
 
@@ -3167,7 +3176,8 @@ fn restore_final_notice(code: Option<i32>, missing: &[String], held: &[HeldSeat]
         notes.push(format!("{} 창{number}에서 {action}", restore_label(role)));
     }
     let mut names: Vec<_> = missing.iter().filter(|r| !held.iter().any(|h| &h.0 == *r)).map(|role| restore_label(role)).collect();
-    names.dedup();
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|name| seen.insert(name.clone()));
     if !notes.is_empty() {
         notes.extend(names.iter().map(|name| format!("{name} 창이 돌아오지 않았습니다. ↻ 재시작을 눌러 주세요.")));
         return Some(notes.join(" "));
@@ -7319,6 +7329,33 @@ p.main()
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1133_shell_only_master() {
+        use crate::governance::queue_45_tests::{fixture, seat};
+        fixture(|d, root| {
+            let master = seat(d, "master");
+            let saved = serde_json::json!({"entries": [{"role": "master", "agent": "claude"}]});
+            std::fs::write(root.path().join("topology.json"), saved.to_string()).unwrap();
+            assert!(super::roles_not_back(d).is_empty());
+            *master.0.agent_meta.lock().unwrap() = Some(("claude".into(), "claude".into()));
+            assert!(wait_restore_run_free(
+                || !crate::governance::agent_seat_vacant_now(&master.0),
+                Duration::from_secs(10), Duration::from_millis(20),
+            ));
+            assert_eq!(super::roles_not_back(d), ["master"]);
+        });
+    }
+
+    #[test]
+    fn cysr_1133_restore_names_keep_first_occurrence() {
+        let missing = ["reviewer-codex", "worker", "reviewer-gemini"].map(String::from);
+        let body = restore_final_notice(Some(1), &missing, &[]).unwrap();
+        assert!(body.starts_with("검토 · 작업 창이 아직"), "{body}");
+        assert_eq!(super::restore_label("worker-"), "작업");
+        assert_eq!(super::restore_label("cso-fresh-1800000123"), "도우미");
+    }
+
     #[test]
     fn cx_cysr_fix_v1_1225_mixed_guidance() {
         for reason in ["no_intact_resume_attempt", "no_launch_rounds_exhausted", "seat_profile_refused", "unobserved", "seat_state_unknown"] {
@@ -7341,7 +7378,7 @@ p.main()
         }
         // 1.1.24(bootcso-1224): 못 돌아온 자리를 카드와 같은 이름으로 말한다 · 같은 이름은 한 번 · 코드 이름은 안 낸다.
         let body = restore_final_notice(Some(1), &roles(&["cso", "worker", "worker-2"]), &[]).unwrap();
-        assert!(body.starts_with("운영 관리 · 작업 창이 아직 돌아오지 않았습니다"), "{body}");
+        assert!(body.starts_with("운영 관리 · 작업 · 작업 2 창이 아직 돌아오지 않았습니다"), "{body}");
         assert!(!body.contains("cso") && !body.contains("worker"), "{body}");
         assert_eq!(FOREIGN_RESTORE_WAIT, Duration::from_secs(960));
         let left = std::cell::Cell::new(3);

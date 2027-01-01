@@ -1671,7 +1671,7 @@ pub(crate) fn job_finished(daemon: &std::sync::Arc<crate::state::Daemon>, done: 
         daemon.push_feed_notification(
             "warn",
             &format!("{role} 대화 정리를 미뤘어요"),
-            &format!("{role} 대화 정리를 여러 번 시도했지만 끝내지 못했어요(마지막 까닭: {}). {}분 뒤 다시 해요.", crate::cycle_jobs::rc_meaning(done.rc), mins.round() as u64),
+            &format!("{role} 대화 정리를 여러 번 시도했지만 끝내지 못했어요(마지막 까닭: {}). {}분 뒤 다시 해요.", crate::cycle_jobs::done_meaning(done), mins.round() as u64),
             Some(s.id),
         );
     }

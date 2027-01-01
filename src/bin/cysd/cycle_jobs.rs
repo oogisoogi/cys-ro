@@ -364,6 +364,15 @@ pub fn rc_meaning(rc: Option<i32>) -> &'static str {
     }
 }
 
+/// 끝난 작업의 뜻 — 84 는 까닭 글까지 봐야 「바쁨」 과 「저장 글이 줄었음」 · 「사본을 못 만듦」 이 갈린다. 좌석에 주는 결과 · 사건 · 사용자 알림이 같은 말을 쓴다.
+pub fn done_meaning(d: &Done) -> &'static str {
+    match d.rc {
+        Some(84) if d.summary.contains(SAVE_SHRANK_TAG) => "저장 글이 반 넘게 줄어 비우지 않음(clear 송신 0건 · 다시 저장된 뒤 다시 맡긴다)",
+        Some(84) if d.summary.contains(SAVE_NOCOPY_TAG) => "저장 앞 사본을 못 만들어 비우지 않음(송신 0건 · 디스크 자리나 폴더 권한이 풀린 뒤 다시 맡긴다)",
+        _ => rc_meaning(d.rc),
+    }
+}
+
 /// 결과 큐 항목 본문(요청 좌석이 읽는다 · 한 줄).
 pub fn result_text(d: &Done, role: Option<&str>) -> String {
     let rc = d.rc.map_or_else(|| "-".to_string(), |r| r.to_string());
@@ -373,11 +382,7 @@ pub fn result_text(d: &Done, role: Option<&str>) -> String {
         d.target,
         role.unwrap_or("역할 없음"),
         d.fire.as_deref().unwrap_or("-"),
-        match d.rc {
-            Some(84) if d.summary.contains(SAVE_SHRANK_TAG) => "저장 글이 반 넘게 줄어 비우지 않음(clear 송신 0건 · 다시 저장된 뒤 다시 맡긴다)",
-            Some(84) if d.summary.contains(SAVE_NOCOPY_TAG) => "저장 앞 사본을 못 만들어 비우지 않음(송신 0건 · 디스크 자리나 폴더 권한이 풀린 뒤 다시 맡긴다)",
-            _ => rc_meaning(d.rc),
-        },
+        done_meaning(d),
         d.id,
         d.secs.round() as u64,
         d.requester.label(),
@@ -618,7 +623,7 @@ fn finish(daemon: &Arc<Daemon>, job: &Job, rc: Option<i32>, secs: f64, summary: 
         "usage",
         Some(job.spec.target),
         with_origin(json!({"job": done.id, "requester": done.requester.seat(), "fire_id": done.fire, "rc": done.rc,
-               "meaning": rc_meaning(done.rc), "secs": done.secs.round() as u64, "summary": done.summary}),
+               "meaning": done_meaning(&done), "secs": done.secs.round() as u64, "summary": done.summary}),
             done.requester, crate::knobs::cycle_gate_enabled()),
     );
     pump(daemon);
@@ -859,6 +864,10 @@ mod tests {
                     k.recent.back_mut().unwrap().summary = format!("cycle-target-busy: {tag}: worker 의 저장 글");
                     assert!(matches!(CycleJobs { next_id: k.next_id, jobs: Vec::new(), recent: k.recent.clone() }.submit(spec(32, false, 1, None), 20.5), Admit::Accepted { .. }));
                     assert!(!result_text(k.recent.back().unwrap(), None).contains("유휴"), "까닭이 아닌 말을 한다: {tag}");
+                    // 사건과 사용자 알림도 같은 말을 쓴다(종료 번호만 보는 말을 직접 싣지 않는다 · rv-b52-cysr 작음 9).
+                    for src in [include_str!("cycle_jobs.rs"), include_str!("cycle_guarantor.rs")] {
+                        assert!(!src.contains(&["rc_meaning(", "done.rc)"].concat()), "끝난 작업의 뜻을 번호로만 말한다");
+                    }
                 }
                 k.recent.back_mut().unwrap().summary = String::new();
             }

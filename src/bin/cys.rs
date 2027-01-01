@@ -65226,6 +65226,22 @@ mod b360_tests {
         assert!(c1132_kept(&pack).iter().any(|(_, b)| *b == busy), "지시를 읽기 전에 마저 적은 글이 사라졌다");
     }
 
+    /// 1.1.31 이 원문을 잃고 비우기까지 청하던 흔한 차례(굳은 1.1.31 에서 붉음을 봄): 짧게 저장된 뒤 확인 앞에서 끊기고 다시 맡김.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1132_52_short_save_then_stopped_before_the_check() {
+        let pack = R2cPack::new();
+        let file = pack.dir.join("WORKER_TODO.md");
+        let first = vec![b'a'; 12_000];
+        std::fs::write(&file, &first).unwrap();
+        // 잘린 저장 뒤 확인 앞에서 끊김(검증자 부재) → 기록 없이 끝난다.
+        let (rc, err, ..) = c1132_cycle(&pack, &file, &["--verifier", "cso"], true, false, c1132_saves(vec![b'b'; 1200]));
+        assert_ne!(rc, 84, "{err}");
+        let (rc, err, _, cleared, _) = c1132_cycle(&pack, &file, &[], true, false, c1132_saves(vec![b'c'; 1300]));
+        let kept = c1132_kept(&pack).iter().any(|(_, b)| *b == first);
+        assert!(kept && rc == 84 && cleared == 0, "원문 사본 {kept} · 끝 코드 {rc} · 비우기 요청 {cleared}: {err}");
+    }
+
     /// Area E · S48 (cycle save instruction): UNKNOWN, and the watched save file changes → the save landed; the cycle
     /// continues (clear + reinject) and exits 0. RED on f789cfc2: 91 at the paste, before the save-file gate.
     #[cfg(unix)]

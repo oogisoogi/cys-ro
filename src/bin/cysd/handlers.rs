@@ -5530,7 +5530,7 @@ fn enqueue_bound_body(
     ok_response(
         id,
         json!({"surface_id": sid, "key": key, "queued": true, "depth": depth, "queue_entry_id": entry.id,
-               "durable": daemon.queue_wal_durable(), "request_id": body.request_id, "bound": how}),
+               "durable": daemon.queue_entry_durable(), "request_id": body.request_id, "bound": how}),
     )
 }
 
@@ -8987,7 +8987,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 //   실패했으면 이 항목은 아직 메모리에만 있다(데몬이 죽으면 사라진다). 종전에는
                 //   그 실패가 응답에 전혀 드러나지 않아 발신자가 '보존됨' 으로 읽었다. 표식이 서면
                 //   watchdog 틱(≤5s)이 큐 변경 없이도 재시도한다. 키는 additive(기존 키 불변).
-                let durable = daemon.queue_wal_durable();
+                let durable = daemon.queue_entry_durable();
                 // ★G1(W2-B): 응답에 queue_entry_id 가산(queued/depth 불변) — 발신자가
                 // 이후 queue.list·배달/폐기 이벤트를 조인하는 조준점.
                 let mut result = json!({"surface_id": sid, "queued": true, "depth": depth,
@@ -10039,7 +10039,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 // ★(0.14.31 · 리뷰 R2 · codex major) `durable` 은 send_text queued 응답에만 있었다 —
                 //   같은 계약의 send-key queued 도 사실을 실어야 클라이언트가 내구 실패를 안다.
                 let mut result = json!({"surface_id": sid, "key": key, "queued": true, "depth": depth,
-                                        "queue_entry_id": entry.id, "durable": daemon.queue_wal_durable()});
+                                        "queue_entry_id": entry.id, "durable": daemon.queue_entry_durable()});
                 // ★(0.14.42 · A2) 흡수를 요청했는데 흡수되지 않은 사실(사유)을 싣는다 — pair_return 요청 시만.
                 if let Some((verdict, _)) = absorb {
                     result["absorbed"] = json!(false);
@@ -42543,7 +42543,7 @@ mod persistence_reply_tests {
             fs::rename(&wal, root.path().join("original")).unwrap();
             d.queue_wal_write_blocked.store(false, Ordering::SeqCst);
             d.persist_queue_state();
-            assert!(d.queue_wal_durable());
+            assert!(d.queue_entry_durable());
             assert!(fs::read_to_string(wal).unwrap().contains(r["result"]["queue_entry_id"].as_str().unwrap()));
         });
     }

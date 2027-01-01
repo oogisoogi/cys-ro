@@ -8346,9 +8346,15 @@ impl Daemon {
     }
 
     /// 큐 WAL 이 **디스크에 반영됐는가**(마지막 `persist_queue_state` 가 끝까지 성공했는가).
-    /// enqueue 응답의 `durable` 과 watchdog 재시도 판정이 같은 사실을 읽는다.
+    /// watchdog 재시도와 「이미 처리했다」 표식(경보 인계 · 만료 통지)의 판정이 이 사실을 읽는다. 원본을 지키려고 쓰기를 멈춘 동안은 밀린 쓰기가 없으므로 참이다 —
+    /// 여기서 거짓이라 하면 그 표식이 서지 않아, 받은 경보와 지운 만료 통지가 되풀이해 들어온다. 발신자에게 답할 때는 [`Self::queue_entry_durable`].
     pub fn queue_wal_durable(&self) -> bool {
-        !self.queue_wal_write_blocked.load(Ordering::SeqCst) && !self.queue_persist_dirty.load(Ordering::Acquire)
+        !self.queue_persist_dirty.load(Ordering::Acquire)
+    }
+
+    /// 방금 넣은 글이 **파일에 남았는가** — enqueue 응답의 `durable`. 쓰기를 멈춘 동안은 메모리에만 있으므로 거짓이다.
+    pub fn queue_entry_durable(&self) -> bool {
+        !self.queue_wal_write_blocked.load(Ordering::SeqCst) && self.queue_wal_durable()
     }
 
     /// 복원 두 컬렉션의 스냅샷을 한 임계영역 안에서 뜬다(가드는 호출부가 쥐고 있다 — 이 함수는
@@ -15196,7 +15202,7 @@ mod tests {
         std::fs::set_permissions(&wal_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), bytes, "못 읽은 원본이 덮였다");
-        assert!(!daemon.queue_wal_durable(), "쓰기 금지 중 새 글이 저장됐다고 답했다");
+        assert!(!daemon.queue_entry_durable(), "쓰기 금지 중 새 글이 저장됐다고 답했다");
         assert!(daemon.queue_wal_block_reported.load(Ordering::SeqCst), "경보 1회");
         // master#a62921f6 조건: 경보가 **실제로 듣는 쪽**에 닿는다 — CSO 지침의 상시 구독
         // (`cys events --category watchdog --category health --category queue`)이 이 이벤트를 고른다.

@@ -30907,6 +30907,23 @@ mod tests {
         assert_eq!(expired[0]["expired_notified"].as_bool(), Some(true));
     }
 
+    /// 고침 전에는 대기 파일 쓰기를 멈춘 동안 「통지했다」 는 표식이 서지 않아, 받거나 지운 만료 통지가 다음 틱마다 다시 들어왔다.
+    #[test]
+    fn cysr_1132_50_expired_notice_is_sent_once_while_the_queue_file_is_blocked() {
+        let _g = QUEUE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_pack, _env) = wp5_env("50-blocked-notice");
+        let f = wp5_r2_restart_fixture("50-blocked-notice", false, false);
+        f.daemon.queue_wal_write_blocked.store(true, Ordering::SeqCst);
+        super::queue_expiry_pass(&f.daemon);
+        assert_eq!(f.sender.pending_queue.lock().unwrap().len(), 1, "전제: 첫 통지는 나간다");
+        assert!(!f.daemon.queue_entry_durable(), "전제: 새 글은 파일에 안 남는다고 답한다");
+        f.sender.pending_queue.lock().unwrap().clear(); // 읽었거나 `queue clear` 로 지웠다
+        for _ in 0..3 {
+            super::queue_expiry_pass(&f.daemon);
+            assert!(f.sender.pending_queue.lock().unwrap().is_empty(), "지운 만료 통지가 다시 들어왔다");
+        }
+    }
+
     // 무엇이 틀렸었나: 과거 쓰기 순서는 표식만 남고 통지가 없는 창을 만들 수 있었다.
     // 이 검체가 재는 것: 표식 true + 활성 WAL 빈 배열에서 재기동해도 다시 통지하지 않는 계약.
     // 현행 계약에서 true는 '한 번은 나갔다'의 표현이며 활성 큐 부재 자체는 유실 판정이 아니다

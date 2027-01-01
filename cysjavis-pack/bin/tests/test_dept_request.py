@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 
 BIN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BIN not in sys.path:
@@ -783,7 +783,7 @@ class TestNoHardlinkDisk(Base):
         with mock.patch.object(self.m.os, "access", return_value=False):
             self.assertIsNone(self.m.place_problem(os.path.join(docs, "부서")))
         self.assertEqual(os.listdir(docs), [], "시험 파일이 남았다")
-        for code, want in ((errno.EACCES, "folder_no_write"), (errno.EROFS, "folder_no_write"), (errno.EIO, None)):
+        for code, want in ((errno.EACCES, "folder_no_write"), (errno.EROFS, "folder_no_write"), (errno.EIO, "folder_no_write")):
             a, t = self.blocked(code)
             with a, t:
                 self.assertEqual(self.m.place_problem(os.path.join(docs, "부서")), want, code)
@@ -798,8 +798,97 @@ class TestNoHardlinkDisk(Base):
         self.assertIn("파일 및 폴더", o["say"])
         self.assertNotIn("쓸 수 없", o["say"])
         self.assertEqual(self.files(), before)
-        with a, t, mock.patch.object(self.m.sys, "platform", "linux"):       # 맥이 아니면 그 설정이 없다 — 종전 길
-            self.assertIsNone(self.m.place_problem(os.path.join(self.home, "문서")))
+        with a, t, mock.patch.object(self.m.sys, "platform", "linux"):       # 맥이 아니면 그 설정이 없다 — 「쓸 수 없습니다」
+            self.assertEqual(self.m.place_problem(os.path.join(self.home, "문서")), "folder_no_write")
+
+    @contextmanager
+    def acl(self, d, rule):
+        """진짜 접근 목록(맥만) — 넣기 · 지우기 · 하위 폴더를 따로 막는다."""
+        if sys.platform != "darwin":
+            self.skipTest("맥의 접근 목록")
+        subprocess.run(["/bin/chmod", "+a", "everyone deny " + rule, d], check=True)
+        try:
+            yield
+        finally:
+            subprocess.run(["/bin/chmod", "-N", d], check=True)          # 안 풀면 임시 집이 안 지워진다
+
+    def test_write_blocked_only_for_real_stops_before_registering(self):
+        """독립 검토 굵음 1: 권한 물음은 참 · 실제 쓰기만 EPERM — 실제 틱 차례로. 폴더 만들기가 막힌 꼴과 그 안의 파일만 막힌 꼴."""
+        from unittest import mock
+        real_dirs, real_file = os.makedirs, self.m.tempfile.mkstemp
+        for only_file in (False, True):
+            docs = os.path.join(self.home, "문서%d" % only_file)
+            os.makedirs(docs)
+
+            def dirs(p, *a, **k):
+                if not only_file and os.path.abspath(p).startswith(docs + os.sep):
+                    raise PermissionError(errno.EPERM, "Operation not permitted", p)
+                return real_dirs(p, *a, **k)
+
+            def file(*a, **k):
+                if os.path.abspath(k.get("dir") or "").startswith(docs):
+                    raise PermissionError(errno.EPERM, "Operation not permitted")
+                return real_file(*a, **k)
+            with mock.patch.object(os, "makedirs", dirs), mock.patch.object(self.m.tempfile, "mkstemp", file), \
+                    mock.patch.object(self.m.sys, "platform", "darwin"):
+                rc, o = self.propose("부서%d" % only_file, folder=docs)
+                self.assertEqual(rc, 0, o)
+                self.assertEqual(self.run_cmd("confirm", o["request"])[0], 0)
+                self.tick()
+            r = self.req(o["request"])
+            self.assertEqual((r["state"], r["fail_reason"]), ("failed", "folder_not_allowed"), r.get("events"))
+            say = self.run_cmd("status", "--say", o["request"])[1]["say"]
+            self.assertIn("파일 및 폴더", say)
+            self.assertIn("남은 것은 없습니다", say)
+            self.assertFalse(os.path.exists(os.environ["CYS_DEPT_CATALOG"]), "등록하기 앞에서 멈춰야 한다")
+            self.assertEqual(os.listdir(docs), [], "만들다 만 폴더가 남았다")
+
+    def test_unreadable_catalog_leaves_no_empty_folder(self):
+        rid = self.proposed_confirmed()
+        with open(os.environ["CYS_DEPT_CATALOG"], "w") as f:
+            f.write("{")
+        self.tick()
+        r = self.req(rid)
+        self.assertEqual(r["fail_reason"], "catalog_unreadable")
+        self.assertFalse(os.path.exists(r["cwd"]))
+
+    def test_subfolder_blocked_place_is_refused_before_card(self):
+        d = os.path.join(self.home, "넣기만")
+        os.makedirs(d)
+        with self.acl(d, "add_subdirectory"):
+            rc, o = self.propose(folder=d)
+        self.assertEqual((rc, o.get("reason")), (2, "folder"), o)
+        self.assertIn("쓸 수 없", o["say"])
+        self.assertEqual(os.listdir(d), [])
+
+    def test_undeletable_probe_is_refused_and_named(self):
+        from unittest import mock
+        d = os.path.join(self.home, "지우기금지")
+        os.makedirs(d)
+        with self.acl(d, "delete_child"), mock.patch.object(self.m, "_same_disk_as_home", return_value=False):
+            rc, o = self.propose(folder=d)
+        self.assertEqual((rc, o.get("reason")), (2, "folder"), o)
+        self.assertIn("쓸 수 없", o["say"])
+        self.assertTrue(os.listdir(d))
+        for n in os.listdir(d):
+            self.assertIn(n, o["say"], "남은 시험 파일의 이름을 말해야 한다")
+
+    def test_undeletable_probe_after_confirm_is_named_as_leftover(self):
+        rid = self.proposed_confirmed()
+        cwd = self.req(rid)["cwd"]
+        os.makedirs(cwd)
+        with self.acl(cwd, "delete_child"):
+            self.tick()
+        r = self.req(rid)
+        self.assertEqual((r["state"], r["fail_reason"]), ("failed", "folder_no_write"), r.get("events"))
+        say = self.run_cmd("status", "--say", rid)[1]["say"]
+        self.assertNotIn("남은 것은 없습니다", say)
+        for n in os.listdir(cwd):
+            self.assertIn(n, say)
+        self.assertFalse(os.path.exists(os.environ["CYS_DEPT_CATALOG"]))
+
+    def test_locked_folder_says_unlock(self):
+        self.assertIn("폴더 잠금을 푸시거나", self.m.FAIL_SAY["folder_not_allowed"])
 
     def test_mac_folder_privacy_at_last_write_says_where_to_allow(self):
         from unittest import mock
@@ -1630,7 +1719,7 @@ class TestC3F1Leftover(Base):
         self.assertTrue(r["fail_reason"].startswith("crash:"), r["fail_reason"])
         return rid, r
 
-    def test_folder_error_ancestor_is_file_reports_catalog_and_mission(self):
+    def test_folder_error_ancestor_is_file_registers_nothing(self):
         open(os.path.join(self.home, "afile"), "w").write("x")
         rc, o = self.propose("교육부", folder="~/afile/sub")
         self.assertEqual(rc, 0, o)
@@ -1639,12 +1728,9 @@ class TestC3F1Leftover(Base):
         r = self.req(o["request"])
         self.assertTrue(r["fail_reason"].startswith("crash:"), r["fail_reason"])
         self.assertTrue(r.get("leftover_checked"), r)
-        self.assertIn("카탈로그 항목 1개", r["leftover"])
-        self.assertIn("맡은 일 파일 1개", r["leftover"])
-        s = self.say(o["request"])
-        self.assertNotIn("남은 것은 없습니다", s)
-        self.assertIn("지우기", s)
-        self.assertIn(r["key"], self.cat_keys(), "자동 삭제 추가 금지 — 잔여물은 그대로 두고 알린다")
+        self.assertFalse(r.get("leftover"), r)
+        self.assertIn("남은 것은 없습니다", self.say(o["request"]))
+        self.assertNotIn(r["key"], self.cat_keys())
 
     def test_folder_permission_error_reports_leftover(self):
         rid, r = self.crash_with("ensure_dirs", PermissionError(13, "denied"))

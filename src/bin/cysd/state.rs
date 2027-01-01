@@ -9444,6 +9444,8 @@ impl Daemon {
             // write_tx가 맵 속 Arc에 영구 잔존하므로, 여기서 stop을 세워 recv_timeout 루프가
             // 좀비 writer 스레드와 PTY writer fd를 회수하게 한다 (24/365 데몬 fd 누수 차단).
             reader_writer_stop.store(true, Ordering::Relaxed);
+            // 종료 신호는 이미 넘긴 쓰기를 멈추지 못한다. 회수·저장 대기 전에 미확정 예약을 끊는다.
+            surf.cancel_inject_reservation_locked();
             // 좀비 회수: 자력 종료(셸 exit)는 close_surface를 거치지 않으므로 여기서 reap.
             // EOF 시점엔 거의 항상 이미 종료 — 즉시 회수, 아니면 1초 후 한 번 더.
             // (TICKET=cysr-1122-exitcode) 회수한 끝 상태를 목록 `exit` 칸 재료로 남긴다(종전 = 버림).

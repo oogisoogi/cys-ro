@@ -15518,6 +15518,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                     reclaim = Some((cs, "exited_reclaim"));
                 }
             }
+            // 다른 좌석의 저장을 기다리다 쓰기가 확정되지 않게, 권한 확인 직후 예약만 끊는다.
+            // 큐 잠금은 여기서 놓고, 실제로 꺼낼 때 예약을 다시 본다.
+            surface.cancel_inject_reservation_locked();
             // ★G1(W2-B): payload는 폐기 3발행처 공용 빌더 — 스키마 단일 소유.
             // (★G4 W4-C: exited_reclaim 예외 경유 시에만 cleared_by/via additive — 감사 원장에
             //  '누가 죽은 좌석의 큐를 비웠는지'가 남아 포렌식 가치 소실을 명시 행위로 기록한다.)
@@ -32191,6 +32194,100 @@ mod tests {
             panic!("expected single reply");
         };
         resp
+    }
+
+    // 저장 스레드는 취소 알림을 받으면 잠금을 놓기 전에 쓰기를 시도한다. 시간 제한은 교착 검출용이다.
+    fn check_cancel_before_disk(d: &Arc<Daemon>, s: &Arc<crate::state::Surface>, dispose: impl FnOnce()) {
+        use crate::state::{controller_wake_channel, InjectGuard, InjectReservation};
+        let entry = d.next_queue_entry("거둘 지시".into(), None, "send");
+        let guard = Arc::new(InjectGuard::new(None, s.output_gen.clone(), false, None));
+        let (wake, cancelled) = controller_wake_channel();
+        guard.defer_to_controller(wake).unwrap();
+        {
+            let mut q = s.pending_queue.lock().unwrap();
+            let ids = vec![entry.id.clone()];
+            q.push_back(entry);
+            *s.inject_reservation.lock().unwrap() = Some(InjectReservation { ids, guard: guard.clone() });
+        }
+        let (held, ready) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let saver = scope.spawn(move || {
+                let _disk = d.hold_queue_disk();
+                held.send(()).unwrap();
+                let notified = cancelled.recv_timeout(std::time::Duration::from_secs(10)).is_ok();
+                (notified, guard.claim_for_write())
+            });
+            ready.recv().unwrap();
+            dispose();
+            assert_eq!(saver.join().unwrap(), (true, false), "저장이 끝나기 전에 쓰기를 막지 못했다");
+        });
+    }
+
+    /// 앞 판은 다른 저장을 기다리는 동안 쓰기가 확정되어 cleared가 0이 된다.
+    #[test]
+    fn cysr_1131_47_clear_before_disk() {
+        use crate::governance::queue_45_tests::{fixture, seat};
+        fixture(|d, _| {
+            let target = seat(d, "worker");
+            let s = &target.0;
+            check_cancel_before_disk(d, s, || {
+                let r = queue_clear_rpc(d, s.id, None);
+                assert_eq!(r["result"]["cleared"], 1, "{r}");
+            });
+            assert!(s.pending_queue.lock().unwrap().is_empty());
+
+            // 짝: 다른 좌석의 거부된 요청은 예약을 끊지 않고, 확정된 뒤에는 본인도 비울 수 없다.
+            let other = seat(d, "worker-2");
+            let e = d.next_queue_entry("이미 쓰는 글".into(), None, "send");
+            let id = e.id.clone();
+            let guard = Arc::new(crate::state::InjectGuard::new(None, s.output_gen.clone(), false, None));
+            s.pending_queue.lock().unwrap().push_back(e);
+            *s.inject_reservation.lock().unwrap() = Some(crate::state::InjectReservation {
+                ids: vec![id.clone()], guard: guard.clone(),
+            });
+            bind_caller(d, 994_047, other.0.id);
+            let denied = queue_clear_rpc(d, s.id, Some(994_047));
+            assert_eq!(denied["error"]["code"], "clear_denied", "{denied}");
+            assert!(guard.claim_for_write(), "거부된 요청이 예약을 취소했다");
+            let r = queue_clear_rpc(d, s.id, None);
+            assert_eq!(r["result"]["cleared"], 0, "{r}");
+            assert_eq!(s.pending_queue.lock().unwrap()[0].id, id);
+        });
+    }
+
+    /// 앞 판은 닫기가 결정된 뒤에도 저장을 기다리는 동안 쓰기가 확정된다.
+    #[test]
+    fn cysr_1131_47_close_before_disk() {
+        use crate::governance::queue_45_tests::{fixture, seat};
+        fixture(|d, _| {
+            let target = seat(d, "worker");
+            let s = &target.0;
+            check_cancel_before_disk(d, s, || {
+                let r = close_surface_rpc(d, s.id, None, None);
+                assert_eq!(r["result"]["closed"], true, "{r}");
+            });
+            assert!(s.pending_queue.lock().unwrap().is_empty());
+            assert!(d.bus.tail(100).iter().any(|e| e["name"] == "queue.dropped"
+                && e["payload"]["reason"] == "surface_closed" && e["payload"]["count"] == 1));
+        });
+    }
+
+    /// 앞 판은 EOF 뒤 저장 대기 중 확정된 글을 주차하지 못한다. ConPTY는 자식 종료만으로 EOF가 오지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1131_47_exit_before_disk() {
+        use crate::governance::queue_45_tests::{fixture, seat};
+        fixture(|d, _| {
+            let target = seat(d, "worker");
+            let s = target.0.clone();
+            check_cancel_before_disk(d, &s, || drop(target));
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !d.bus.tail(100).iter().any(|e| e["name"] == "surface.exited" && e["surface_id"] == s.id) {
+                assert!(std::time::Instant::now() < until, "종료 처리 미완료");
+                std::thread::yield_now();
+            }
+            assert_eq!(d.parked_queues.lock().unwrap()["worker"].entries.len(), 1);
+        });
     }
 
     /// 발견(신원·소유 검증 부재): queue.clear가 caller_pid를 전혀 쓰지 않아, 워커 pane이 자기 소유가

@@ -7575,6 +7575,8 @@ struct CloseOperation<'a> {
 
 fn close_surface_effect(daemon: &Arc<Daemon>, operation: CloseOperation<'_>, cause: CloseCause) -> Result<(), String> {
     let id = operation.surface.id;
+    // 닫기가 결정됐으므로 만료 기록이나 큐 저장을 기다리기 전에 미확정 예약부터 끊는다.
+    operation.surface.cancel_inject_reservation_locked();
     // ★(0.14.31 · 리뷰 R1 · codex blocking) 만료 큐 처분은 **맵에서 빼기 전에** 한다.
     //   종전에는 제거 뒤에 묘비를 시도했고, 실패분은 분리된 Surface 안에만 남아 다음 스냅샷에서
     //   사라졌다(원장도 없고 항목도 없다 = 조용한 유실). 제거 전이면 그 사이의 persist 도 항목을

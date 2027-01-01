@@ -2048,6 +2048,11 @@ function collectSids(node: Node | null, out: number[] = []): number[] {
   return out;
 }
 
+// 본부는 한 소켓에 여러 탭이 있다. 옛 배치에 겹쳐 저장된 좌석은 마지막 탭을 지울 때만 닫는다.
+function workspaceHasSeat(sid: number, socket?: string, except?: Workspace): boolean {
+  return workspaces.some((w) => w !== except && (w.socket ?? undefined) === (socket ?? undefined) && collectSids(w.tree).includes(sid));
+}
+
 function replaceNode(node: Node, target: number, make: (old: Node) => Node | null): Node | null {
   if (node.type === "pane") {
     return node.sid === target ? make(node) : node;
@@ -2386,14 +2391,14 @@ let refreshing = false;
 let started = false; // start()의 세션 복원이 끝나기 전 인터벌 자동 입양 차단 (이중 생성 방지)
 
 // ── 빈 자리표 장부(TICKET=v111-restore ③ · master 판정 B) ────────────────────
-// ★이 두 집합이 「남의 페인 절대 불가침」의 **유일한** 근거다. 자리표는 화면으로는 박사님이
-//   직접 연 터미널과 구별되지 않는다(둘 다 역할 없는 맨 셸) — 구별자는 **우리가 만든 번호**뿐이다.
-//   그래서 여기에 없는 번호는 어떤 조건에서도 회수 대상이 아니다(placeholderclose.ts ⓐ).
-const placeholderSids = new Set<number>(); // UI 가 빈 탭을 채우려고 만든 맨 셸의 번호
-const touchedPlaceholders = new Set<number>(); // 그 중 사람이 키를 한 번이라도 보낸 번호
+// ★직접 연 맨 셸과 구별하는 유일한 근거는 UI가 충전한 좌석의 paneKey다(placeholderclose.ts ⓐ).
+//   번호는 데몬마다 겹친다. 판정 함수와 기록기에 넘길 번호만 값으로 둔다.
+const placeholderSids = new Map<string, number>();
+const touchedPlaceholders = new Map<string, number>();
 /** pane 입력 단일 경로(sendRaw)가 부른다 — 이 자리는 이제 「손댄 자리」다(회수 영구 제외). */
-function notePlaceholderTouched(sid: number): void {
-  if (placeholderSids.has(sid)) touchedPlaceholders.add(sid);
+function notePlaceholderTouched(sid: number, socket?: string): void {
+  const key = paneKey(sid, socket);
+  if (placeholderSids.has(key)) touchedPlaceholders.set(key, sid);
 }
 // ★유령 pane 수렴의 2연속 관측 카운터(키 = paneKey). 데몬이 **기록 자체를 모르는** sid 를 트리에서
 // 치우되, **단발 응답으로는 치우지 않는다** — 데몬이 한 틱만 부분/빈 목록을 돌려줘도 트리가 통째로
@@ -2659,7 +2664,7 @@ async function refreshPaneTitles() {
   }
   if (refreshing) return; // 겹친 호출의 이중 입양 방지(입양·제목 소비는 직렬 하나)
   refreshing = true;
-  tickRec?.begin(Date.now(), workspaces.map((w) => ({ id: w.id, socket: w.socket, pending: !!w.pending, deleting: !!w.deleting, sids: collectSids(w.tree) })), ghostStrike, sweepArm !== null, placeholderSids, touchedPlaceholders);
+  tickRec?.begin(Date.now(), workspaces.map((w) => ({ id: w.id, socket: w.socket, pending: !!w.pending, deleting: !!w.deleting, sids: collectSids(w.tree) })), ghostStrike, sweepArm !== null, new Set(placeholderSids.values()), new Set(touchedPlaceholders.values()));
   let layoutChanged = false; // 이번 틱에서 워크스페이스/트리를 고쳤는가(render 필요 판정)
   const blockedTick: CwdBlockedEntry[] = []; // 이번 틱에 모든 소켓에서 모은 cwd_blocked
   // ★0.14.43(R1F-UB · S4 B1): 이번 틱에 **받은** 소켓별 좌석 목록의 (종료 안 한) 역할 — 팀원 부팅 안내의 완료 판정이 쓴다. 새 RPC·새 타이머 0: 이 틱이 어차피 부르는 list_surfaces 의 결과다.
@@ -2849,14 +2854,20 @@ async function refreshPaneTitles() {
       // 판정은 전부 placeholderclose.ts 가 쥔다(여기서 조건을 다시 쓰지 않는다 — 두 벌이 되면
       // 한쪽만 고쳐지고, 이 축의 실패 방향은 「사람의 작업창이 사라진다」다).
       if (placeholderSids.size) {
+        // 한 소켓씩 판정한다. 다른 데몬의 같은 번호는 생성·입력 어느 쪽에도 섞지 않는다.
+        const onSocket = (book: ReadonlyMap<string, number>) => {
+          const ids = new Set<number>();
+          for (const [key, sid] of book) if (key === paneKey(sid, sk)) ids.add(sid);
+          return ids;
+        };
         // (cysr-1116-s2 · F18) 판정 = tick.ts decidePlaceholders(입양을 모형에 붙인 **뒤**의 트리 · 화면 줄 수 = 모으기 단계 관측값 · 런타임 없음 = null = 보류).
         //   조각 0 의 「기록 줄 · 판정 인자」 두 벌을 여기서 하나로 접었다 — 기록기는 판정이 쓴 입력 그대로를 받는다.
         const verdicts = decidePlaceholders({
           sock: sk ?? "",
           ws: tickWsModel(),
           surfaces: r.surfaces,
-          placeholders: placeholderSids,
-          touched: touchedPlaceholders,
+          placeholders: onSocket(placeholderSids),
+          touched: onSocket(touchedPlaceholders),
           // ★(1.1.10) 데몬 line_count(출력 개행 누적 커서)가 아니라 그 pane 화면의 비어 있지 않은 줄(윈 466 ↔ 화면 4줄).
           lineCount: (wsId, sid) => placeholderScreenLines(panes.get(paneKey(sid, workspaces.find((w) => w.id === wsId)?.socket))?.term),
           isWindows: IS_WINDOWS,
@@ -2867,7 +2878,8 @@ async function refreshPaneTitles() {
           if (!v.close) continue;
           const ws = workspaces.find((w) => w.id === v.wsId);
           // 낡은 판정 막이 — 앞 자리표의 closePane 을 기다린 사이 사람이 손댔거나(touched) 장부에서 빠졌거나 탭이 바뀌었으면 닫지 않는다(남의 페인 불가침 · 실패 방향 = 닫지 않음).
-          if (!ws || !placeholderSids.has(sid) || touchedPlaceholders.has(sid) || !collectSids(ws.tree).includes(sid)) continue;
+          const key = paneKey(sid, sk);
+          if (!ws || paneKey(sid, ws.socket) !== key || !placeholderSids.has(key) || touchedPlaceholders.has(key) || !collectSids(ws.tree).includes(sid)) continue;
           // ★(codex 1R blocking) 닫기 **직전** 그 자리를 지금 관측값(화면 줄 수 · 손댐 · 편성 · 트리)으로 다시 판정한다 — 앞 자리표의 closePane 을
           //   기다리는 사이 이 자리에 출력이 생겼으면 닫지 않는다(종전 반복문은 자리마다 닫기 직전에 판정했다 · 같은 판정 함수 · 실패 방향 = 닫지 않음).
           const fresh = decidePlaceholders({
@@ -2875,13 +2887,13 @@ async function refreshPaneTitles() {
             ws: tickWsModel().filter((w) => w.id === ws.id),
             surfaces: r.surfaces,
             placeholders: new Set([sid]),
-            touched: touchedPlaceholders,
+            touched: onSocket(touchedPlaceholders),
             lineCount: (_w, x) => placeholderScreenLines(panes.get(paneKey(x, ws.socket))?.term),
             isWindows: IS_WINDOWS,
           }).find((x) => x.sid === sid);
           if (!fresh?.close) continue;
           tickRec?.placeholderClose(sk ?? "", sid);
-          placeholderSids.delete(sid); // 한 번 판정한 자리는 장부에서 뺀다(반복 시도 0)
+          placeholderSids.delete(key); // 한 번 판정한 자리는 장부에서 뺀다(반복 시도 0)
           // ★1.1.11 편입(원작자 0.14.52 공지 ⑤): 데몬이 닫힘을 확인한 뒤에만 뗀다(closePane → detachPane = 런타임·배치·캐시) —
           //   거부·불확실이면 자리표를 그대로 둔다(평범한 셸 창으로 남는다 · 장부에서는 이미 뺐으므로 재시도 0 · 종전 = 실패를 삼키고 화면만 뗐다).
           try {
@@ -3457,7 +3469,7 @@ async function makePane(sid: number, title: string, socket?: string, opts?: Make
   const sendRaw = (data: string) => {
     if (!peekPasses(peek, data)) return void notePeekDrop("send"), Promise.resolve();
     follow = true; // 입력 = 프롬프트 사용 의사 — 바닥 고정 재개(xterm scrollOnUserInput과 정합)
-    notePlaceholderTouched(sid); // ③ 자리표에 사람이 손댔다 — 회수 대상에서 영구 제외
+    notePlaceholderTouched(sid, socket); // ③ 자리표에 사람이 손댔다 — 회수 대상에서 영구 제외
     sendChain = sendChain
       .then(() => invoke("send_input", { socket, surfaceId: sid, data }))
       .catch(noteSendFail); // 체인 유지(위 계약) + 실패를 사용자에게 보이게 한다
@@ -6160,6 +6172,7 @@ function buildTab(ws: Workspace): HTMLElement {
       }
       const closeFailures: string[] = [];
       for (const sid of collectSids(ws.tree)) {
+        if (workspaceHasSeat(sid, socket, ws)) continue;
         try {
           await closePane(sid, socket);
         } catch (e) {
@@ -6468,6 +6481,7 @@ async function confirmDeleteGroup(g: GroupMeta) {
       const socket = memberSockets.get(ws);
       const closeFailures: string[] = [];
       for (const sid of collectSids(ws.tree)) {
+        if (workspaceHasSeat(sid, socket, ws)) continue;
         try {
           await closePane(sid, socket);
         } catch (e) {
@@ -12261,7 +12275,7 @@ async function start() {
         if (!hadRuntime) destroyPaneRuntime(s.surface_id, sk);
         continue;
       }
-      if (ws && !collectSids(ws.tree).includes(s.surface_id)) {
+      if (!workspaceHasSeat(s.surface_id, sk)) {
         arrangeWs(ws, { add: [{ sid: s.surface_id }] });
         ws.autoCreated = undefined; // pane 이 붙었다 = 이제 '쓰는 탭'(다음 기동 상한 면제)
       }
@@ -12287,7 +12301,7 @@ async function start() {
       const sid = await newSurface(null, ws.socket, T_NEW);
       if (wsGoneOrGoing(ws)) { await dropSeatOfGoneWs(ws, sid); continue; } // (3R 전수 표) 응답 전 지워짐 = 거둠(R10b)
       ws.tree = { type: "pane", sid };
-      placeholderSids.add(sid); // ③ 이 번호만 나중에 회수 대상이 된다(남의 페인 불가침)
+      placeholderSids.set(paneKey(sid, ws.socket), sid); // ③ 이 소켓의 이 자리만 회수 대상
     } catch {
       /* 다음 틱·다음 기동에서 재시도 */
     }

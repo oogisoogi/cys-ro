@@ -565,19 +565,20 @@ describe("ⓑ′ 전문가 모드 — 기본 꺼짐 판정이 순수 모듈을 �
 describe("빈 자리표 회수 — 배선", () => {
   it("ⓐ 회수 대상 번호는 **UI 가 만든 충전 셸**에서만 장부에 들어간다", () => {
     // 장부에 넣는 지점이 1곳이고, 그 지점이 newSurface 직후여야 한다.
-    expect((src.match(/placeholderSids\.add\(/g) ?? []).length).toBe(1);
-    expect(/const sid = await newSurface\(null, ws\.socket, T_NEW\);[\s\S]{0,200}?placeholderSids\.add\(sid\)/.test(src)).toBe(true);
+    expect((src.match(/placeholderSids\.set\(/g) ?? []).length).toBe(1);
+    expect(/const sid = await newSurface\(null, ws\.socket, T_NEW\);[\s\S]{0,200}?placeholderSids\.set\(paneKey\(sid, ws\.socket\), sid\)/.test(src)).toBe(true);
   });
   it("★ⓐ 회수 루프는 장부에 없는 번호를 **먼저** 걸러낸다(남의 페인 불가침)", () => {
     // (cysr-1116-s2) 판정 = tick.ts decidePlaceholders(장부 사본 left · 장부 밖 번호는 판정 입력조차 안 만든다) · 집행 = main.ts(판정 뒤 장부·손댐을 다시 본다)
     expect(TICK_SRC.includes("if (!left.has(sid)) continue; // ⓐ 남의 페인은 여기서 이미 걸러진다")).toBe(true);
-    expect(src.includes("placeholders: placeholderSids,")).toBe(true);
-    expect(src.includes("if (!ws || !placeholderSids.has(sid) || touchedPlaceholders.has(sid) || !collectSids(ws.tree).includes(sid)) continue;")).toBe(true);
+    expect(src.includes("placeholders: onSocket(placeholderSids),")).toBe(true);
+    expect(src.split("touched: onSocket(touchedPlaceholders),").length - 1).toBe(2); // 최초 판정과 닫기 직전
+    expect(src.includes("if (!ws || paneKey(sid, ws.socket) !== key || !placeholderSids.has(key) || touchedPlaceholders.has(key) || !collectSids(ws.tree).includes(sid)) continue;")).toBe(true);
   });
   it("ⓑ pane 입력 단일 경로(sendRaw)가 손댐을 표시한다", () => {
-    expect(/const sendRaw = \(data: string\) => \{[\s\S]{0,300}?notePlaceholderTouched\(sid\)/.test(src)).toBe(true);
+    expect(/const sendRaw = \(data: string\) => \{[\s\S]{0,300}?notePlaceholderTouched\(sid, socket\)/.test(src)).toBe(true);
     // 표시 함수는 장부에 있는 번호만 손댐으로 올린다(남의 번호가 장부에 들어오지 않게).
-    expect(src.includes("if (placeholderSids.has(sid)) touchedPlaceholders.add(sid);")).toBe(true);
+    expect(src.includes("if (placeholderSids.has(key)) touchedPlaceholders.set(key, sid);")).toBe(true);
   });
   it("★판정은 placeholderclose 가 단독으로 쥔다 — 조건을 배선부에 두 벌로 쓰지 않는다", () => {
     // (cysr-1116-s2) 부르는 곳이 main.ts → views/judge/tick.ts decidePlaceholders 하나로 옮겼다(main.ts 는 결과 v.close 만 읽는다).
@@ -615,7 +616,7 @@ describe("빈 자리표 회수 — 배선", () => {
     expect(/toast\(/.test(slice)).toBe(false);
     expect(/osBanner\(/.test(slice)).toBe(false);
     // 그리고 한 번 판정한 번호는 장부에서 빠져 반복 시도가 없다.
-    expect(slice.includes("placeholderSids.delete(sid);")).toBe(true);
+    expect(slice.includes("placeholderSids.delete(key);")).toBe(true);
   });
 });
 

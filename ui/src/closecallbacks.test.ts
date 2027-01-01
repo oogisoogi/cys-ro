@@ -9,6 +9,9 @@ import {
 } from "./transfer";
 import { deptCloseAfterStop, deptLaunchName, resolveDeptLaunchName } from "./deptlabel";
 import { placeSeatSafe } from "./seatlayout";
+import { deadLiveSids, keepWorkspaceOnRestore } from "./wsreconcile";
+import { decidePlaceholders } from "./views/judge/tick";
+import { placeholderScreenLines } from "./placeholderclose";
 // ★1.1.11 편입: 우리 판 detachPane 은 replaceNode 대신 arrangeWs(remove) 로 배치를 짠다 — 실제 arrangeWs 본문 + 실제 배치 함수로 돌린다.
 import { autoArrange, arrangeWithoutRoles } from "./formation";
 // ★1.1.11 편입: 우리 판 actionClose 는 닫기 전 확인 판정(closeguard)을 지난다 — 실제 판정 모듈을 그대로 쓴다.
@@ -81,7 +84,7 @@ function deferred<T>() {
 const pane = (sid: number): Any => ({ type: "pane", sid });
 const tree = (...ids: number[]): Any => ids.reduce<Any>((a, sid) => a
   ? { type: "split", dir: "row", a, b: pane(sid) } : pane(sid), null);
-const ws = (id: number, socket: string, ids: number[], groupId?: number): Any =>
+const ws = (id: number, socket: string | undefined, ids: number[], groupId?: number): Any =>
   ({ id, socket, name: `workspace-${id}`, tree: tree(...ids), groupId });
 
 function harness(workspaces = [ws(1, SOURCE, [42])]) {
@@ -185,6 +188,8 @@ function harness(workspaces = [ws(1, SOURCE, [42])]) {
     "confirmDeleteGroup", "purgeDept",
     // (codex 3R #3·#4) 전출 중 작업공간 삭제 재검사 · 거두지 못한 새 좌석의 삭제 확정 뒤 재판정
     "wsGoneOrGoing", "dropSeatOfGoneWs", "whenWsDeleteSettled", "settleWsDelete", "noteDeptDaemonUp"];
+  // 같은 검체를 고치기 전 원문에도 돌린다. 보조 함수가 있으면 실제 본문을 함께 연다.
+  if (SRC.includes("function workspaceHasSeat(")) names.push("workspaceHasSeat");
   const prelude = ["paneKey", "closingPaneKeys", "closeConfirmOpen", "arrangeRolesBySocket",
     "transfersInFlight", "TRANSFER_ACK_WAIT_SECS",
     "wsDeleteWaiters", "deptDaemonStopped"].map(declaration).join("\n");
@@ -228,6 +233,132 @@ function expectRetained(h: ReturnType<typeof harness>, w: Any, sid: number, orig
   expect(original.el.removed).toBe(false);
   expect(h.api.collectSids(w.tree)).toContain(sid);
 }
+
+// 저장 → 기동 병합·충전 → 3초 고리의 회수 구간까지 같은 장부로 실행한다.
+async function restoreScene(tabs: Any[], lists: Record<string, number[] | null>, showWork = true) {
+  const h = harness(tabs);
+  const block = (start: string, stop: string) => {
+    const a = SRC.indexOf(start), b = SRC.indexOf(stop, a);
+    if (a < 0 || b <= a) throw new Error(`SETUP: ${start}`);
+    return SRC.slice(a, b);
+  };
+  const rows = (ids: number[]) => ids.map(surface_id => ({
+    surface_id, title: "", exited: false, role: surface_id === 1 ? "master" : null,
+  }));
+  let saved = "";
+  h.runtimes.clear();
+  h.script((cmd, args) => {
+    if (cmd !== "list_surfaces") return;
+    const ids = lists[args.socket ?? ""];
+    return ids === null ? new Error("offline") : { surfaces: rows(ids) };
+  });
+  Object.assign(h.scope, h.api, {
+    activeWs: 1, layoutLoaded: true, LAYOUT_KEY: "layout", groups: [], groupCounter: 1,
+    localStorage: { setItem: (_: string, value: string) => { saved = value; } },
+    paneKey: key, info: {}, startHaltedByReset: () => false, restoreDeadline: Infinity, T_LIST: 1, T_NEW: 1,
+    rememberRoles: () => {}, migrateCsoSeatWs: () => {}, displayBySocket: new Map([[SOURCE, "A"]]),
+    deadLiveSids, keepWorkspaceOnRestore, decidePlaceholders, placeholderScreenLines, tickRec: null,
+    workRuntimeWanted: () => showWork,
+    makePane: async (sid: number, _: string, socket: string) => h.addRuntime(sid, socket),
+    newSurface: async (_: unknown, socket: string) => { h.addRuntime(3, socket); return 3; },
+  });
+  const body = new Bun.Transpiler({ loader: "ts" }).transformSync(`
+    ${["normalizeWorkspaces", "normalizeGroups", "saveLayout", "tickWsModel", "deferSeatRuntime"].map(fnText).join("\n")}
+    ${block("// ── 빈 자리표 장부", "// ★유령 pane 수렴")}
+    async function restore() {
+      ${block("// 소켓별 live 집계", "if (!collectSids(current().tree).length)")}
+    }
+    async function sweep(sk, r) {
+      let layoutChanged = false;
+      ${block("// ── ③ 빈 자리표 회수", "const masterSids = new Set(")}
+    }
+  `);
+  const api = new Function("scope", `with (scope) { ${body}
+    return { saveLayout, normalizeWorkspaces, restore, sweep, notePlaceholderTouched }; }`)(h.scope);
+  api.saveLayout();
+  const layout = JSON.parse(saved);
+  h.scope.workspaces = api.normalizeWorkspaces(layout.workspaces);
+  h.scope.activeWs = layout.active;
+  await api.restore();
+  const sweep = (socket?: string) => api.sweep(socket, { surfaces: rows([1, 3]) });
+  return { ...h, tabs: h.scope.workspaces, sweep, touch: api.notePlaceholderTouched };
+}
+
+// 예전에는 B의 2도 A에 병합해 A 삭제가 두 셸을 모두 닫았다.
+test("cysr_1131_48_restore_then_delete", async () => {
+  const h = await restoreScene([ws(1, undefined, [1]), ws(2, undefined, [2])], { "": [1, 2] });
+  const [a, b] = h.tabs;
+  const before = h.api.collectSids(a.tree);
+  const rt = h.runtimes.get("#2");
+  await h.workspace(a).click();
+  expect(h.closeCalls().map(c => c.args.surfaceId)).toEqual([1]);
+  expect(before).toEqual([1]);
+  expect(h.tabs).toEqual([b]);
+  expectRetained(h, b, 2, rt);
+});
+
+// 화면 생성을 미뤄도 A에 붙어야 할 3과 함께 B의 2까지 붙었다.
+test("cysr_1131_48_deferred_orphan_offline", async () => {
+  const h = await restoreScene([ws(1, undefined, [1]), ws(2, undefined, [2]), ws(3, SOURCE, [3])],
+    { "": [1, 2, 3], [SOURCE]: null }, false);
+  expect(h.tabs.map((w: Any) => h.api.collectSids(w.tree))).toEqual([[1, 3], [2], [3]]);
+  expect([...h.scope.deferredRuntimes.keys()]).toEqual(["#1", "#2", "#3"]);
+  expect(h.closeCalls()).toEqual([]);
+});
+
+// 옛 중복 배치는 병합만 막아도 삭제 때 다른 탭의 2까지 닫혔다.
+for (const i of [0, 1]) test(`cysr_1131_48_shared_delete_${i}`, async () => {
+  const h = await restoreScene([ws(1, undefined, [1, 2]), ws(2, undefined, [2]), ws(3, SOURCE, [1])],
+    { "": [1, 2], [SOURCE]: [1] });
+  const other = h.tabs[1 - i], rt = h.runtimes.get("#2");
+  expect(h.tabs.slice(0, 2).map((w: Any) => h.api.collectSids(w.tree))).toEqual([[1, 2], [2]]);
+  await h.workspace(h.tabs[i]).click();
+  expect(h.closeCalls().map(c => c.args.surfaceId)).toEqual(i ? [] : [1]);
+  expect(h.tabs).toHaveLength(2);
+  expectRetained(h, other, 2, rt);
+});
+
+// 그룹 삭제도 각 탭의 목록만 보고 그룹 밖 탭과 겹친 2를 닫았다.
+test("cysr_1131_48_group_keeps_other_tab", async () => {
+  const outside = ws(3, undefined, [2]);
+  const h = harness([ws(1, undefined, [1, 2], 9), ws(2, undefined, [1], 9), outside]);
+  const rt = h.runtimes.get("#2");
+  await h.api.confirmDeleteGroup({ id: 9, name: "group" });
+  expect(h.closeCalls().map(c => c.args.surfaceId)).toEqual([1]);
+  expect(h.scope.workspaces).toEqual([outside]);
+  expectRetained(h, outside, 2, rt);
+});
+
+// 본부가 충전한 3 때문에 직접 연 부서 3도 화면이 짧으면 회수됐다.
+test("cysr_1131_48_manual_department_shell", async () => {
+  const h = await restoreScene([ws(1, undefined, [1]), ws(2, undefined, []), ws(3, SOURCE, [1, 3])],
+    { "": [1], [SOURCE]: [1, 3] });
+  expect(h.tabs[1].tree).toEqual(pane(3));
+  const rt = h.runtimes.get(key(3, SOURCE));
+  Object.assign(rt.term, { rows: 1, buffer: { active: { baseY: 0, getLine: () => ({ translateToString: () => "$ draft" }) } } });
+  await h.sweep();
+  await h.sweep(SOURCE);
+  expect(h.closeCalls()).toEqual([]);
+  expectRetained(h, h.tabs[2], 3, rt);
+});
+
+// 두 곳 다 충전한 3이면 한쪽의 입력이 다른 쪽의 정상 회수까지 막았다.
+test("cysr_1131_48_touch_is_local", async () => {
+  const h = await restoreScene([ws(1, undefined, []), ws(2, SOURCE, [])], { "": [], [SOURCE]: [] });
+  for (const w of h.tabs) {
+    expect(w.tree).toEqual(pane(3));
+    w.tree = tree(1, 3);
+  }
+  h.touch(3, SOURCE);
+  await h.sweep(); // 화면을 못 읽으면 보류
+  expect(h.closeCalls()).toEqual([]);
+  for (const rt of h.runtimes.values()) Object.assign(rt.term, { rows: 0, buffer: { active: {} } });
+  await h.sweep(SOURCE);
+  await h.sweep();
+  expect(h.closeCalls().map(c => c.args)).toEqual([{ socket: undefined, surfaceId: 3 }]);
+  expect(h.api.collectSids(h.tabs[1].tree)).toEqual([1, 3]);
+  h.noSetupFaults();
+});
 
 describe("S6 actual pane handlers", () => {
   for (const entry of ["header", "focused"] as const) {

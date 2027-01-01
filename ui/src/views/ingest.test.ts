@@ -56,7 +56,7 @@ describe("(codex 1R blocking) 자리표 닫기 직전 재판정", () => {
     expect(seg).toContain("placeholders: new Set([sid]),");
     expect(seg).toContain("lineCount: (_w, x) => placeholderScreenLines(panes.get(paneKey(x, ws.socket))?.term),");
     expect(seg).toContain("if (!fresh?.close) continue;");
-    expect(seg.indexOf("if (!fresh?.close) continue;")).toBeLessThan(seg.indexOf("placeholderSids.delete(sid);"));
+    expect(seg.indexOf("if (!fresh?.close) continue;")).toBeLessThan(seg.indexOf("placeholderSids.delete(key);"));
   });
 });
 

@@ -335,7 +335,7 @@ function harness() {
     displayNoByKey: new Map<string, unknown>(), exitedPaneKeys: new Set<string>(),
     noteSeatSize: nothing, forgetEndedSeatGroup: nothing, lastSeatRow: new Map<string, unknown>(), // (948 D5·D3) 크기 기억 대조 · 끝난 좌석 묶음 기록 — 이 검체의 축 밖
     surfaceWorking: () => false, titleColorRole: false, paneTitleText: (_sid: number, t: string): string => String(t), ruleTitleOf: () => null,
-    placeholderSids: new Set<number>(), touchedPlaceholders: new Set<number>(), shouldClosePlaceholder: () => false, placeholderScreenLines: () => null,
+    placeholderSids: new Map<string, number>(), touchedPlaceholders: new Map<string, number>(), shouldClosePlaceholder: () => false, placeholderScreenLines: () => null,
     hqMasterSids: null, renderWsTabs: nothing,
     lastSurfacesBySocket: new Map<string, unknown>(), refreshUsageAccounts: () => Promise.resolve(), refreshNamedReporters: () => Promise.resolve(), renderSidebarUsage: nothing,
       seatListBySock: new Map<string, unknown>(), seatGroups: {}, syncSeatGroupsFromList: () => ({ changed: false }), saveSeatGroups: nothing, refreshSeatRows: nothing, seatDot, approvalSeats: new Set<string>(), // (tabs-sidebar 2d) 옮긴 묶음 동기 = 무관(무동작)
@@ -616,8 +616,8 @@ describe("(cysr-1116-s2) 자리표 회수 — 앞 자리 closePane 을 기다리
     const closed: number[] = [];
     Object.assign(h.scope, {
       IS_WINDOWS: false,
-      placeholderSids: new Set([1, 2]),
-      touchedPlaceholders: new Set<number>(),
+      placeholderSids: new Map([["/a.sock#1", 1], ["/a.sock#2", 2]]),
+      touchedPlaceholders: new Map<string, number>(),
       placeholderScreenLines: (term?: { sid: number }) => (term ? lines.get(term.sid) ?? null : null),
       closePane: async (sid: number) => {
         closed.push(sid);
@@ -637,6 +637,6 @@ describe("(cysr-1116-s2) 자리표 회수 — 앞 자리 closePane 을 기다리
     const { h, closed } = scene(true);
     await h.tick();
     expect(closed).toEqual([1]);
-    expect([...(h.scope.placeholderSids as Set<number>)]).toEqual([2]);
+    expect([...(h.scope.placeholderSids as Map<string, number>)]).toEqual([["/a.sock#2", 2]]);
   });
 });

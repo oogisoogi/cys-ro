@@ -2170,7 +2170,7 @@ describe("★S4 B1 — 실제 3초 틱(refreshPaneTitles 실제 본문)으로: �
       displayNoByKey: new Map<string, unknown>(), exitedPaneKeys: new Set<string>(),
       lastSeatRow: new Map<string, unknown>(), noteSeatSize: () => {}, forgetEndedSeatGroup: () => {}, // (948·1R) 좌석 끝 기록·크기 대조 — 이 검체의 축 밖
       surfaceWorking: () => false, titleColorRole: false, roleDotColor: () => null, paneTitleText: (sid: number) => String(sid), ruleTitleOf: () => null,
-      placeholderSids: new Set<number>(), touchedPlaceholders: new Set<number>(), shouldClosePlaceholder: () => false, placeholderScreenLines: () => null,
+      placeholderSids: new Map<string, number>(), touchedPlaceholders: new Map<string, number>(), shouldClosePlaceholder: () => false, placeholderScreenLines: () => null,
       hqMasterSids: null, renderWsTabs: nothing, current: () => null,
       lastSurfacesBySocket: new Map<string, unknown>(), refreshUsageAccounts: () => Promise.resolve(), refreshNamedReporters: () => Promise.resolve(), renderSidebarUsage: nothing,
       seatListBySock: new Map<string, unknown>(), seatGroups: {}, syncSeatGroupsFromList: () => ({ changed: false }), saveSeatGroups: nothing, refreshSeatRows: nothing, seatDot, approvalSeats: new Set<string>(), // (tabs-sidebar 2d) 옮긴 묶음 동기 = 무관(무동작)

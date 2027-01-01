@@ -3803,6 +3803,12 @@ def _bd_big_delete(command, places, env, whole=None, depth=0):
         """자리를 견줄 한 꼴로 — 윈도우는 `/` 와 `\\` 가 섞여 와서, 만든 폴더와 옮겨 간 자리를 같은 꼴로 적어야 같은 폴더로 알아본다."""
         return _bd_native(os.path.normpath(p))
 
+    def there(p):
+        """정말 옮겨 갈 수 있는 자리인가 — 있거나 앞에서 만든 폴더. `x/y/..` 는 y 가 없으면 실패하므로 `..` 앞의 폴더도 하나씩 본다."""
+        bits = re.split(r"[/\\]" if os.name == "nt" else "/", p)
+        ways = [p] + ["/".join(bits[:i]) or "/" for i, b in enumerate(bits) if b == ".."]
+        return all(q is not None and (q in made or os.path.isdir(q)) for q in map(spot, ways))
+
     def move(args, run, home_too):
         """cd · pushd 뒤의 (자리, 성공) 들 — 있는 폴더(또는 앞에서 만든 폴더)면 성공만, 아니면 성공과 실패 둘 다."""
         to = [a for a in args if a == "-" or not a.startswith("-")]
@@ -3813,9 +3819,10 @@ def _bd_big_delete(command, places, env, whole=None, depth=0):
         for p, _ in run:
             for g in got or [None]:
                 new = full(g, p) if g and g != "-" and g[0] != "~" and not any(c in g for c in "*?[") else None
-                new = spot(new.translate(BD_UNLIT)) if new else None
+                raw = new.translate(BD_UNLIT) if new else None
+                new = spot(raw) if raw else None
                 out.append((new, True))
-                if new is None or not (new in made or os.path.isdir(new)):
+                if new is None or not there(raw):
                     out.append((p, False))
         return out
 

@@ -29,7 +29,12 @@ def load():
                 pass
     path = types.ModuleType("nt_path")
     path.__dict__.update({k: v for k, v in ntpath.__dict__.items() if not k.startswith("__")})
-    path.isdir = path.exists = lambda p: ntpath.normpath(p) in DIRS
+    def isdir(p):       # 진짜 파일 시스템처럼 가운데 폴더가 없으면 거짓
+        q = ntpath.normpath(p)
+        head = p.replace("/", "\\").split("\\..")[0]
+        return q in DIRS and ntpath.normpath(head) in DIRS
+
+    path.isdir = path.exists = isdir
     path.islink = lambda p: False
     path.realpath = lambda p, **_: ntpath.normpath(p)
     path.expanduser = lambda p: HOME + p[1:] if p[:1] == "~" else p
@@ -60,6 +65,10 @@ ROWS = [
     ("mkdir_up_slash", True, "mkdir -p ~/work/x; cd ~/work/x/../..; rm -rf *"),
     ("mkdir_up_back", True, "mkdir -p work/x; cd 'work\\x\\..\\..'; rm -rf *"),
     ("mkdir_failed", True, "mkdir work/x || rm -rf *"),
+    # 만든 폴더를 지나 `..` 로 돌아오는 옮기기는 가운데(y)가 없으면 실패해 집에 남는다(670 의 D-4)
+    ("mkdir_cd_up", True, "mkdir -p ./x; cd x/y/..; rm -rf *"),
+    ("mkdir_cd_up_back", True, "mkdir -p x; cd 'x\\y\\..'; rm -rf *"),
+    ("there_cd_up", True, "cd work/y/..; rm -rf *"),
     # 가운데에 `..` 가 든 만들기는 링크를 지나 딴 곳에 생길 수 있다 → 만든 것으로 치지 않는다(종전과 같음)
     ("mkdir_dots", True, "mkdir -p link/../x; cd x; rm -rf *"),
     ("mkdir_dots_back", True, "mkdir -p 'link\\..\\x'; cd x; rm -rf *"),

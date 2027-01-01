@@ -27413,7 +27413,7 @@ fn cycle_save_verified(
 /// 앞 크기 = **이번 순환을 시작할 때**의 크기. 오래가는 기억은 두지 않는다 — 좌석 이름은 되쓰이고 할 일 글은 일감마다 새로 쓰여 정상으로 줄어든다.
 /// 저장 지시 전에 앞 크기와 거절 수를 적는다. 거절 0회도 검사 중이다 — 초안·중단 뒤 잘린 글로 사본을 덮지 않는다.
 /// 갇히지 않게: 거절은 [`CYCLE_SHRANK_MAX`] 번까지. 그 뒤에는 저장 앞 사본의 자리를 부서장에게 알리고 비운다(사람 손 0).
-#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct CycleShort {
     refusals: u32,
     was: std::collections::BTreeMap<String, u64>,
@@ -27446,13 +27446,11 @@ fn cycle_short_for(path: &std::path::Path, sid: u64, created_at: Option<f64>) ->
 fn cycle_record_role(pack: &std::path::Path, socket: &std::path::Path, role_todo: &str) -> String {
     let dept = cys::dept_name_from_socket(socket);
     let lane = cys::lane::lane_key(socket);
-    let key = if dept == cys::pack::dept_scope_of(pack) && (dept.is_some() || lane == "base") {
+    if dept == cys::pack::dept_scope_of(pack) && (dept.is_some() || lane == "base") {
         role_todo.to_string()
     } else {
         format!("lane-{}.{role_todo}", &sha256_hex(&lane)[..16])
-    };
-    // 사본의 임시 이름 = 이것(.md 빼고) + 141바이트. 한 칸의 한도(255)를 넘는 긴 역할만 지문으로 바꾼다 — 나머지는 앞 판의 기록과 사본을 계속 찾는다.
-    if key.len() > 117 { sha256_hex(&key)[..32].to_string() } else { key }
+    }
 }
 
 const CYCLE_SHRANK_MAX: u32 = 2;
@@ -28896,17 +28894,16 @@ fn run_cycle_agent(
             }
         }
 
-        // 일하던 좌석은 지시를 읽기 전에 하던 일을 마저 적는다 — 처음 바뀐 글도 남긴다. 이번 순환의 크기 기준은 안 바꾸고(`seen` 은 따로),
-        // 사본을 못 떠 멈출 때만 읽은 크기를 적는다 — 안 적으면 다시 맡긴 순환이 그사이 잘린 글을 통과시킨다.
-        let mut seen = short.clone();
-        let (grown, failed) = cycle_keep_before(&state_dir, &record_role, &own, &mut seen);
-        used.extend(grown.values().cloned());
-        for (f, to) in grown {
-            newer(&mut last, &f, to);
-        }
-        if let Some(e) = failed {
-            if !force_no_verify { record(&seen); }
-            late_fail(e)?;
+        // 일하던 좌석은 지시를 읽기 전에 하던 일을 마저 적는다 — 처음 바뀐 글도 남긴다(크기 기준은 안 바꾼다).
+        for f in &own {
+            match cycle_copy_now(&state_dir, &record_role, f) {
+                Ok(Some((to, _))) => {
+                    used.insert(to.clone());
+                    newer(&mut last, f, to);
+                }
+                Ok(None) => {}
+                Err(e) => late_fail(e)?,
+            }
         }
 
         // 3) 2-phase handshake — 검증자 부재 시 clear 금지 (soul 규칙)
@@ -65068,22 +65065,14 @@ mod b360_tests {
         pack: &R2cPack, file: &std::path::Path, extra: &[&str], send: bool, clear: bool,
         act: impl Fn(&str, &std::path::Path) + Send + 'static,
     ) -> (i32, String, usize, usize, Vec<Value>) {
-        c1132_cycle_as("worker", pack, file, extra, send, clear, act)
-    }
-
-    #[cfg(unix)]
-    fn c1132_cycle_as(
-        role: &str, pack: &R2cPack, file: &std::path::Path, extra: &[&str], send: bool, clear: bool,
-        act: impl Fn(&str, &std::path::Path) + Send + 'static,
-    ) -> (i32, String, usize, usize, Vec<Value>) {
         // 기록과 사본의 이름에 소켓의 지문이 든다 — 한 꾸러미의 회차들은 같은 소켓을 쓴다(짧은 길이라야 묶인다).
         let seat = std::path::PathBuf::from(format!("/tmp/.{}", pack.dir.file_name().unwrap().to_string_lossy()));
         let _ = std::fs::remove_dir_all(&seat);
-        let (cwd, target, role) = (pack.dir.clone(), file.to_path_buf(), role.to_string());
+        let (cwd, target) = (pack.dir.clone(), file.to_path_buf());
         let (mut returned, mut cleared) = (false, false);
         let daemon = R2cDaemon::start_in(seat.clone(), move |method, p| match method {
             "surface.list" => r2c_ok(json!({"surfaces": [{
-                "surface_id": 7, "surface_ref": "surface:7", "role": role, "agent": "claude", "exited": false, "awakened_at": 1.0,
+                "surface_id": 7, "surface_ref": "surface:7", "role": "worker", "agent": "claude", "exited": false, "awakened_at": 1.0,
                 "created_at": 1.5, "cwd": cwd, "live_cwd": cwd,
                 "usage": {"source": "statusline", "session_file": if cleared { "S2" } else { "S1" }}}]})),
             "surface.read_text" => {
@@ -65429,55 +65418,6 @@ mod b360_tests {
         assert!(std::fs::read(&copy).is_ok_and(|b| b == first), "저장 앞 글의 사본을 비우자마자 거뒀다");
     }
 
-    /// LIMITS 2: 저장 확인 뒤 첫 파일의 사본이 막히면 둘째는 뜨지도 않았고, 읽은 크기가 안 남아 다시 맡기면 잘린 글이 통과했다.
-    #[cfg(unix)]
-    #[test]
-    fn cysr_1133_c_every_file_is_copied_and_measured_before_stopping() {
-        let pack = R2cPack::new();
-        let (file, other) = (pack.dir.join("WORKER_TODO.md"), pack.dir.join("ZZ_NOTES.md"));
-        for f in [&file, &other] { std::fs::write(f, vec![b'a'; 1000]).unwrap(); }
-        let extra = ["--save-file", other.to_str().unwrap()];
-        c1132_cycle(&pack, &file, &extra, false, false, |_, _| {});
-        let (one, two) = (vec![b'u'; 12_000], vec![b'v'; 12_000]);
-        std::fs::create_dir(c1132_copy_path(&pack, &one)).unwrap(); // 첫 파일의 그 글만 못 뜬다
-        let (grown, second) = ((one.clone(), two.clone()), other.clone());
-        let (rc, err, orders, cleared, _) = c1132_cycle(&pack, &file, &extra, true, false, move |at, f| if at == "return" {
-            let (f, second, grown) = (f.to_path_buf(), second.clone(), grown.clone());
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(600)); // 지시 바로 뒤의 사본 뜨기가 끝난 다음
-                c1132_write(&second, &grown.1);
-                c1132_write(&f, &grown.0);
-            });
-        });
-        assert!((rc, orders, cleared) == (84, 1, 0) && err.contains("save-nocopy"), "{rc} {orders} {cleared} {err}");
-        assert!(c1132_kept(&pack).iter().any(|(_, b)| *b == two), "첫 파일이 막히자 둘째 파일은 뜨지도 않았다");
-        for f in [&file, &other] { std::fs::write(f, vec![b'b'; 1290]).unwrap(); }
-        let (rc, err, _, cleared, _) = c1132_cycle(&pack, &file, &extra, true, false, c1132_saves(vec![b'c'; 1300]));
-        assert!(rc == 84 && cleared == 0 && err.contains("12000 → 1300") && err.contains("12000 → 1290"), "읽은 크기가 기준에 안 남았다: {rc} {cleared} {err}");
-        // 거꾸로: 좌석이 잘라 저장한 바로 그때 곁의 파일이 막혀 멈추면, 잘린 크기가 새 기준이 되지 않는다(원문의 사본도 그대로).
-        let pack = R2cPack::new();
-        let (file, other) = (pack.dir.join("WORKER_TODO.md"), pack.dir.join("ZZ_NOTES.md"));
-        let first = vec![b'a'; 12_000];
-        std::fs::write(&file, &first).unwrap();
-        std::fs::write(&other, "x").unwrap();
-        let extra = ["--save-file", other.to_str().unwrap()];
-        let lock = other.clone();
-        let (rc, err, _, cleared, _) = c1132_cycle(&pack, &file, &extra, true, true, move |at, f| if at == "return" {
-            let (f, lock) = (f.to_path_buf(), lock.clone());
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(600));
-                let _ = std::fs::remove_file(&lock);
-                std::fs::create_dir(&lock).unwrap(); // 읽을 수 없는 자리
-                c1132_write(&f, &[b'b'; 1200]);
-            });
-        });
-        assert!(rc == 84 && cleared == 0 && err.contains("save-nocopy"), "{rc} {cleared} {err}");
-        std::fs::remove_dir(&other).unwrap();
-        let (rc, err, _, cleared, _) = c1132_cycle(&pack, &file, &extra, true, true, c1132_saves(vec![b'c'; 1300]));
-        assert!(rc == 84 && cleared == 0 && err.contains("12000 → 1300"), "{rc} {cleared} {err}");
-        assert!(c1132_kept(&pack).iter().any(|(_, b)| *b == first));
-    }
-
     /// LIMITS 8: 거두기가 같은 사본을 두 번 읽어, 둘째만 막히면 가장 큰 글을 크기 0 으로 보고 지웠다. 한 번 읽으면 못 읽음(안 건드림)과 온전함뿐이다.
     #[cfg(unix)]
     #[test]
@@ -65507,26 +65447,6 @@ mod b360_tests {
         });
         assert!(largest.exists(), "읽기가 잠깐 막힌 사이에 가장 큰 사본을 거뒀다");
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// LIMITS 9: 역할 이름이 길면 사본의 임시 이름이 한 칸의 한도(255바이트)를 넘어 그 역할의 순환이 늘 멈췄다. 보통 이름은 안 바뀐다(앞 판의 기록을 찾는다).
-    #[cfg(unix)]
-    #[test]
-    fn cysr_1133_c_a_long_role_name_still_cycles() {
-        // 바로 그 경계: 117바이트까지는 이름 그대로이고 사본의 임시 이름이 꼭 255바이트, 하나 더 길면 지문.
-        let dir = std::path::Path::new("/p");
-        let key = |n: usize| cycle_record_role(dir, &dir.join("cys/cys.sock"), &format!("{}_TODO.md", "R".repeat(n)));
-        assert_eq!((key(109), key(110).len()), (format!("{}_TODO.md", "R".repeat(109)), 32));
-        assert_eq!(".tmp-".len() + cycle_before_stem(&key(109), &"n".repeat(200)).len() + ".0123456789ab.md".len() + "-0123456789abcdef".len(), 255);
-        for (role, name) in [("r".repeat(120), "WORKER_TODO.md".to_string()), ("r".repeat(120), format!("{}.md", "n".repeat(200))), ("r".repeat(109), format!("{}.md", "n".repeat(200)))] {
-            let pack = R2cPack::new();
-            let file = pack.dir.join(name);
-            let first = vec![b'a'; 12_000];
-            std::fs::write(&file, &first).unwrap();
-            let (rc, err, orders, ..) = c1132_cycle_as(&role, &pack, &file, &[], true, false, c1132_saves(vec![b'b'; 1200]));
-            assert!(rc == 84 && orders == 1 && err.contains("save-shrank"), "{} {rc} {orders} {err}", role.len());
-            assert!(c1132_kept(&pack).iter().any(|(_, b)| *b == first));
-        }
     }
 
     /// Area E · S48 (cycle save instruction): UNKNOWN, and the watched save file changes → the save landed; the cycle

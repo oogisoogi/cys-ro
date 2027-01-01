@@ -149,24 +149,45 @@ pub(crate) const UPDATE_TRASH_DIR: &str = ".cys-update-trash";
 #[cfg(any(windows, test))]
 pub(crate) const MAX_QUARANTINE_PER_BOOT: usize = 500;
 
-/// 업데이트 잔해 파일명 판정(순수 · 회귀 핀).
-///
-/// 종전 규칙은 `name.contains(".prev")` 였다 — `notes.preview.png` 같은 **사용자 파일**까지
-/// 삭제 대상으로 삼는 과대매칭이다. 청소가 실패하는 결함을 고치면서 **범위를 넓히는 대신
-/// 좁힌다**(오너 앵커 ④ — 살아있는 파일을 지우는 방향은 금지). 위 생성원 2종의 명명 규칙만
-/// 매칭한다: 마지막 `.prev` 뒤가 (숫자*) 또는 (숫자* + `.exe`) 인 경우.
+/// 설치기의 십진수에는 부호·앞자리 0이 없다. Get-Random 의 상한은 제외한다.
 #[cfg(any(windows, test))]
-pub(crate) fn is_update_leftover(name: &str) -> bool {
+fn slot_number(s: &str, limit: u32) -> bool {
+    (s == "0" || !s.starts_with('0'))
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && s.parse::<u32>().is_ok_and(|n| n < limit)
+}
+
+/// CYS_PLACE 체인은 루트 3종만. unlock-sweep 은 원래 이름에 .prev 가 있거나 3종이면 건너뛴다.
+/// 옛 판의 cys.exe.prev숫자 등은 루트에서만 기존 가드의 복구 재료로 인정한다.
+#[cfg(any(windows, test))]
+fn is_installer_leftover(name: &str, at_root: bool) -> bool {
     let lower = name.to_ascii_lowercase();
-    let Some(i) = lower.rfind(".prev") else {
+    let Some((orig, tail)) = lower.rsplit_once(".prev") else {
         return false;
     };
-    let tail = &lower[i + ".prev".len()..];
-    let digits_end = tail
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(tail.len());
-    let rest = &tail[digits_end..];
-    rest.is_empty() || rest == ".exe"
+    if GUARDED_BINS.contains(&orig) {
+        return at_root && is_family_leftover(&lower, orig, "exe");
+    }
+    let Some((stem, ext)) = orig.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && !orig.contains(".prev")
+        && matches!(ext, "exe" | "dll" | "pyd" | "node")
+        && (at_root || ext != "exe" || !GUARDED_BINS.contains(&stem))
+        && slot_number(tail, 99_999)
+}
+
+/// 격리함에는 옛 원래 이름과 격리 시각·순번이 한 번 더 붙은 이름이 함께 있을 수 있다.
+/// 이 두 번째 접미사는 설치 트리에서 삭제·승격 근거로 쓰지 않는다.
+#[cfg(any(windows, test))]
+pub(crate) fn is_update_leftover(name: &str) -> bool {
+    is_installer_leftover(name, true)
+        || name.rsplit_once(".prev").is_some_and(|(orig, stamp)| {
+            stamp.len() >= 4
+                && stamp.bytes().all(|b| b.is_ascii_digit())
+                && is_installer_leftover(orig, true)
+        })
 }
 
 /// 격리본의 파일명(순수 · 회귀 핀). **결과 자체가 다시 `is_update_leftover` 를 만족해야 한다** —
@@ -407,23 +428,25 @@ pub(crate) fn plan_leftover_action(
     }
 }
 
-/// `<bin>` 가족의 잔해인가(순수) — `is_update_leftover` 문법 위에 "누구의 것인가"를 얹는다.
+/// 루트의 복구 재료가 어느 실행 파일의 것인지 판정한다.
 /// 마지막 `.prev` 앞 줄기가 정확히 `<bin>` 또는 `<bin>.<ext>` 인 것만 가족이다:
 ///   체인 슬롯 `cys.prev.exe`·`cys.prev2.exe`(줄기 cys) · unlock-sweep `cys.exe.prev4213`
 ///   (줄기 cys.exe) · W4-B tick 슬롯 `cys.prev<틱>.exe`(줄기 cys). 정확 일치라 `cys` 가족이
 ///   `cys-app.prev.exe`·`cysd.prev.exe` 를 삼키는 접두 오염은 구조적으로 불가능하다.
 #[cfg(any(windows, test))]
 pub(crate) fn is_family_leftover(name: &str, bin: &str, ext: &str) -> bool {
-    if !is_update_leftover(name) {
-        return false;
-    }
     let lower = name.to_ascii_lowercase();
-    let Some(i) = lower.rfind(".prev") else {
+    let Some((stem, tail)) = lower.rsplit_once(".prev") else {
         return false;
     };
-    let stem = &lower[..i];
-    let bin_l = bin.to_ascii_lowercase();
-    stem == bin_l || stem == format!("{bin_l}.{}", ext.to_ascii_lowercase())
+    let suffix = format!(".{}", ext.to_ascii_lowercase());
+    if stem.eq_ignore_ascii_case(bin) {
+        return tail.strip_suffix(&suffix).is_some_and(|tick| {
+            tick.is_empty() || slot_number(tick, 1 << 31)
+        });
+    }
+    stem.strip_suffix(&suffix).is_some_and(|s| s.eq_ignore_ascii_case(bin))
+        && slot_number(tail, 99_999)
 }
 
 /// 가드 계수 — 로그(guard_log_lines)와 테스트 핀의 관측 지점. 동결의 계수·고지 소유자는 스윕이
@@ -435,7 +458,7 @@ pub(crate) struct GuardStats {
     pub promoted: Vec<(String, String)>,
     /// (정식 이름, 시도한 재료 이름) — 승격 rename 실패. 가족 전체 무접촉 동결. **항상 loud**.
     pub promote_failed: Vec<(String, String)>,
-    /// (정식 이름, 보존한 가족 파일 수) — 정식 부재 + 승격 가능 재료 전무. 무행동. **항상 loud**.
+    /// (정식 이름, 보존이 확인된 가족 파일 수) — 동작본 부재 + 승격 불가·판독 보류. **항상 loud**.
     pub held: Vec<(String, usize)>,
     /// 정식 존재(승격 성공 직후 포함) 하에 지운 `<bin>.new.<ext>` 수 — 문법 밖 명시 규칙의
     /// 삭제 경로. info(배치 중단 흔적 청소 — 조치 불요).
@@ -479,6 +502,15 @@ pub(crate) fn guard_canonical_binaries(
     probe: &mut dyn FnMut(&std::path::Path) -> CanonicalProbe,
     stats: &mut GuardStats,
 ) -> std::collections::HashSet<std::path::PathBuf> {
+    // 없는 파일과 읽지 못한 파일을 구별한다. 링크·판정 불능이면 가족 전체를 보존한다.
+    fn image_size(path: &std::path::Path) -> Result<Option<u64>, ()> {
+        match path.symlink_metadata() {
+            Ok(md) if md.is_file() && !is_update_link(&md) => Ok(Some(md.len())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            _ => Err(()),
+        }
+    }
+
     let mut hold = std::collections::HashSet::new();
     // 루트 잔해를 한 번만 훑어 두고 가족별로 나눈다(가족당 재스캔 금지 — 부트 경로다).
     // DirEntry::metadata 는 심볼릭링크를 따라가지 않으므로 링크는 is_file 에서 탈락한다
@@ -487,14 +519,14 @@ pub(crate) fn guard_canonical_binaries(
     if let Ok(entries) = std::fs::read_dir(dir) {
         for e in entries.flatten() {
             let Ok(md) = e.metadata() else { continue };
-            if !md.is_file() {
+            if !md.is_file() || is_update_link(&md) {
                 continue; // 디렉토리(격리함 포함)·링크는 가드의 관심 밖
             }
             let p = e.path();
             let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if !is_update_leftover(name) {
+            if !is_installer_leftover(name, true) {
                 continue;
             }
             let mtime = md
@@ -516,10 +548,25 @@ pub(crate) fn guard_canonical_binaries(
         let canonical = dir.join(&canonical_name);
         // 존재가 아니라 크기 — 절단 정식(truncate-write 중 사망)을 '존재'로 읽으면 SweepAll 이
         // 마지막 동작본을 지운다(R1 라운드1 수리 · MIN_PROMOTABLE_BYTES 주석).
-        let canonical_size = std::fs::metadata(&canonical)
-            .ok()
-            .filter(|m| m.is_file())
-            .map(|m| m.len());
+        let new_path = dir.join(&new_name);
+        let family: Vec<PrevCandidate> = root_leftovers
+            .iter()
+            .filter(|c| is_family_leftover(&c.name, bin, ext))
+            .cloned()
+            .collect();
+        let Ok(canonical_size) = image_size(&canonical) else {
+            freeze_family(&mut hold, dir, &family);
+            continue;
+        };
+        let Ok(new_size) = image_size(&new_path) else {
+            // 동작본 부재가 확인된 경우만 복구 보류를 알린다. 읽지 못한 신본은 세지 않는다.
+            if canonical_size.is_none_or(|s| s < MIN_PROMOTABLE_BYTES) {
+                let kept = family.len() + usize::from(canonical_size.is_some());
+                stats.held.push((canonical_name, kept));
+            }
+            freeze_family(&mut hold, dir, &family);
+            continue;
+        };
         // PE 구조 프로브는 크기 프로브 통과분에만 건다(비용·오탐 스코프 축소 — plan 주석).
         // 통과 못 한 정식의 값은 판정에서 소비되지 않으므로 Working 이 무해한 기본값이다.
         let canonical_probe = if canonical_size.is_some_and(|s| s >= MIN_PROMOTABLE_BYTES) {
@@ -527,16 +574,6 @@ pub(crate) fn guard_canonical_binaries(
         } else {
             CanonicalProbe::Working
         };
-        let new_path = dir.join(&new_name);
-        let new_size = std::fs::metadata(&new_path)
-            .ok()
-            .filter(|m| m.is_file())
-            .map(|m| m.len());
-        let family: Vec<PrevCandidate> = root_leftovers
-            .iter()
-            .filter(|c| is_family_leftover(&c.name, bin, ext))
-            .cloned()
-            .collect();
         match plan_leftover_action(canonical_size, canonical_probe, new_size, &family) {
             LeftoverPlan::NothingToDo => {}
             LeftoverPlan::SweepAll { delete_new } => {
@@ -750,7 +787,27 @@ fn open_for_stamp(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new().write(true).open(path)
 }
 
-/// 설치 트리를 재귀 순회하며 업데이트 잔해를 회수한다(삭제 → 실패 시 격리).
+/// DirEntry::metadata 또는 symlink_metadata 로 읽는다. 정션 등도 전부 건너뛴다.
+#[cfg(any(windows, test))]
+fn is_update_link(md: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    md.is_symlink()
+}
+
+#[cfg(any(windows, test))]
+fn plain_update_dir(dir: &std::path::Path) -> bool {
+    dir.symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !is_update_link(&m))
+}
+
+/// 설치 루트 직속과 runtime 하위에서만 잔해를 회수한다(삭제 → 실패 시 격리).
 ///
 /// `remove`·`relocate` 를 주입받는 이유는 Windows 전용 실패 분기(=매핑된 이미지 삭제 거부)를
 /// 다른 OS 의 단위 테스트에서 결정론으로 재현하기 위함이다(실기기 재현 불가 경로의 박제).
@@ -776,26 +833,29 @@ pub(crate) fn sweep_update_leftovers(
     relocate: &mut dyn FnMut(&std::path::Path, &std::path::Path) -> bool,
     stats: &mut SweepStats,
 ) {
-    if depth == 0 {
+    if depth == 0 || !plain_update_dir(dir) {
         return;
     }
+    let at_root = trash.parent() == Some(dir);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return; // 권한·경로 문제로 못 읽는 서브트리는 종전과 동일하게 통째 skip
     };
     for e in entries.flatten() {
         let p = e.path();
-        if p.is_dir() {
-            // 격리함 서브트리는 재귀조차 하지 않는다 — 재격리(무한 이동)·이중 삭제 시도 원천 차단.
-            if p == trash {
-                continue;
-            }
-            sweep_update_leftovers(&p, depth - 1, trash, stamp, hold, remove, relocate, stats);
+        let Ok(md) = e.metadata() else { continue };
+        if is_update_link(&md) {
             continue;
         }
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !is_update_leftover(name) {
+        if md.is_dir() {
+            if !at_root || name.eq_ignore_ascii_case("runtime") {
+                sweep_update_leftovers(&p, depth - 1, trash, stamp, hold, remove, relocate, stats);
+            }
+            continue;
+        }
+        if !md.is_file() || !is_installer_leftover(name, at_root) {
             continue;
         }
         if hold.contains(&p) {
@@ -927,7 +987,7 @@ pub(crate) fn bound_update_trash(
     //   남의 트리로 새어나간다(오너 앵커 ④ — 살아있는 파일 삭제 금지). symlink_metadata 는 링크를
     //   따라가지 않으므로 여기서 정확히 갈린다. 링크면 회수를 포기한다 —
     //   "못 지우고 남는 것"은 다음 부트가 재시도할 수 있지만, "잘못 지운 것"은 되돌릴 수 없다.
-    if !std::fs::symlink_metadata(trash).is_ok_and(|m| m.file_type().is_dir()) {
+    if !plain_update_dir(trash) {
         return;
     }
     let Ok(entries) = std::fs::read_dir(trash) else {
@@ -938,7 +998,7 @@ pub(crate) fn bound_update_trash(
     let mut items: Vec<(u64, u64, std::path::PathBuf)> = Vec::new();
     for e in entries.flatten() {
         let Ok(md) = e.metadata() else { continue };
-        if !md.is_file() {
+        if !md.is_file() || is_update_link(&md) {
             continue;
         }
         let p = e.path();
@@ -986,6 +1046,24 @@ pub(crate) fn bound_update_trash(
     }
 }
 
+/// NSIS 는 이름이 있기만 해도 수동 설치를 거절한다. 데몬은 만들지 않고 부재만 확인한다.
+#[cfg(windows)]
+fn installer_mutex_absent(name: &str) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND};
+    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+    use windows_sys::Win32::System::Threading::OpenMutexW;
+
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: NUL 종단 이름, 핸들 상속 없음. 접근 거절 등 부재 이외의 오류는 모두 보류한다.
+    let handle = unsafe { OpenMutexW(SYNCHRONIZE, 0, wide.as_ptr()) };
+    if handle.is_null() {
+        return unsafe { GetLastError() == ERROR_FILE_NOT_FOUND };
+    }
+    // SAFETY: 방금 연 핸들만 즉시 닫는다.
+    unsafe { CloseHandle(handle) };
+    false
+}
+
 /// 부트 1회의 잔해 유지보수 전체 — 스윕(설치 트리 → 격리함) → 유계(격리함 회수·상한) → 로그.
 ///
 /// ★`main()` 의 `#[cfg(windows)]` 블록에는 **이 함수 호출 한 줄만** 남긴다. 실동작 전량을
@@ -1000,12 +1078,17 @@ pub(crate) fn bound_update_trash(
 pub(crate) fn run_update_leftover_maintenance(
     dir: &std::path::Path,
     now_secs: u64,
+    installer_absent: bool,
 ) -> Vec<(LeftoverLog, String)> {
+    // 설치 중·판정 불능이면 복구와 격리함까지 전부 다음 기동으로 미룬다.
+    if !installer_absent || !plain_update_dir(dir) {
+        return Vec::new();
+    }
     let trash = dir.join(UPDATE_TRASH_DIR);
     let mut remove = |p: &std::path::Path| std::fs::remove_file(p).is_ok();
     let mut relocate = |src: &std::path::Path, dest: &std::path::Path| {
         dest.parent()
-            .is_some_and(|d| std::fs::create_dir_all(d).is_ok())
+            .is_some_and(|d| std::fs::create_dir_all(d).is_ok() && plain_update_dir(d))
             && std::fs::rename(src, dest).is_ok()
     };
     // ★W1 가드 — 스윕보다 **먼저**: 정식 부재 가족의 잔해는 쓰레기가 아니라 복구 재료다.
@@ -1031,7 +1114,9 @@ pub(crate) fn run_update_leftover_maintenance(
     let mut bound = TrashBoundStats::default();
     bound_update_trash(&trash, now_secs, &mut remove, &mut bound);
     // 격리함이 비었으면 흔적을 남기지 않는다(빈 디렉토리 제거 — 비어있지 않으면 실패=no-op).
-    let _ = std::fs::remove_dir(&trash);
+    if plain_update_dir(&trash) {
+        let _ = std::fs::remove_dir(&trash);
+    }
     // 가드 줄이 먼저다 — 복구·동결이 스윕보다 먼저 일어난 사건이고, 정식 부재는 가장 큰 소식이다.
     let mut lines = guard_log_lines(&guard);
     lines.extend(leftover_log_lines(&sweep, &bound, &trash));
@@ -1418,7 +1503,7 @@ async fn async_main() {
     // windows .prev sweep 은 위 싱글턴 게이트 **뒤**에서 수행 — 승자만 잔해를 정리한다(패자는 이미 즉사).
     // ★무중단 rename-swap 잔해 청소(nsis-hooks.nsh의 짝): 업데이트가 잠긴 파일을 죽이는 대신
     // <이름>.prev*(cysd/cys 고정 체인 + unlock-sweep의 <이름>.prev<rand> — msys-2.0.dll 등 세션이
-    // 로드한 runtime 이미지)로 밀어두므로, 새 cysd 기동 시 설치 트리를 재귀 순회하며 잔해를
+    // 로드한 runtime 이미지)로 밀어두므로, 새 cysd 기동 시 루트 직속과 runtime 아래의 잔해를
     // 회수한다. 삭제가 실패하는 경우(=아직 살아있는 홀더가 이미지로 매핑 중)의 처리는
     // sweep_update_leftovers 주석 참조 — **격리(rename)로 완결**한다. 깊이 상한 12.
     #[cfg(windows)]
@@ -1428,7 +1513,9 @@ async fn async_main() {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            for (_, line) in run_update_leftover_maintenance(dir, now) {
+            // 기동 때 한 번만 확인하므로 직후 시작한 설치와의 짧은 겹침은 앞 판처럼 남는다.
+            let absent = installer_mutex_absent(cys::update::win_install::MUTEX_NAME);
+            for (_, line) in run_update_leftover_maintenance(dir, now, absent) {
                 eprintln!("{line}");
             }
         }
@@ -8024,13 +8111,18 @@ mod update_leftover_sweep_tests {
     use super::{
         bound_update_trash, guard_canonical_binaries, guard_log_lines, is_family_leftover,
         is_update_leftover, leftover_log_lines, pe_extent_verdict, plan_leftover_action,
-        quarantine_file_name, run_update_leftover_maintenance, sweep_update_leftovers,
+        quarantine_file_name, sweep_update_leftovers,
         CanonicalProbe, GuardStats, LeftoverLog, LeftoverPlan, PrevCandidate, SweepStats,
         TrashBoundStats, MIN_PROMOTABLE_BYTES, TRASH_MAX_AGE_SECS, TRASH_MAX_BYTES,
         TRASH_MAX_ENTRIES, TRASH_MAX_RECLAIM_PER_BOOT, UPDATE_TRASH_DIR,
     };
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
+
+    // 시험은 임시 트리 전용이다. 실제 설치기의 전역 잠금과 만나지 않는다.
+    fn run_update_leftover_maintenance(dir: &Path, now: u64) -> Vec<(LeftoverLog, String)> {
+        super::run_update_leftover_maintenance(dir, now, true)
+    }
 
     fn workdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
@@ -8083,6 +8175,191 @@ mod update_leftover_sweep_tests {
         std::fs::write(p, vec![fill; size as usize]).unwrap();
     }
 
+    fn write_pe(path: &Path, file_size: u64, claimed_raw_size: u32) {
+        let mut v = vec![0u8; file_size as usize];
+        v[0] = b'M';
+        v[1] = b'Z';
+        let pe = 0x80usize;
+        v[0x3c..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
+        v[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        v[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes());
+        v[pe + 20..pe + 22].copy_from_slice(&240u16.to_le_bytes());
+        let ent = pe + 24 + 240;
+        v[ent + 16..ent + 20].copy_from_slice(&claimed_raw_size.to_le_bytes());
+        v[ent + 20..ent + 24].copy_from_slice(&0x400u32.to_le_bytes());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, v).unwrap();
+    }
+
+    /// 종전 스윕은 사용자 백업까지 지우고 가드는 cys.prev 를 실행 파일로 승격했다.
+    #[test]
+    fn cysr_1131_74_preserves_backups_and_removes_only_installer_files() {
+        let root = workdir("74-scope");
+        let keep = [
+            "자료/설정.json.prev",
+            "자료/bash.exe.prev42",
+            "설정.json.prev7",
+            "runtime/문서.prev",
+            "runtime/cys.prev.exe",
+            "runtime/cys.exe.prev42",
+            "runtime/tool.exe.prev",
+            "runtime/a.prev.dll.prev7",
+            "other.prev2.exe",
+            "cys.exe.prev2.exe",
+            "cys.prev",
+            ".cys-update-trash/설정.json.prev",
+        ];
+        let gone = [
+            "runtime/git/usr/bin/bash.exe.prev42",
+            "runtime/python/mod.PYD.PREV0",
+            "runtime/x.node.prev99998",
+            "cysr.exe.prev1",
+            "root.DLL.prev23",
+        ];
+        let bytes = vec![b'B'; MIN_PROMOTABLE_BYTES as usize];
+        for name in keep {
+            touch_sized(&root.join(name), MIN_PROMOTABLE_BYTES, b'B');
+        }
+        for name in gone {
+            touch(&root.join(name));
+        }
+        let _ = run_update_leftover_maintenance(&root, T0);
+        for name in keep {
+            assert_eq!(std::fs::read(root.join(name)).unwrap(), bytes, "{name}");
+        }
+        assert!(!root.join("cys.exe").exists());
+        for name in gone {
+            assert!(!root.join(name).exists(), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 종전 is_dir 은 runtime 안의 연결을 따라가 다른 폴더의 이미지까지 지웠다.
+    #[cfg(unix)]
+    #[test]
+    fn cysr_1131_74_skips_linked_directories_and_files() {
+        use std::os::unix::fs::symlink;
+        let root = workdir("74-links");
+        let outside = workdir("74-outside");
+        let victim = outside.join("a.dll.prev1");
+        touch(&victim);
+        let runtime = root.join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        symlink(&outside, runtime.join("bin")).unwrap();
+        symlink(&victim, runtime.join("b.dll.prev2")).unwrap();
+        symlink(&outside, root.join(UPDATE_TRASH_DIR)).unwrap();
+        // 기존 가드는 링크 너머의 크기를 읽고 링크 자체를 정식으로 승격했다.
+        let staged = root.join("cys.new.exe");
+        let target = outside.join("image");
+        touch_sized(&target, MIN_PROMOTABLE_BYTES, b'N');
+        symlink(&target, &staged).unwrap();
+        touch_sized(&root.join("cys.prev.exe"), MIN_PROMOTABLE_BYTES, b'P');
+        // 신본 판독 실패로 복구를 미룰 때 동결만 하고 경고를 빠뜨렸다.
+        let lines = run_update_leftover_maintenance(&root, T0);
+        assert_eq!(
+            lines.iter().filter(|(l, s)| *l == LeftoverLog::Loud && s.contains("cys.exe")).count(),
+            1
+        );
+        assert_eq!(std::fs::read(victim).unwrap(), b"x");
+        assert!(runtime.join("b.dll.prev2").is_symlink());
+        assert!(root.join(UPDATE_TRASH_DIR).is_symlink());
+        assert!(staged.is_symlink() && root.join("cys.prev.exe").exists());
+        assert!(!root.join("cys.exe").exists());
+        std::fs::remove_file(staged).unwrap();
+        let _ = run_update_leftover_maintenance(&root, T0 + 1);
+        assert_eq!(std::fs::read(root.join("cys.exe")).unwrap()[0], b'P');
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    /// 신본을 읽지 못하면 절단 정식의 복구 보류까지 조용히 지나갔다.
+    #[test]
+    fn cysr_1131_74_unreadable_stage_warns_only_for_broken_canonical() {
+        let root = workdir("74-unreadable");
+        touch(&root.join("cys.exe"));
+        touch_sized(&root.join("cys.prev.exe"), MIN_PROMOTABLE_BYTES, b'P');
+        write_pe(&root.join("cysd.exe"), MIN_PROMOTABLE_BYTES, 0x8000);
+        for name in ["cys.new.exe", "cysd.new.exe"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+        let lines = run_update_leftover_maintenance(&root, T0);
+        let loud: Vec<_> = lines.iter().filter(|(l, _)| *l == LeftoverLog::Loud).collect();
+        assert_eq!(loud.len(), 1);
+        assert!(loud[0].1.contains("cys.exe"));
+        assert_eq!(std::fs::read(root.join("cys.exe")).unwrap(), b"x");
+        assert!(root.join("cys.prev.exe").exists());
+        std::fs::remove_dir(root.join("cys.new.exe")).unwrap();
+        let _ = run_update_leftover_maintenance(&root, T0 + 1);
+        assert_eq!(std::fs::read(root.join("cys.exe")).unwrap()[0], b'P');
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 종전에는 설치 중이거나 잠금을 확인하지 못해도 비교 중인 .new 와 복구 재료를 건드렸다.
+    #[test]
+    fn cysr_1131_74_busy_or_unknown_skips_every_pass_until_next_boot() {
+        let root = workdir("74-busy");
+        let canonical = root.join("cys.exe");
+        let staged = root.join("cys.new.exe");
+        let prev = root.join("cysd.prev.exe");
+        let image = root.join("runtime/a.dll.prev2");
+        let trash = root.join(UPDATE_TRASH_DIR).join("a.dll.prev1.prev1756200000000");
+        write_pe(&canonical, MIN_PROMOTABLE_BYTES, 0x8000);
+        let bytes = std::fs::read(&canonical).unwrap();
+        std::fs::write(&staged, &bytes).unwrap();
+        touch_sized(&prev, MIN_PROMOTABLE_BYTES, b'P');
+        touch(&image);
+        touch(&trash);
+        let installer = std::sync::Mutex::new(());
+        let busy = installer.lock().unwrap();
+        let absent = installer.try_lock().is_ok();
+        let lines = super::run_update_leftover_maintenance(&root, T0, absent);
+        assert!(lines.is_empty());
+        drop(busy);
+        assert!(super::run_update_leftover_maintenance(&root, T0, false).is_empty());
+        assert_eq!(std::fs::read(&canonical).unwrap(), bytes);
+        assert_eq!(std::fs::read(&staged).unwrap(), bytes);
+        assert!(prev.exists() && image.exists() && trash.exists());
+        assert!(!root.join("cysd.exe").exists());
+
+        let absent = installer.try_lock().is_ok();
+        let _ = super::run_update_leftover_maintenance(&root, T0 + 1, absent);
+        assert_eq!(std::fs::read(canonical).unwrap(), bytes);
+        assert!(root.join("cysd.exe").exists());
+        assert!(!staged.exists() && !prev.exists() && !image.exists() && !trash.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// NSIS 는 소유권 없이 핸들만 쥔다. 종전에는 이 이름이 있어도 청소를 막지 않았다.
+    #[cfg(windows)]
+    #[test]
+    fn cysr_1131_74_unowned_installer_handle_blocks_cleanup() {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW};
+
+        let name = format!("Local\\cysr_1131_74_{}", std::process::id());
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        // 데몬이 이름을 먼저 만들면 뒤따른 수동 설치기가 중복으로 거절된다.
+        assert!(super::installer_mutex_absent(&name));
+        // SAFETY: 시험 전용 이름, NUL 종단. NSIS 와 같은 initial_owner = 0.
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+        let status = unsafe { GetLastError() };
+        assert!(!handle.is_null());
+        let installer = unsafe { OwnedHandle::from_raw_handle(handle) };
+        assert_ne!(status, ERROR_ALREADY_EXISTS);
+        assert!(!super::installer_mutex_absent(&name));
+        drop(installer);
+        assert!(super::installer_mutex_absent(&name));
+
+        // 같은 이름의 다른 객체는 열기 오류다. 부재로 오인하지 않고 다음 기동에 다시 본다.
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide.as_ptr()) };
+        assert!(!event.is_null());
+        let event = unsafe { OwnedHandle::from_raw_handle(event) };
+        assert!(!super::installer_mutex_absent(&name));
+        drop(event);
+        assert!(super::installer_mutex_absent(&name));
+    }
+
     /// ① 판정 규칙 — 설치기가 만드는 두 형식만 잔해다. 사용자 파일(`*.preview.*`)은 **불가침**.
     #[test]
     fn leftover_rule_matches_installer_forms_only() {
@@ -8094,8 +8371,7 @@ mod update_leftover_sweep_tests {
         for n in [
             "msys-2.0.dll.prev4213",
             "bash.exe.prev0",
-            "python313.dll.prev99999",
-            "vcruntime140.dll.prev",
+            "python313.dll.prev99998",
         ] {
             assert!(is_update_leftover(n), "unlock-sweep 잔해를 놓쳤다: {n}");
         }
@@ -8103,6 +8379,11 @@ mod update_leftover_sweep_tests {
         for n in [
             "notes.preview.png",
             "release.previous.json",
+            "python313.dll.prev99999",
+            "vcruntime140.dll.prev",
+            "tool.exe.prev+1",
+            "tool.exe.prev01",
+            "cys.prev2147483648.exe",
             "prev.exe",
             "cysd.prev.exe.bak",
             "cys.prevX.exe", // .prev 뒤가 숫자가 아니다 — 잔해 아님(W1-5 과매칭 회귀 핀)
@@ -8237,12 +8518,12 @@ mod update_leftover_sweep_tests {
     #[test]
     fn sweep_respects_depth_cap() {
         let root = workdir("depth");
-        touch(&root.join("a/b/deep.prev1"));
+        touch(&root.join("runtime/b/deep.dll.prev1"));
 
         let mut stats = SweepStats::default();
         sweep_update_leftovers(
             &root,
-            2, // root(1) → a(2) 까지만 — b 는 못 본다
+            2, // root(1) → runtime(2) 까지만 — b 는 못 본다
             &root.join(UPDATE_TRASH_DIR),
             1,
             &no_hold(),
@@ -8251,7 +8532,7 @@ mod update_leftover_sweep_tests {
             &mut stats,
         );
         assert_eq!(stats, SweepStats::default(), "깊이 상한을 넘어 순회했다");
-        assert!(root.join("a/b/deep.prev1").exists());
+        assert!(root.join("runtime/b/deep.dll.prev1").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -9020,21 +9301,6 @@ mod update_leftover_sweep_tests {
     #[test]
     fn guard_holds_size_passing_torn_canonical_instead_of_sweeping_prevs() {
         // 합성 PE 파일(실 프로브 probe_pe_extents 가 읽는다): 프리픽스는 G⑭ 와 동일 문법.
-        fn write_pe(path: &Path, file_size: u64, claimed_raw_size: u32) {
-            let mut v = vec![0u8; file_size as usize];
-            v[0] = b'M';
-            v[1] = b'Z';
-            let pe = 0x80usize;
-            v[0x3c..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
-            v[pe..pe + 4].copy_from_slice(b"PE\0\0");
-            v[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes());
-            v[pe + 20..pe + 22].copy_from_slice(&240u16.to_le_bytes());
-            let ent = pe + 24 + 240;
-            v[ent + 16..ent + 20].copy_from_slice(&claimed_raw_size.to_le_bytes());
-            v[ent + 20..ent + 24].copy_from_slice(&0x400u32.to_le_bytes());
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, v).unwrap();
-        }
         let root = workdir("guard-torn-size-passing");
         // 절단 정식: 64KiB 실측인데 헤더는 20MB 원시 데이터를 주장(전원차단 tear 재현).
         write_pe(&root.join("cys.exe"), MIN_PROMOTABLE_BYTES, 20 * 1024 * 1024);
@@ -9079,11 +9345,13 @@ mod update_leftover_sweep_tests {
             "cys.prev1756.exe",  // W4-B tick 슬롯 형식
             "cys.exe.prev4213",  // unlock-sweep 형식
             "CYS.PREV.EXE",      // Windows 대소문자 무구분
-            "cys.prev",
+            "cys.prev2147483647.exe",
         ] {
             assert!(is_family_leftover(n, "cys", "exe"), "가족을 놓쳤다: {n}");
         }
         for n in [
+            "cys.prev",
+            "cys.prev7",
             "cysd.prev.exe",         // 이웃 바이너리의 잔해 — 접두 오염 금지
             "cys-app.prev.exe",
             "msys-2.0.dll.prev4213", // runtime 이미지 — 가드 범위 밖

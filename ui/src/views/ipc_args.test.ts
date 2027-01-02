@@ -401,7 +401,8 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
     //   · ★1.1.34(TICKET=cysr1134-mission-build-0103 ㉠ · 의식적 재핀) state.rs 는 자기 승인 가드가 승인 낱말 셋을 모두 보는 한 줄과 설명 글, handlers.rs 는 그 시험뿐이다. 입력 갈래와 PTY 쓰기는 그대로다.
     //   · ★1.1.34(TICKET=cysr1134-mission-build-0103 ㉡ · 의식적 재핀) handlers.rs 는 feed.reply 가 임무 지정(mission-set)의 승인을 좌석 밖의 사람 표식에서만 받는 세 줄과 거절 글 · 그 시험뿐이다. state.rs 는 그대로다.
     //   · ★1.1.34(TICKET=cysr1134-mission-build-0103 ㉢ · 의식적 재핀) handlers.rs 는 자기 승인 차단을 건너뛰는 사람 표식을 좌석 밖의 것으로 좁힌 한 줄과 거절 글 · 그 시험뿐이다. state.rs 는 그대로다.
-    "src/bin/cysd/handlers.rs": "7b563df227e075d136dc2fc5331b7ded87fd9dd3533fcf5e200b19c07a0a8323",
+    //   · ★1.1.34(TICKET=cysr1134-mission-build-0103 ㉣ · 의식적 재핀) handlers.rs 는 임무 지정을 올린 좌석이 받는 거절 글과 시험뿐이다. state.rs 는 그대로다.
+    "src/bin/cysd/handlers.rs": "702d22a0819096fc7e9d514d380c086f2069acb1958a93dcee8ade58c3aecd65",
     "src/bin/cysd/state.rs": "01019634e1bfda29f7b1364a63cd9beca6cae7967dd3620db2be00aa68a5e3d9",
   };
   it("카드의 답을 못 넣은 까닭 — 화면이 가르는 데 쓰는 글이 데몬의 거절 글에 그대로 있다(TICKET=cysr1129-join-1230)", () => {

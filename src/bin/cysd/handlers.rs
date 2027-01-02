@@ -12196,9 +12196,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 return Reply::Single(err_response(
                     &id,
                     "self_approval_denied",
-                    "요청을 올린 좌석 자신과 좌석 밖의 프로세스는 승인(allow·yes·approve)할 수 없다(§3.2 fail-closed · 올린 좌석은 `--operator` 를 달아도 같다) — \
+                    if mission_set { MISSION_SET_REPLY_DENIED } else { "요청을 올린 좌석 자신과 좌석 밖의 프로세스는 승인(allow·yes·approve)할 수 없다(§3.2 fail-closed · 올린 좌석은 `--operator` 를 달아도 같다) — \
                      되는 길: ①사용자가 앱의 승인 칸에서 누른다 ②다른 좌석(마스터 등)이 그 좌석에서 cys feed reply ③좌석 밖 터미널이면 --operator. \
-                     거부(deny)는 누구나 할 수 있다",
+                     거부(deny)는 누구나 할 수 있다" },
                 ));
             }
             // 1.1.34 — 임무 지정(`javis_mission.py set`)은 「사람의 승인」 이라 말한다: 좌석 밖의 사람 표식(앱)만 승인할 수 있다. 마스터 · CSO 좌석의
@@ -37339,35 +37339,45 @@ mod tests {
             params["operator_token"] = json!(t);
         }
         let r = d12_rpc(daemon, caller, "feed.reply", params);
-        (r["error"]["code"].as_str().map(str::to_string), rx.try_recv().ok(), daemon.feed_item_pending(&rid))
+        let code = r["error"]["code"].as_str().map(str::to_string);
+        let (got, pending) = (rx.try_recv(), daemon.feed_item_pending(&rid));
+        if code.is_some() {
+            // 거절은 기다리는 쪽을 끊지 않는다: 아직 답이 없을 뿐이고(Empty), 이어서 온 사람의 답이 그 수신기에 닿는다.
+            assert_eq!(got, Err(tokio::sync::oneshot::error::TryRecvError::Empty), "거절이 기다리는 쪽을 끊었다: {r}");
+            let ok = d12_rpc(daemon, 4242, "feed.reply", json!({"request_id": rid, "decision": "allow", "operator_token": daemon.operator_token}));
+            assert_eq!((&ok["ok"], rx.try_recv().as_deref()), (&json!(true), Ok("allow")), "거절 뒤의 바른 답이 안 닿았다: {ok}");
+        }
+        if kind == "mission-set" && code.is_some() {
+            let said = r["error"]["message"].as_str().unwrap_or("");
+            assert!(said.contains("앱의 승인 칸") && !said.contains("다른 좌석"), "임무 지정에 안 되는 길을 안내했다: {said}");
+        }
+        (code, got.ok(), pending)
     }
 
     /// 1.1.34 ㉠ — 기다리는 쪽(`feed push --wait` · 순환 영수증)이 승인으로 읽는 낱말은 셋인데 자기 승인 가드는 `allow` 하나만 알아,
     /// 요청한 좌석이 `yes` · `approve` 로 제 요청을 풀 수 있었다. 종류와 상관없이 셋 다 막고, 거부와 다른 좌석의 정상 결재는 그대로다.
     #[test]
     fn cysr_1134_self_approval_covers_every_approving_word() {
-        let dir = std::env::temp_dir().join(format!("cys-1134a-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let daemon = Daemon::new(dir.join("cysd.sock"));
-        seed_caller(&daemon, 900_061, 61); // 요청한 좌석
-        seed_caller(&daemon, 900_062, 62); // 다른 좌석(워커의 요청을 결재하는 마스터 자리)
-        let denied = (Some("self_approval_denied".to_string()), None, true);
-        let mut wrong = Vec::new();
-        for kind in ["permission", "mission-set"] {
-            for caller in [900_061u32, 4242] { // 자기 자신 · 좌석 밖
-                for word in ["allow", "yes", "approve"] {
-                    let got = approval_1134(&daemon, kind, caller, word, None);
-                    if got != denied {
-                        wrong.push(format!("{kind} · {caller} · {word} → {got:?}"));
+        crate::governance::queue_45_tests::fixture(|daemon, _| {
+            seed_caller(daemon, 900_061, 61); // 요청한 좌석
+            seed_caller(daemon, 900_062, 62); // 다른 좌석(워커의 요청을 결재하는 마스터 자리)
+            let denied = (Some("self_approval_denied".to_string()), None, true);
+            let mut wrong = Vec::new();
+            for kind in ["permission", "mission-set"] {
+                for caller in [900_061u32, 4242] { // 자기 자신 · 좌석 밖
+                    for word in ["allow", "yes", "approve"] {
+                        let got = approval_1134(daemon, kind, caller, word, None);
+                        if got != denied {
+                            wrong.push(format!("{kind} · {caller} · {word} → {got:?}"));
+                        }
                     }
                 }
             }
-        }
-        assert!(wrong.is_empty(), "제 요청을 스스로 승인했다:\n{}", wrong.join("\n"));
-        for (caller, word) in [(900_062u32, "allow"), (900_062, "yes"), (900_061, "deny"), (900_061, "dismissed"), (4242, "deny")] {
-            assert_eq!(approval_1134(&daemon, "permission", caller, word, None), (None, Some(word.to_string()), false), "{caller} · {word}");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
+            assert!(wrong.is_empty(), "제 요청을 스스로 승인했다:\n{}", wrong.join("\n"));
+            for (caller, word) in [(900_062u32, "allow"), (900_062, "yes"), (900_061, "deny"), (900_061, "dismissed"), (4242, "deny")] {
+                assert_eq!(approval_1134(daemon, "permission", caller, word, None), (None, Some(word.to_string()), false), "{caller} · {word}");
+            }
+        });
     }
 
     /// 1.1.34 ㉡ — 임무 지정(`mission-set`)은 「사람의 승인」 이라 말하므로 좌석 밖의 사람 표식만 승인할 수 있다. 다른 AI 좌석(마스터 · CSO 가

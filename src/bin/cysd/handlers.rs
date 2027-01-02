@@ -12170,7 +12170,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             //   자신의 allow 지만 토큰이 곧 **오너 승인 발화의 증거**다(HITL 이 이미 일어났다 · operator
             //   token 면제와 같은 성격). 면제 범위는 team_item ∧ decision=="allow" ∧ 데몬 검증 통과뿐이다
             //   (token_ok 는 그 셋이 참일 때만 참이 된다 — 위 계산).
-            if !operator_ok
+            // 1.1.34 ㉢: 사람 표식이 이 차단을 건너뛰게 하는 것은 좌석 밖(앱)에서만이다 — 마스터 · CSO 좌석의 `--operator` 는 다른 좌석의 요청과
+            //   권한 창에 답하는 깃발이지 제 요청을 승인하는 깃발이 아니다.
+            if !(operator_ok && caller_sid.is_none())
                 && !token_ok
                 && crate::state::is_self_approval(
                     pub_pid,
@@ -12194,9 +12196,9 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                 return Reply::Single(err_response(
                     &id,
                     "self_approval_denied",
-                    "요청 발행자·미귀속 외부 프로세스는 allow할 수 없다(§3.2 fail-closed) — \
-                     합법 경로: ①pane 안에서 cys feed reply ②GUI 오퍼레이터 승인(operator token) \
-                     ③정책 파일(deny_self_approve OFF)로 게이트 해제",
+                    "요청을 올린 좌석 자신과 좌석 밖의 프로세스는 승인(allow·yes·approve)할 수 없다(§3.2 fail-closed · 올린 좌석은 `--operator` 를 달아도 같다) — \
+                     되는 길: ①사용자가 앱의 승인 칸에서 누른다 ②다른 좌석(마스터 등)이 그 좌석에서 cys feed reply ③좌석 밖 터미널이면 --operator. \
+                     거부(deny)는 누구나 할 수 있다",
                 ));
             }
             // 1.1.34 — 임무 지정(`javis_mission.py set`)은 「사람의 승인」 이라 말한다: 좌석 밖의 사람 표식(앱)만 승인할 수 있다. 마스터 · CSO 좌석의
@@ -37325,9 +37327,13 @@ mod tests {
     /// 승인 시험의 공용 몸통 — 좌석 61 이 `kind` 요청을 **기다리며**(wait) 올리고 `caller` 가 `decision` 으로 답한다.
     /// (거절 코드 · 기다리는 쪽이 받은 답 · 아직 대기 중인가).
     fn approval_1134(daemon: &Arc<Daemon>, kind: &str, caller: u32, decision: &str, token: Option<&str>) -> (Option<String>, Option<String>, bool) {
+        approval_from_1134(daemon, Some(900_061), kind, caller, decision, token)
+    }
+
+    fn approval_from_1134(daemon: &Arc<Daemon>, publisher: Option<u32>, kind: &str, caller: u32, decision: &str, token: Option<&str>) -> (Option<String>, Option<String>, bool) {
         let rid = format!("a1134-{}", FEED_REQ_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let req = Request { id: json!(1), method: "feed.push".into(), params: json!({"kind": kind, "title": "t", "body": "b", "request_id": rid, "wait": true}) };
-        let Reply::FeedWait { mut rx, .. } = dispatch(daemon, req, Some(900_061)) else { panic!("대기 응답") };
+        let Reply::FeedWait { mut rx, .. } = dispatch(daemon, req, publisher) else { panic!("대기 응답") };
         let mut params = json!({"request_id": rid, "decision": decision});
         if let Some(t) = token {
             params["operator_token"] = json!(t);
@@ -37407,6 +37413,61 @@ mod tests {
             let _ = root;
             assert!(wrong.is_empty(), "사람이 아닌 쪽의 답이 다르게 처리됐다:\n{}", wrong.join("\n"));
             assert_eq!(approval_1134(daemon, "permission", pid, "allow", None), (None, Some("allow".into()), false), "마스터가 워커의 요청을 결재");
+        });
+    }
+
+    /// 1.1.34 ㉢ — 마스터 · CSO 좌석이 `--operator` 를 달면 자기 승인 차단을 통째로 건너뛰어, 제가 올린 요청을 제가 승인할 수 있었다.
+    /// 막는 것은 그것 하나다: 다른 좌석의 요청 · 올린 이를 모르는 요청에 답하는 길과 앱의 승인은 그대로다(권한 창에 답하는 길 = 위 d24 시험).
+    #[test]
+    fn cysr_1134_operator_flag_does_not_lift_self_approval_inside_a_seat() {
+        use crate::governance::queue_45_tests::{fixture, seat};
+        fixture(|daemon, _| {
+            let (master, master_again, cso, worker, closed) = (900_081u32, 900_082u32, 900_083u32, 900_084u32, 900_085u32);
+            let m = seat(daemon, "master").0.id;
+            seed_caller(daemon, master, m);
+            seed_caller(daemon, master_again, m); // 같은 좌석에서 다시 뜬 프로세스
+            seed_caller(daemon, cso, seat(daemon, "cso").0.id);
+            seed_caller(daemon, worker, seat(daemon, "worker-2").0.id);
+            seed_caller(daemon, closed, 987_654); // 지금은 없는(닫힌) 좌석
+            let tok = daemon.operator_token.clone().expect("오퍼레이터 토큰");
+            let denied = (Some("self_approval_denied".to_string()), None, true);
+            let passed = |w: &str| (None, Some(w.to_string()), false);
+            let mut wrong = Vec::new();
+            let mut check = |who: &str, publisher: Option<u32>, kind: &str, caller: u32, word: &str, token: Option<&str>, want: (Option<String>, Option<String>, bool)| {
+                let got = approval_from_1134(daemon, publisher, kind, caller, word, token);
+                if got != want {
+                    wrong.push(format!("{who} · {kind} · {word} → {got:?}"));
+                }
+            };
+            for word in ["allow", "yes", "approve"] {
+                check("마스터가 제 요청을", Some(master), "permission", master, word, Some(&tok), denied.clone());
+                check("CSO 가 제 요청을", Some(cso), "permission", cso, word, Some(&tok), denied.clone());
+                check("같은 좌석의 다시 뜬 프로세스가", Some(master), "question", master_again, word, Some(&tok), denied.clone());
+                check("마스터가 워커의 요청을", Some(worker), "permission", master, word, Some(&tok), passed(word));
+                check("마스터가 워커의 요청을(깃발 없이)", Some(worker), "permission", master, word, None, passed(word));
+                check("CSO 가 마스터의 요청을", Some(master), "permission", cso, word, Some(&tok), passed(word));
+                check("마스터가 닫힌 좌석의 요청을", Some(closed), "permission", master, word, Some(&tok), passed(word));
+                check("마스터가 올린 이를 모르는 요청을", None, "permission", master, word, Some(&tok), passed(word));
+                for kind in ["permission", "question", "approval", "learn_proposal", "cycle-verify", "mission-set"] {
+                    check("앱이", Some(master), kind, 4242, word, Some(&tok), passed(word));
+                }
+                check("앱이 제가 올린 것을", Some(4242), "permission", 4242, word, Some(&tok), passed(word));
+            }
+            for word in ["deny", "dismissed"] {
+                check("마스터가 제 요청을 거둠", Some(master), "permission", master, word, Some(&tok), passed(word));
+            }
+            assert!(wrong.is_empty(), "다르게 처리됐다:\n{}", wrong.join("\n"));
+            // 데몬이 올린 요청(올린 이 없음)은 마스터의 깃발 답이 그대로 통과한다.
+            daemon.push_feed_notification("learn_proposal", "t", "b", None);
+            let rid = daemon.feed_items.lock().unwrap().iter().rev().find(|i| i.kind == "learn_proposal" && i.status == "pending").unwrap().request_id.clone();
+            let r = d12_rpc(daemon, master, "feed.reply", json!({"request_id": rid, "decision": "allow", "operator_token": tok}));
+            assert_eq!(r["ok"], json!(true), "{r}");
+            // 거절 글은 되는 길을 말한다.
+            let req = Request { id: json!(1), method: "feed.push".into(), params: json!({"kind": "permission", "title": "t", "request_id": "say"}) };
+            let _ = dispatch(daemon, req, Some(master));
+            let r = d12_rpc(daemon, master, "feed.reply", json!({"request_id": "say", "decision": "allow", "operator_token": tok}));
+            let said = r["error"]["message"].as_str().unwrap_or("");
+            assert!(said.contains("--operator") && said.contains("앱") && said.contains("다른 좌석"), "{said}");
         });
     }
 

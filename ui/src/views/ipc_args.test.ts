@@ -399,7 +399,8 @@ describe("K18 — 사람 쓰기 길 바이트 동일(838f24421)", () => {
   const DAEMON_1119: Record<string, string> = {
     //   · ★1.1.32(w20-cysr-50-1231 · 의식적 재핀) state.rs 는 큐 저장 금지 판정과 결재 기록 결과를, handlers.rs 는 feed.reply 의 기록 실패 표시를 바꿨다(PTY 쓰기는 그대로).
     //   · ★1.1.34(TICKET=cysr1134-mission-build-0103 ㉠ · 의식적 재핀) state.rs 는 자기 승인 가드가 승인 낱말 셋을 모두 보는 한 줄과 설명 글, handlers.rs 는 그 시험뿐이다. 입력 갈래와 PTY 쓰기는 그대로다.
-    "src/bin/cysd/handlers.rs": "b3ce1032bece1b6d97dc17afdd5923e24ac1579cbdc06f77be2ed96873b3a6e9",
+    //   · ★1.1.34(TICKET=cysr1134-mission-build-0103 ㉡ · 의식적 재핀) handlers.rs 는 feed.reply 가 임무 지정(mission-set)의 승인을 좌석 밖의 사람 표식에서만 받는 세 줄과 거절 글 · 그 시험뿐이다. state.rs 는 그대로다.
+    "src/bin/cysd/handlers.rs": "1c324b35b31ded3558bd019bc16565a213008b36da56aa4df74aa5f89f3b2d6d",
     "src/bin/cysd/state.rs": "01019634e1bfda29f7b1364a63cd9beca6cae7967dd3620db2be00aa68a5e3d9",
   };
   it("카드의 답을 못 넣은 까닭 — 화면이 가르는 데 쓰는 글이 데몬의 거절 글에 그대로 있다(TICKET=cysr1129-join-1230)", () => {

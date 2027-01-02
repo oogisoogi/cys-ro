@@ -232,6 +232,10 @@ fn parse_redact_flag(params: &Value) -> Result<bool, &'static str> {
     Ok(explicit || std::env::var("CYS_CONTROL_REDACT").map(|v| v == "1").unwrap_or(false))
 }
 
+/// 임무 지정 승인을 사람이 아닌 쪽이 보냈을 때의 거절 글(좌석의 AI 가 읽는다 — 되는 길을 함께 적는다).
+const MISSION_SET_REPLY_DENIED: &str = "임무 지정은 사용자가 앱의 승인 칸에서 직접 눌러야 승인된다 — 좌석 안에서 보낸 승인은 `--operator` 를 달아도 받지 않는다(거부는 된다). \
+     사용자가 이 세션에 할 일을 직접 말하면 승인 없이도 자동으로 기록된다";
+
 /// feed.push 자동 request_id의 프로세스 내 유일성 보장 카운터
 static FEED_REQ_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -12064,7 +12068,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
             // pid/pgid를 캡처한다.
             // ★0.14.42 R7: 팀 제안이면 **현재 본문**도 함께 캡처한다(토큰 본문 결박 대조 · 데몬 메모리가 정본).
             // ★D24ⓐ(1.1.8): 데몬 감지 승인 항목이면 그 좌석 번호도 캡처한다(오퍼레이터 결정의 실제 집행 대상).
-            let (pub_pid, pub_pgid, pub_sid, team_item, team_body, screen_item_sid) = {
+            let (pub_pid, pub_pgid, pub_sid, team_item, team_body, screen_item_sid, mission_set) = {
                 let items = daemon.feed_items.lock().unwrap();
                 match items.iter().find(|i| i.request_id == request_id) {
                     None => {
@@ -12092,6 +12096,7 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                             (item.kind == "approval" && crate::state::is_daemon_issued(&item.request_id))
                                 .then_some(item.surface_id)
                                 .flatten(),
+                            item.kind == "mission-set",
                         )
                     }
                 }
@@ -12193,6 +12198,11 @@ fn dispatch_method(daemon: &Arc<Daemon>, req: Request, caller_pid: Option<u32>, 
                      합법 경로: ①pane 안에서 cys feed reply ②GUI 오퍼레이터 승인(operator token) \
                      ③정책 파일(deny_self_approve OFF)로 게이트 해제",
                 ));
+            }
+            // 1.1.34 — 임무 지정(`javis_mission.py set`)은 「사람의 승인」 이라 말한다: 좌석 밖의 사람 표식(앱)만 승인할 수 있다. 마스터 · CSO 좌석의
+            //   `--operator` 도 사람인지 가를 근거가 없어 안 받는다(거부는 어디서나). 위의 정책 스위치로 꺼지지 않는다.
+            if mission_set && cys::is_feed_approval(&decision) && !(operator_ok && caller_sid.is_none()) {
+                return Reply::Single(err_response(&id, "owner_gui_required", MISSION_SET_REPLY_DENIED));
             }
             // ★D24ⓐ(1.1.8 · BACKLOG D24) 데몬 감지 승인 창 집행 — 종전엔 결정만 기록하고 창은 안 눌러 좌석이 영구
             //   대기했다(10-05 22:2x). 자격 = operator token(위 operator_ok) ∨ 오퍼레이터 역할 좌석(master·cso) · 대상 좌석
@@ -37352,6 +37362,52 @@ mod tests {
             assert_eq!(approval_1134(&daemon, "permission", caller, word, None), (None, Some(word.to_string()), false), "{caller} · {word}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 1.1.34 ㉡ — 임무 지정(`mission-set`)은 「사람의 승인」 이라 말하므로 좌석 밖의 사람 표식만 승인할 수 있다. 다른 AI 좌석(마스터 · CSO 가
+    /// `--operator` 를 단 것도)은 못 하고, 자기 승인 차단을 끄는 정책으로도 안 풀린다. 거부는 어디서나 되고 다른 종류의 결재는 그대로다.
+    #[test]
+    fn cysr_1134_mission_set_is_approved_only_by_the_person() {
+        crate::governance::queue_45_tests::fixture(|daemon, root| {
+            let pid = 900_070u32;
+            for (i, role) in ["master", "cso", "worker-2"].iter().enumerate() {
+                let s = crate::governance::queue_45_tests::seat(daemon, role);
+                seed_caller(daemon, pid + i as u32, s.0.id);
+            }
+            seed_caller(daemon, 900_061, 61);
+            let tok = daemon.operator_token.clone().expect("오퍼레이터 토큰");
+            let gui = (Some("owner_gui_required".to_string()), None, true);
+            let mine = (Some("self_approval_denied".to_string()), None, true);
+            let mut wrong = Vec::new();
+            let mut check = |who: &str, caller: u32, word: &str, token: Option<&str>, want: &(Option<String>, Option<String>, bool)| {
+                let got = approval_1134(daemon, "mission-set", caller, word, token);
+                if got != *want {
+                    wrong.push(format!("{who} · {word} → {got:?}"));
+                }
+            };
+            for word in ["allow", "yes", "approve"] {
+                check("다른 좌석(마스터)", pid, word, None, &gui);
+                check("다른 좌석(워커)", pid + 2, word, None, &gui);
+                check("마스터 좌석 --operator", pid, word, Some(&tok), &gui);
+                check("CSO 좌석 --operator", pid + 1, word, Some(&tok), &gui);
+                check("좌석 밖 · 틀린 표식", 4242, word, Some("x"), &mine);
+                check("좌석 밖 · 사람 표식(앱)", 4242, word, Some(&tok), &(None, Some(word.to_string()), false));
+            }
+            check("다른 좌석의 거부", pid, "deny", None, &(None, Some("deny".into()), false));
+            // 자기 승인 차단을 끈 정책 — 임무 지정은 그래도 사람만.
+            #[cfg(unix)]
+            {
+                assert_eq!(cys::home_dir(), root.path());
+                std::fs::create_dir_all(root.path().join(".cys")).unwrap();
+                std::fs::write(root.path().join(".cys/policy.json"), br#"{"deny_self_approve": false}"#).unwrap();
+                check("정책으로 끔 · 자기 자신", 900_061, "allow", None, &gui);
+                check("정책으로 끔 · 좌석 밖", 4242, "yes", None, &gui);
+            }
+            #[cfg(not(unix))]
+            let _ = root;
+            assert!(wrong.is_empty(), "사람이 아닌 쪽의 답이 다르게 처리됐다:\n{}", wrong.join("\n"));
+            assert_eq!(approval_1134(daemon, "permission", pid, "allow", None), (None, Some("allow".into()), false), "마스터가 워커의 요청을 결재");
+        });
     }
 
     // ─────────── ★W2a 좀비 차단(의도삭제=묘비) 회귀 가드 ───────────

@@ -1083,7 +1083,8 @@ class T(unittest.TestCase):
                     if os.path.exists(p):
                         os.remove(p)
                 env = dict(self.env, HOME=tmp, CYS_PACK_DIR=pack, PATH=stub + os.pathsep + self.env.get("PATH", ""))
-                r = subprocess.run([SH, os.path.join(HOOKS, "role-bootstrap-legacy.sh")], capture_output=True, text=True,
+                # 본체는 bash 를 요구한다(런처 role-bootstrap.sh 가 늘 bash 로 띄운다) — 우분투의 /bin/sh(dash)로 부르면 599줄에서 죽는다.
+                r = subprocess.run(["bash", os.path.join(HOOKS, "role-bootstrap-legacy.sh")], capture_output=True, text=True,
                                    encoding="utf-8", env=env, timeout=60, input=json.dumps({"prompt": "안녕하세요"}) + "\n")
                 self.assertEqual(r.returncode, 0, r.stderr)
                 got = [x for x in self.lines() if " why=surface-role" in x]

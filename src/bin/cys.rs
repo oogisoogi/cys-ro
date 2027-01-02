@@ -8321,7 +8321,7 @@ fn run_feed(action: FeedAction) -> i32 {
                     println!("{}", if status == "timeout" { "timeout" } else { decision });
                     match (status, decision) {
                         ("timeout", _) => 3,
-                        (_, "allow") | (_, "yes") | (_, "approve") => 0,
+                        (_, d) if cys::is_feed_approval(d) => 0,
                         _ => 2,
                     }
                 } else {
@@ -27733,7 +27733,7 @@ fn cycle_receipt_ok(item: &Value, vsid: u64) -> Result<(), String> {
         return Err("영수증 아님(미해소 항목) — clear 중단".into());
     }
     let decision = item["decision"].as_str().unwrap_or("(없음)");
-    if !matches!(decision, "allow" | "yes" | "approve") {
+    if !cys::is_feed_approval(decision) {
         // deny 계열·dismissed(GUI 목록 치우기) 전부 — 거부는 영수증 불요·즉시 안전 중단.
         return Err(format!("검증자 거부({decision}) — cycle 중단"));
     }

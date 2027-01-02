@@ -321,6 +321,15 @@ pub fn seal_std_handles_from_inheritance() {
     }
 }
 
+/// 승인 요청의 결정 글 가운데 기다리는 쪽이 **승인**으로 읽는 낱말 — 여기 하나가 정의처다. 읽는 쪽(`feed push --wait` 의 끝 코드 ·
+/// 순환 영수증 `cycle_receipt_ok`)과 막는 쪽(데몬의 자기 승인 가드)이 따로 적으면 막는 쪽이 모르는 낱말로 제 요청을 풀 수 있다(1.1.34).
+pub const FEED_APPROVING_WORDS: [&str; 3] = ["allow", "yes", "approve"];
+
+/// 이 결정이 승인인가(글자 그대로 · 모르는 값은 승인이 아니다).
+pub fn is_feed_approval(decision: &str) -> bool {
+    FEED_APPROVING_WORDS.contains(&decision)
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // ★U-7 · 자식 스폰 분리 규약 단일 정의처 (detached spawn convention)
 // ════════════════════════════════════════════════════════════════════════════

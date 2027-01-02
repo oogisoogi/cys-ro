@@ -8595,7 +8595,7 @@ async function refreshFeed() {
     //   decision 문자열은 데몬이 검증하지 않는다 — feed.reply 핸들러는 param_str 로 받아
     //   resolve_feed_item_audited 에 그대로 넘길 뿐 어휘 화이트리스트가 없다(handlers.rs).
     //  ★자기승인 가드(§3.2)에 걸리지 않는 근거는 **두 겹**이다(둘 중 하나만으로도 충분):
-    //   ① is_self_approval 은 `decision != "allow"` 면 즉시 false 다(state.rs 첫 줄 분기) —
+    //   ① is_self_approval 은 결정이 승인 낱말(allow·yes·approve)이 아니면 즉시 false 다(state.rs 첫 줄 분기) —
     //     "dismissed" 는 어떤 발행자 조합에서도 가드에 닿지 않는다.
     //   ② 데몬 발행 항목은 publisher_pid·publisher_pgid·publisher_surface 가 **모두 None** 이라
     //     (state.rs push_feed_notification) pid/pgid 일치·surface 분기 세 갈래가 전부 불성립이다.

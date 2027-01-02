@@ -6504,7 +6504,7 @@ pub fn pid_alive(pid: u32) -> bool {
     !signaled
 }
 
-/// 자기승인 판정(순수·MED-2 surface 격상·W4-A 균일 fail-closed) — decision="allow"일 때
+/// 자기승인 판정(순수·MED-2 surface 격상·W4-A 균일 fail-closed) — decision 이 승인 낱말(`cys::is_feed_approval`)일 때
 /// 아래 중 하나면 자기승인(=차단)이다:
 ///  1. pid 동일 OR pgid 동일(M4 기존) — push/reply가 별개 CLI라도 같은 노드면 pgid로 잡는다.
 ///  2. caller가 발행자와 같은 surface(caller_sid == pub_sid, 둘 다 Some) → pgid가 달라도
@@ -6529,7 +6529,7 @@ pub fn is_self_approval(
     caller_sid: Option<u64>,
     decision: &str,
 ) -> bool {
-    if decision != "allow" {
+    if !cys::is_feed_approval(decision) {
         return false;
     }
     let pid_match = pub_pid.is_some() && pub_pid == caller_pid;

@@ -37312,6 +37312,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 승인 시험의 공용 몸통 — 좌석 61 이 `kind` 요청을 **기다리며**(wait) 올리고 `caller` 가 `decision` 으로 답한다.
+    /// (거절 코드 · 기다리는 쪽이 받은 답 · 아직 대기 중인가).
+    fn approval_1134(daemon: &Arc<Daemon>, kind: &str, caller: u32, decision: &str, token: Option<&str>) -> (Option<String>, Option<String>, bool) {
+        let rid = format!("a1134-{}", FEED_REQ_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let req = Request { id: json!(1), method: "feed.push".into(), params: json!({"kind": kind, "title": "t", "body": "b", "request_id": rid, "wait": true}) };
+        let Reply::FeedWait { mut rx, .. } = dispatch(daemon, req, Some(900_061)) else { panic!("대기 응답") };
+        let mut params = json!({"request_id": rid, "decision": decision});
+        if let Some(t) = token {
+            params["operator_token"] = json!(t);
+        }
+        let r = d12_rpc(daemon, caller, "feed.reply", params);
+        (r["error"]["code"].as_str().map(str::to_string), rx.try_recv().ok(), daemon.feed_item_pending(&rid))
+    }
+
+    /// 1.1.34 ㉠ — 기다리는 쪽(`feed push --wait` · 순환 영수증)이 승인으로 읽는 낱말은 셋인데 자기 승인 가드는 `allow` 하나만 알아,
+    /// 요청한 좌석이 `yes` · `approve` 로 제 요청을 풀 수 있었다. 종류와 상관없이 셋 다 막고, 거부와 다른 좌석의 정상 결재는 그대로다.
+    #[test]
+    fn cysr_1134_self_approval_covers_every_approving_word() {
+        let dir = std::env::temp_dir().join(format!("cys-1134a-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let daemon = Daemon::new(dir.join("cysd.sock"));
+        seed_caller(&daemon, 900_061, 61); // 요청한 좌석
+        seed_caller(&daemon, 900_062, 62); // 다른 좌석(워커의 요청을 결재하는 마스터 자리)
+        let denied = (Some("self_approval_denied".to_string()), None, true);
+        let mut wrong = Vec::new();
+        for kind in ["permission", "mission-set"] {
+            for caller in [900_061u32, 4242] { // 자기 자신 · 좌석 밖
+                for word in ["allow", "yes", "approve"] {
+                    let got = approval_1134(&daemon, kind, caller, word, None);
+                    if got != denied {
+                        wrong.push(format!("{kind} · {caller} · {word} → {got:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "제 요청을 스스로 승인했다:\n{}", wrong.join("\n"));
+        for (caller, word) in [(900_062u32, "allow"), (900_062, "yes"), (900_061, "deny"), (900_061, "dismissed"), (4242, "deny")] {
+            assert_eq!(approval_1134(&daemon, "permission", caller, word, None), (None, Some(word.to_string()), false), "{caller} · {word}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // ─────────── ★W2a 좀비 차단(의도삭제=묘비) 회귀 가드 ───────────
 
     /// close_surface(surface.close 경유 = 의도적 닫기)가 role 보유 surface를 닫으면 묘비를
